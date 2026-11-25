@@ -125,6 +125,10 @@ add_test(NAME guest-programs
 add_test(NAME guest-network
   COMMAND sh ${CMAKE_SOURCE_DIR}/tests/network.sh $<TARGET_FILE:cocaine>)
 set_tests_properties(guest-network PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME guest-semaphore
+  COMMAND sh ${CMAKE_SOURCE_DIR}/tests/semaphore.sh $<TARGET_FILE:cocaine>
+    "${CMAKE_SOURCE_DIR}/sysroots/10.5")
+set_tests_properties(guest-semaphore PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_test(NAME guest-pasteboard
   COMMAND sh ${CMAKE_SOURCE_DIR}/tests/pasteboard.sh $<TARGET_FILE:cocaine>)
 set_tests_properties(guest-pasteboard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)

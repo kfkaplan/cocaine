@@ -6,8 +6,10 @@
 // host has 64) and, for PowerPC, byte order.
 
 #include <fcntl.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/event.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -91,6 +93,13 @@ const char* bsd_name(u32 n) {
     case 221: return "setattrlist";
     case 234: return "getxattr";
     case 240: return "listxattr";
+    case 268: return "sem_open";
+    case 269: return "sem_close";
+    case 270: return "sem_unlink";
+    case 271: return "sem_wait";
+    case 272: return "sem_trywait";
+    case 273: return "sem_post";
+    case 420: return "sem_wait_nocancel";
     case 279: return "stat_extended";
     case 280: return "lstat_extended";
     case 281: return "fstat_extended";
@@ -395,7 +404,12 @@ SysRet Process::sys_fstat(int fd, u32 buf, bool wide) {
 
 SysRet Process::sys_fcntl(int fd, u32 cmd, u32 arg) {
   switch (cmd) {
-    case 0:   // F_DUPFD
+    case 0: {  // F_DUPFD
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int copy = fcntl(fd, F_DUPFD, (int)arg);
+      if (copy >= 0 && semaphores_.count((u32)fd)) semaphores_.insert((u32)copy);
+      return result(copy);
+    }
     case 1:   // F_GETFD
     case 2:   // F_SETFD
     case 3:   // F_GETFL
@@ -641,6 +655,75 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       _exit(status);
     }
 
+    // POSIX semaphore names live in the host kernel, not in the file system.
+    // Namespace them by user and system root so guests cannot open or unlink
+    // semaphores belonging to native applications.
+    case 268:
+    case 270: {
+      const std::string name = path_arg();
+      if (bad) {
+        r = SysRet::err(EFAULT);
+        break;
+      }
+      if (name.size() >= 31) {
+        r = SysRet::err(ENAMETOOLONG);
+        break;
+      }
+      const std::string key = std::to_string(getuid()) + ":" +
+                              std::to_string(opt_.sysroot.size()) + ":" + opt_.sysroot + name;
+      unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+      CC_SHA256(key.data(), (CC_LONG)key.size(), digest);
+      char host_name[30] = "/coc";
+      for (int i = 0; i < 12; i++)
+        std::snprintf(host_name + 4 + 2 * i, sizeof host_name - 4 - 2 * i, "%02x", digest[i]);
+      if (num == 270) {
+        r = result(sem_unlink(host_name));
+        break;
+      }
+      const int flags = a.i();
+      const mode_t mode = (mode_t)a.u();
+      const unsigned value = a.u();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      sem_t* sem = sem_open(host_name, flags, mode, value);
+      if (sem == SEM_FAILED) {
+        r = SysRet::err(errno);
+        break;
+      }
+      const uintptr_t handle = reinterpret_cast<uintptr_t>(sem);
+      if (handle > UINT32_MAX) {
+        if (sem_close(sem) != 0) log_warn("cannot close host semaphore: %s", strerror(errno));
+        r = SysRet::err(EOVERFLOW);
+        break;
+      }
+      semaphores_.insert((u32)handle);
+      r = SysRet::ok((u32)handle);
+      break;
+    }
+    case 269:
+    case 271:
+    case 272:
+    case 273:
+    case 420: {
+      const u32 handle = a.u();
+      std::unique_lock<std::mutex> lock(semaphores_mu_);
+      if (!semaphores_.count(handle)) {
+        r = SysRet::err(EBADF);
+        break;
+      }
+      sem_t* sem = reinterpret_cast<sem_t*>((uintptr_t)handle);
+      if (num == 269) {
+        const int status = sem_close(sem);
+        if (status == 0) semaphores_.erase(handle);
+        r = result(status);
+        break;
+      }
+      lock.unlock();
+      if (num == 273) r = result(sem_post(sem));
+      else if (num == 272) r = result(sem_trywait(sem));
+      else r = result(sem_wait(sem));
+      break;
+    }
+
     // ---- files ----
     case 3:
     case 396: {  // read
@@ -733,9 +816,14 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       break;
     }
     case 6:
-    case 399:  // close
-      r = result(::close(a.i()));
+    case 399: {  // close
+      const int fd = a.i();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int status = ::close(fd);
+      if (status == 0) semaphores_.erase((u32)fd);
+      r = result(status);
       break;
+    }
     case 199: {  // lseek
       const int fd = a.i();
       const s64 offset = (s64)a.q();
@@ -744,10 +832,23 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       r = pos < 0 ? SysRet::err(errno) : SysRet::ok64((u64)pos);
       break;
     }
-    case 41: r = result(dup(a.i())); break;
+    case 41: {
+      const int from = a.i();
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int fd = dup(from);
+      if (fd >= 0 && semaphores_.count((u32)from)) semaphores_.insert((u32)fd);
+      r = result(fd);
+      break;
+    }
     case 90: {
       const int from = a.i(), to = a.i();
-      r = result(dup2(from, to));
+      std::lock_guard<std::mutex> lock(semaphores_mu_);
+      const int fd = dup2(from, to);
+      if (fd >= 0 && from != to) {
+        if (semaphores_.count((u32)from)) semaphores_.insert((u32)to);
+        else semaphores_.erase((u32)to);
+      }
+      r = result(fd);
       break;
     }
     case 92:

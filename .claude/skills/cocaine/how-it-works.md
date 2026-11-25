@@ -485,3 +485,9 @@ Moved from the README on 2026-11-18. The design of each piece, with the reasons;
   its own, in the system root at the same path
   (`sysroots/10.5/Users/<you>/Library`).
 
+# Named POSIX semaphores
+
+Named POSIX semaphores pass through to the host with names hashed from the
+guest system root, user and guest name, keeping them separate from native
+applications. Guest semaphore handles are tracked before operations are
+forwarded, including after descriptor duplication and fork.

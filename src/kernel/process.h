@@ -378,6 +378,8 @@ class Process {
   u32 bootstrap_port_ = 0;
   bool owns_bootstrap_ = false;
   std::string session_name_;  // empty until the session has a server
+  std::mutex semaphores_mu_;
+  std::set<u32> semaphores_;
   std::atomic<uint32_t*> pacing_control_{nullptr};
   // For a guest told it is root: the user and group it has since switched
   // itself to (real and effective of each). A daemon drops to a lesser user
