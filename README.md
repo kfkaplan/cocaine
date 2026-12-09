@@ -206,3 +206,9 @@ tests/            test programs and the suite
 ```
 
 </details>
+
+## License
+
+GPL 3.0 or later - see [LICENSE](LICENSE)
+
+Apple's Leopard files and the apps you run are not part of cocaine - you bring your own
