@@ -1929,6 +1929,13 @@ The [known gaps](known-gaps.md) describe limitations, and the
   imported folder's host parent.
   `setattrlist` translates 32-bit timestamps and byte order when Carbon sets
   folder dates and Finder metadata together.
+  A Cocoa Save onto an existing file ends in Carbon's `FSPathReplaceObject`,
+  which asks `access_extended` whether the old file may be written (several
+  questions in one call; each file's go to this Mac's own `accessx_np` with
+  the name translated) and then hands the new file the old one's dates,
+  permissions and access control list with `setattrlist`. The list travels
+  as a file security record, the same shape on both sides, with its numbers
+  turned round for PowerPC in both `getattrlist` and `setattrlist`.
   Volume enumeration uses the imported root's backing volume, including its
   actual read-only status, and adds browsable host mounts under `/Volumes`.
   Carbon's `/.vol/<device>/@` and root folder ID 2 resolve those mounts.
@@ -2279,6 +2286,98 @@ The [known gaps](known-gaps.md) describe limitations, and the
   byte order, size including the title bar, position, content pixels and
   its described frame (titled, closable, resizable, title-bar height), then
   move and resize it through the request socket.
+  Losing the keyboard also tells the guest that no modifier key is held: a
+  Command key still down when another program takes the keys is let go where
+  the viewer can't see it.
+- **Open and save panels.** A guest's open or save panel is this Mac's file
+  picker. Leopard's own can't be built here: creating one loads its file
+  browser and sidebar, which start a thread that wants Disk Arbitration and
+  the Finder's services, and the program dies before the panel shows.
+  Getting it past that (the first try, 2026-11-20) left the program's window
+  server traffic in a state its other dialogs never recovered from. So the
+  panel is never built. When AppKit is mapped, cocaine takes over some of
+  NSSavePanel's methods (`src/kernel/panels.cpp`; NSOpenPanel only forwards
+  to them):
+  - Two steps of the init are skipped: `_initContentView` (the nibs and the
+    browser) and `_initPanelCommon` (the sidebar and the layout). The rest
+    of Apple's init runs, so the app holds a real NSSavePanel, with no
+    window behind it. That init sets every default through the public
+    setters, which is where cocaine's copy of the settings gets them.
+  - The settings that lived in the browser or the nib's controls are kept
+    by cocaine, by panel: multiple selection, files, folders, aliases,
+    packages, the starting folder, the prompt, the message, the name
+    field's label, the hidden extension and the accessory view (retained,
+    never shown). The rest (title, allowed and required types, delegate)
+    stay in the panel and are asked for when it runs. The record goes when
+    the panel does: cocaine puts a method of its own in front of
+    NSSavePanel's `dealloc` (the runtime's `method_setImplementation`, which
+    hands back Apple's to call afterwards).
+  - Every way of running a panel ends in three methods.
+    `runModalForDirectory:file:types:` asks the helper below and waits, on
+    the calling thread; the app's other threads carry on, so a pulsing
+    button keeps pulsing. The sheet and modeless ones must return before
+    they answer, so they have the main thread's run loop call a method
+    cocaine adds to the class, `-_cocainePickNow:`, in the default, modal
+    and tracking modes. It asks the helper, calls the app's did-end method
+    with the code and the context, and posts one application-defined event:
+    an app that stops its modal session from that method counts on an event
+    coming round for the session to notice.
+  - `filename`, `URL`, `directory` and the method behind `filenames` and
+    `URLs` answer from what the helper sent back.
+  - Carbon's Navigation Services is built on the same panels in Leopard.
+    Its six `_NSNavCreate...Dialog` functions in AppKit answer "cancelled"
+    (-128) for now.
+
+  Objective-C methods aren't exported, so the reader of a library's symbols
+  (`read_exports` in `hooks.cpp`) also takes local ones named like
+  `-[NSSavePanel filename]`: only those a library's list asks for (AppKit
+  has 24,000), and without the category, which another build may have moved
+  a method out of. AppKit is taken over whole or not at all: if one method
+  is missing or there twice, none is planted and a warning names it.
+  A handler runs as the guest's own thread, and the guest code it calls can
+  throw past it (Leopard's exceptions are longjmps), never to return: so no
+  lock is held across a guest call, and the app's did-end method is called
+  last, with the answer already stored. The wait for the helper is `poll`
+  in 100 ms slices: a signal for the guest interrupts it without reading as
+  an answer (its handler runs once the panel has answered), and the process
+  ending is noticed and takes the helper along. One request is out at a
+  time; a second thread's panel waits its turn. The helper is started with
+  `posix_spawn`, with descriptor 3, default signals and nothing else of the
+  guest's; the kernel lock is held from making the socket pair to closing
+  the helper's end, so a guest thread forking meanwhile can't carry a copy
+  off. `COCAINE_GUEST_PANELS=1` takes nothing over.
+- **The file picker's helper.** This Mac's open and save panels are shown
+  for a guest by a process of their own, `cocaine --pick --session <name>`
+  (`src/viewer/picker.mm`): this Mac's AppKit can't run inside a process
+  holding a guest, and the viewer belongs to the window server's process,
+  which the asking app has no line to. The guest's cocaine process starts
+  the helper with one end of a socket pair as descriptor 3, writes one
+  request (`key=value` fields ended by zero bytes, `picker.h`) and reads
+  one reply; the helper ends itself, panel and all, when that socket hangs
+  up or its parent goes. The panel is given no types: Leopard's lists mix
+  extensions, quoted HFS codes and type identifiers, and this Mac's type
+  table reads some extensions differently (jpg as jpeg), so the helper greys
+  files out itself and adds a saved name's required extension the way
+  Leopard's OK button did. Every pick is checked before the panel closes, so
+  the panel can say why and stay open: the guest is handed the path this
+  Mac's kernel gives back for the file (links followed, the stored spelling
+  of accents and case), with the system root's prefix taken off, and only if
+  that path read as a guest's path leads to the same file. That is the guest
+  side's own translation (`guest_to_host_path` and `host_to_guest_path` in
+  `src/kernel/paths.cpp`, which `Process::host_path` forwards to; the check
+  is `guest_path_for_pick`), so the real Library, home dot-files, links into
+  either, this Mac's system folders and new names in the system root's
+  `/Applications` are refused, as are disks the guest's volume list doesn't
+  hold and this Mac's top-level folders picked as folders. While the panel
+  is up the helper's process number sits in
+  `<DARWIN_USER_TEMP_DIR>cocaine-picker-<root pid>`; the viewer finds the
+  root in the display file's header, looks about eight times a second, and
+  while that process lives sends the guest no presses, movement or scrolling
+  (the asking app is waiting and would act on them all afterwards), only
+  keys and buttons let go. A click on the viewer then brings the panel to
+  the front, since the viewer's window can cover it. Runs with no viewer or
+  with a script never show a panel: the helper answers cancel, or what the
+  `COCAINE_PICK_*` variables say (debugging.md).
 - **Games: OpenGL and OpenAL.** Leopard's OpenGL drives graphics cards no
   Apple Silicon Mac has, and run as guest code it finds no renderer at all:
   every call quietly does nothing (Marble Blast crashed several calls

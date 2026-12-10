@@ -66,6 +66,7 @@ add_executable(cocaine
   src/viewer/integrate.mm
   src/viewer/integrate_records.cpp
   src/viewer/host_identity.mm
+  src/viewer/picker.mm
   src/viewer/clipboard.mm
   src/kernel/threads.cpp
   src/kernel/processes.cpp
@@ -74,6 +75,7 @@ add_executable(cocaine
   src/kernel/hooks.cpp
   src/kernel/menu_bridge.cpp
   src/kernel/window_bridge.cpp
+  src/kernel/panels.cpp
   src/kernel/wallpaper.cpp
   src/gl/gl.cpp
   src/al/al.cpp
@@ -97,10 +99,10 @@ set_source_files_properties(
   src/cpu/x86/sse.cpp
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 
-set_source_files_properties(src/viewer/viewer.mm src/viewer/integrate.mm src/viewer/clipboard.mm
-  src/viewer/host_identity.mm
+set_source_files_properties(src/viewer/viewer.mm src/viewer/integrate.mm src/viewer/picker.mm
+  src/viewer/clipboard.mm src/viewer/host_identity.mm
   src/kernel/classic_integrated.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_link_libraries(cocaine PRIVATE "-framework CoreFoundation" "-framework IOKit" "-framework Cocoa" "-framework QuartzCore" "-framework CoreGraphics" "-framework ImageIO" "-framework OpenGL" "-framework OpenAL" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
+target_link_libraries(cocaine PRIVATE "-framework CoreFoundation" "-framework IOKit" "-framework Cocoa" "-framework UniformTypeIdentifiers" "-framework QuartzCore" "-framework CoreGraphics" "-framework ImageIO" "-framework OpenGL" "-framework OpenAL" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
 
 option(COCAINE_CLASSIX_EXPERIMENT "Build the experimental Classix bridge and 68k runtime" OFF)
 if(COCAINE_CLASSIX_EXPERIMENT)
@@ -691,6 +693,16 @@ if(COCAINE_CLASSIX_EXPERIMENT)
     "$<TARGET_FILE:classix-menu-probe>")
   set_tests_properties(host-identity-classix-head PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# The file picker's helper: its plain functions, then the helper as a process
+# answering requests from the COCAINE_PICK_* stand-in (never a real panel).
+add_executable(picker-test tests/picker.mm src/kernel/paths.cpp src/session/art.cpp src/log.cpp)
+target_include_directories(picker-test PRIVATE src)
+set_source_files_properties(tests/picker.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-fno-exceptions;-fno-rtti")
+target_link_libraries(picker-test PRIVATE "-framework Cocoa" "-framework UniformTypeIdentifiers" "-framework CoreGraphics" "-framework ImageIO")
+add_test(NAME picker COMMAND picker-test)
+add_executable(picker-process-test tests/picker-process.cpp)
+target_include_directories(picker-process-test PRIVATE src)
+add_test(NAME picker-process COMMAND picker-process-test $<TARGET_FILE:cocaine>)
 add_executable(clipboard-test tests/clipboard.mm src/viewer/clipboard.mm)
 target_include_directories(clipboard-test PRIVATE src "${CMAKE_BINARY_DIR}")
 set_source_files_properties(tests/clipboard.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

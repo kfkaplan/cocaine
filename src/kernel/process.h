@@ -13,6 +13,7 @@
 #include "common.h"
 #include "cpu/ppc/ppc.h"
 #include "cpu/x86/x86.h"
+#include "kernel/paths.h"
 #include "macho/macho.h"
 #include "mem/guest_memory.h"
 #include "session/pacing.h"
@@ -111,9 +112,6 @@ struct KPort {
   u32 initial_item = 0;      // the object to restore when an iterator is reset
 };
 
-// Browsable host volumes mounted under /Volumes, or an errno on failure.
-int mounted_volumes(std::vector<struct statfs>& volumes, int flags);
-
 // A message taken off a port and turned into what the guest will see, along
 // with what the kernel says about its sender.
 struct Incoming {
@@ -123,6 +121,10 @@ struct Incoming {
   u32 sender[2] = {};     // user and group of the sender
   u32 audit[8] = {};      // ... and the longer form of that, with its pid
 };
+
+// A request to this Mac's file picker and its reply (viewer/picker.h).
+struct PickRequest;
+struct PickReply;
 
 // The guest display size, resolved at launch into COCAINE_DISPLAY from the
 // host's logical screen size; 1280 x 800 without a host screen (mach.cpp).
@@ -187,6 +189,14 @@ class Process {
   void publish_display();
   void set_display_format(u32 width, u32 height, u32 stride, u32 bits);
 
+  // ---- panels.cpp: open and save panels, shown by this Mac's file picker ----
+  // Asks the picker's helper and waits for its reply on thread `t`. False if
+  // there is no answer to go by (said in the log); a cancel is true.
+  bool ask_file_picker(Thread& t, PickRequest& request, PickReply& reply);
+  // The host folder a panel should start in, for a folder the guest named;
+  // empty if there is no such folder.
+  std::string picker_start_folder(const std::string& guest_folder) const;
+
  private:
   // ---- process.cpp ----
   bool map_image(const MachImage& img, std::string& err);
@@ -221,6 +231,7 @@ class Process {
   SysRet sys_statfs(const struct statfs& fs, u32 buf, bool wide);
   SysRet sys_getattrlist(const std::string& path, u32 list, u32 buf, u32 size, u32 options);
   SysRet sys_setattrlist(const std::string& path, u32 list, u32 buf, u32 size, u32 options);
+  SysRet sys_access_extended(u32 entries, u32 size, u32 results);
   int open_appledouble_fork(const std::string& host, int flags);
   int open_resolver_config(const std::string& host, int flags);
   SysRet sys_socket_call(u32 num, SysArgs& a);

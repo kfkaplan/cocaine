@@ -484,7 +484,7 @@ and apps are tested on both CPUs too.
 ## Not yet
 
 - QuickTime, and video in VLC.
-- Open and save panels - they come up blank, and VLC's Browse button crashes.
+- File dialogs in Carbon apps - they answer cancel. iCloud Drive can't be picked from.
 - The Dock and Finder - apps can't yet start other apps.
 - Copy and paste of RTFD attachments and other clipboard formats beyond plain
   text, RTF, HTML, TIFF/PNG/JPEG images and files.
@@ -512,3 +512,9 @@ tests/            test programs and the suite
 ```
 
 </details>
+
+## License
+
+GPL 3.0 or later - see [LICENSE](LICENSE)
+
+Apple's Leopard files and the apps you run are not part of cocaine - you bring your own

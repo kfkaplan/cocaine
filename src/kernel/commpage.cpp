@@ -283,7 +283,9 @@ void Process::lock_for_fork(bool take) {
     ppc_jit_fork_lock(true);
     x86_jit_fork_lock(true);
     semaphores_mu_.lock();
+    panel_fork_lock(true);
   } else {
+    panel_fork_lock(false);
     semaphores_mu_.unlock();
     x86_jit_fork_lock(false);
     ppc_jit_fork_lock(false);

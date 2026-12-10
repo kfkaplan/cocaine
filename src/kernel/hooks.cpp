@@ -7,6 +7,7 @@
 #include <sys/param.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -58,12 +59,32 @@ u32 hook_for(const std::string& name, void (*fn)(GuestCall&)) {
 u32 be32(const u8* p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 u32 le32(const u8* p) { return (u32)p[3] << 24 | (u32)p[2] << 16 | (u32)p[1] << 8 | p[0]; }
 
+// An Objective-C method's symbol without its category:
+// "-[NSSavePanel(NSSavePanelLayout) _initContentView]" is
+// "-[NSSavePanel _initContentView]". Which category of a class holds a
+// method is the library's own business, and may differ between builds.
+std::string without_category(const std::string& name) {
+  const size_t open = name.find('('), space = name.find(' ');
+  if (open == std::string::npos || (space != std::string::npos && open > space)) return name;
+  const size_t close = name.find(')', open);
+  if (close == std::string::npos) return name;
+  return name.substr(0, open) + name.substr(close + 1);
+}
+
+bool is_method_name(const char* name) { return (name[0] == '-' || name[0] == '+') && name[1] == '['; }
+
 // The exported functions of the slice of `path` that starts at
 // `slice_offset`: names without the leading underscore, unslid addresses.
 // Also the __TEXT segment's address and file offset.
+//
+// Objective-C methods aren't exported: their symbols are local, named as
+// written ("-[Class method:]"). AppKit alone has 24,000, so only the ones in
+// `methods` are kept (named without the category), for the libraries whose
+// methods cocaine takes over.
 bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u32& text_vmaddr, u32& text_fileoff,
                   std::vector<std::pair<std::string, u32>>& out,
-                  std::vector<std::pair<std::string, u32>>& data) {
+                  std::vector<std::pair<std::string, u32>>& data,
+                  const std::unordered_set<std::string>& methods) {
   const int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
   auto read_at = [&](u64 at, u64 n, std::vector<u8>& buf) {
@@ -107,13 +128,27 @@ bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u3
       const u8* n = &syms[12 * k];
       const u32 strx = rd(n), value = rd(n + 8);
       const u8 type = n[4], sect = n[5];
-      // External (or private to the library's own files), defined in the
-      // first section (__text), not a debugging entry.
-      if (strx >= strs.size() || strs[strx] != '_') continue;
-      const std::string name((const char*)&strs[strx + 1], strnlen((const char*)&strs[strx + 1], strs.size() - strx - 1));
-      if ((type & 0xE0) || (type & 0x0E) != 0x0E || !sect ||
-          (!(type & 0x11) && name != "VFBSelectMode" && name != "_CGSFlushWindowRegion")) continue;
-      (sect == 1 ? out : data).emplace_back(name, value);
+      // Defined in the first section (__text), not a debugging entry.
+      if (strx + 1 >= strs.size()) continue;
+      const char* symbol = (const char*)&strs[strx];
+      const bool method = is_method_name(symbol);
+      if (strs[strx] != '_' && !method) continue;
+      if ((type & 0xE0) || (type & 0x0E) != 0x0E || !sect) continue;
+      if (method && methods.empty()) continue;
+      if (method) {
+        if (sect != 1) continue;
+        std::string name(symbol, strnlen(symbol, strs.size() - strx));
+        name = without_category(name);
+        if (!methods.count(name)) continue;
+        out.emplace_back(name, value);
+      } else {
+        if (strx + 1 >= strs.size()) continue;
+        const std::string name((const char*)&strs[strx + 1],
+                               strnlen((const char*)&strs[strx + 1], strs.size() - strx - 1));
+        if (!(type & 0x11) && name != "VFBSelectMode" && name != "_CGSFlushWindowRegion")
+          continue;
+        (sect == 1 ? out : data).emplace_back(name, value);
+      }
     }
   }
   close(fd);
@@ -229,6 +264,40 @@ constexpr const char* kCoreGraphics = "/CoreGraphics.framework/Versions/A/CoreGr
 bool ends_with(const std::string& s, const char* suffix) {
   const size_t n = strlen(suffix);
   return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+// Every list of libraries whose functions cocaine supplies.
+typedef const HookLibrary* (*HookList)(size_t&);
+constexpr HookList kHookLists[] = {gl_hook_libraries, al_hook_libraries, audio_hook_libraries,
+                                   display_hook_libraries, menu_hook_libraries, window_hook_libraries,
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+                                   classix_hook_libraries,
+#endif
+                                   panel_hook_libraries};
+
+// The libraries at `path`, if any feature takes them over.
+std::vector<const HookLibrary*> hook_libraries_for(const std::string& path, bool powerpc) {
+  std::vector<const HookLibrary*> out;
+  for (HookList list : kHookLists) {
+    size_t nlibs = 0;
+    const HookLibrary* libs = list(nlibs);
+    for (size_t k = 0; k < nlibs; k++) {
+      if (!powerpc && !libs[k].intel) continue;
+      if (ends_with(path, libs[k].suffix)) out.push_back(&libs[k]);
+    }
+  }
+  return out;
+}
+
+// The Objective-C methods cocaine takes over in the library at `path`.
+std::unordered_set<std::string> wanted_methods(const std::string& path, bool powerpc) {
+  std::unordered_set<std::string> out;
+  for (const HookLibrary* lib : hook_libraries_for(path, powerpc)) {
+    for (size_t k = 0; k < lib->count; k++) {
+      if (is_method_name(lib->specs[k].name)) out.insert(without_category(lib->specs[k].name));
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -359,38 +428,53 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
   // Is it one whose functions cocaine supplies?
   // Several features may take over different functions of one library (the
   // window server's display and integrated windows both use CoreGraphics).
-  std::vector<const HookLibrary*> libs_here;
-  for (auto list : {gl_hook_libraries, al_hook_libraries, audio_hook_libraries, display_hook_libraries,
-                    menu_hook_libraries, window_hook_libraries,
-#ifdef COCAINE_CLASSIX_EXPERIMENT
-                    classix_hook_libraries,
-#endif
-                   }) {
-    size_t nlibs = 0;
-    const HookLibrary* libs = list(nlibs);
-    for (size_t k = 0; k < nlibs; k++) {
-      if (!powerpc && !libs[k].intel) continue;
-      if (ends_with(img.path, libs[k].suffix)) libs_here.push_back(&libs[k]);
-    }
-  }
+  const std::vector<const HookLibrary*> libs_here = hook_libraries_for(img.path, powerpc);
 
   if (!libs_here.empty()) {
     if (!read_image(img) || !img.usable) return;
     std::unordered_map<std::string, void (*)(GuestCall&)> mine;
     std::unordered_set<std::string> keep;
-    std::string prefix;
+    std::vector<std::string> prefixes;
+    bool plant = true;
     for (const HookLibrary* lib : libs_here) {
       for (size_t k = 0; k < lib->count; k++) {
-        mine[lib->specs[k].name] = lib->specs[k].fn;
-        if (lib->specs[k].keep) keep.insert(lib->specs[k].name);
+        const std::string name = without_category(lib->specs[k].name);
+        mine[name] = lib->specs[k].fn;
+        if (lib->specs[k].keep) keep.insert(name);
       }
-      if (*lib->prefix) prefix = lib->prefix;
+      if (*lib->prefix) prefixes.emplace_back(lib->prefix);
+      if (lib->whole) {
+        std::unordered_map<std::string, int> found;
+        for (const auto& [name, addr] : img.exports) {
+          const u32 where = addr + img.slide;
+          if (mine.count(name) && where >= at && (u64)where + 8 <= (u64)at + len) found[name]++;
+        }
+        for (size_t k = 0; k < lib->count && plant; k++) {
+          const std::string name = without_category(lib->specs[k].name);
+          const int n = found.count(name) ? found[name] : 0;
+          if (n == 1) continue;
+          plant = false;
+          static std::atomic<bool> said{false};
+          if (!said.exchange(true)) {
+            log_warn("this %s is not the one cocaine knows (%s is %s): %s",
+                     strrchr(lib->suffix, '/') + 1, name.c_str(),
+                     n ? "there more than once" : "missing", lib->whole);
+          }
+        }
+      }
     }
-    const size_t pl = prefix.size();
     u32 taken = 0;
     for (const auto& [name, addr] : img.exports) {
+      if (!plant) break;
       auto it = mine.find(name);
-      if (it == mine.end() && (!pl || name.compare(0, pl, prefix) != 0)) continue;
+      bool prefixed = false;
+      for (const std::string& prefix : prefixes) {
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+          prefixed = true;
+          break;
+        }
+      }
+      if (it == mine.end() && !prefixed) continue;
       const u32 where = addr + img.slide;
       if (where < at || where + 4 > at + len) continue;
       // The private mode record layout below is known only for this build.
@@ -561,8 +645,9 @@ bool Process::read_image(MappedImage& img) {
   if (img.read) return img.usable;
   img.read = true;
   u32 text_vmaddr = 0, text_fileoff = 0;
-  if (!read_exports(img.path, img.slice_offset, arch_ == Arch::PPC, text_vmaddr, text_fileoff,
-                    img.exports, img.data_exports))
+  const bool powerpc = arch_ == Arch::PPC;
+  if (!read_exports(img.path, img.slice_offset, powerpc, text_vmaddr, text_fileoff, img.exports,
+                    img.data_exports, wanted_methods(img.path, powerpc)))
     return false;
   // Only the mapping of __TEXT says where the library went.
   img.usable = img.offset == img.slice_offset + text_fileoff;
@@ -677,6 +762,10 @@ bool Process::call_guest_args_checked(Thread& t, u32 fn, const std::vector<Guest
   }
   s.lr = kPPCGuestReturnAddr;
   s.pc = fn & ~3u;
+  // A call through a pointer arrives with the function's own address in
+  // r12, and code built to run at any address (an Objective-C method, called
+  // by objc_msgSend that way) finds its data from it.
+  s.gpr[12] = fn & ~3u;
   t.returned = false;
   const int status = run_ppc(t);
   const u32 value = s.gpr[3];

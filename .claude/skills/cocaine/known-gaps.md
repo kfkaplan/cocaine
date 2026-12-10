@@ -904,11 +904,60 @@ guarantees; the limitations above remain applicable.
   CarbonCore, not yet understood), so it writes to an empty path plus `~`,
   which lands in the system root as `sysroots/10.5/~`. Harmless: the
   database is built again in memory on each run.
-- Leopard's open and save panels don't work: the file browser stays
-  blank, and VLC's Browse button crashes in `DASessionScheduleWithRunLoop`
-  (no disk arbitration daemon). Tried on 2026-11-20 and rolled back: running
-  diskarbitrationd, and showing this Mac's picker in NSOpenPanel's place.
-  Opening Leopard's panel at all upsets the program's window server traffic
-  (oversized event messages, replies landing on the wrong call,
-  `CGSAddTrackingRect` errors), leaving its dialogs unresponsive; that is
-  the thing to fix first.
+- A few file system calls Leopard's libraries make while saving and copying
+  are not there yet. Each is logged once as "unimplemented system call" and
+  fails with "not supported".
+  - `fsetxattr` (237): `NSString writeToFile:atomically:encoding:error:` and
+    TextEdit store a text file's encoding as an extended attribute. The file
+    is written without it. Extended attributes are also listed as none and
+    read as absent.
+  - `chmod_extended` and `fchmod_extended` (282, 283): `copyItemAtPath:`
+    uses them to give the copy its source's permissions and access control
+    list in one go. The copy is made and has the permissions (checked);
+    whether a list on the source reaches it is not checked. The C library's
+    `acl_set_file` family is built on them too, so a guest can set a list
+    only through `setattrlist`, as Carbon does. The `stat_extended` family
+    still reports every file as having no list; `getattrlist` reports the
+    real one.
+  - `exchangedata` (223): only Carbon's `FSExchangeObjects` uses it, and it
+    fails. Cocoa's saves don't need it: they go through
+    `FSPathReplaceObject`, which renames. On an APFS disk Carbon answers -50
+    by itself without asking the kernel; on HFS+ it asks. Swapping the two
+    names (`renamex_np` with `RENAME_SWAP`) would not be the same thing:
+    `exchangedata` swaps the contents and leaves each name with its file ID,
+    and which file a guest's FSRef names after a swap of names hasn't been
+    checked.
+- Open and save panels are this Mac's file picker (how-it-works.md, "Open
+  and save panels"); Leopard's own is never built. What that leaves out:
+  - Carbon file dialogs (Navigation Services) aren't shown. The program is
+    told the person cancelled, where it used to die. A stand-in needs the
+    reply record built (file references in an Apple event list) and the
+    program's event callback called.
+  - The panel's delegate isn't asked anything: `panel:shouldShowFilename:`,
+    `panel:isValidFilename:` and `panel:userEnteredFilename:confirmed:` are
+    never called, so an app that greys files out or checks names itself
+    doesn't get to.
+  - An accessory view (TextEdit's encoding menu, an export format's
+    options) is kept alive but never shown: its controls stay as the app
+    left them.
+  - iCloud Drive and `~/Library/CloudStorage` can't be picked. They are
+    inside the real Library, which guests don't see; the picker says the
+    app can't reach that place. Letting those two folders through is a
+    small change to `private_home_path` and bends the rule that guests
+    never touch the real Library.
+  - A disk the guest's volume list doesn't hold (one not under `/Volumes`)
+    is refused too, and so is one of this Mac's top-level folders picked as
+    a folder.
+  - The helper is a child of the guest's process. A guest that waits for
+    "any child" could collect it (cocaine then takes it as gone), and a
+    guest with a SIGCHLD handler sees one signal more per panel. Leopard's
+    Foundation waits for its children by number, so nothing on hand does.
+  - The asking thread waits for the answer. Its own signal handlers run
+    after the panel answers, and the menu title a key shortcut lights up
+    (File, for Command-O) stays lit while a modal panel is up.
+  - An app that puts the panel on the screen itself (`makeKeyAndOrderFront:`,
+    its own modal session) gets an empty window.
+  - Only AppKit 10.5.0's method names are proven. If another build lacks
+    one, nothing is taken over, a warning names it, and Leopard's own panel
+    is what the app gets: the file browser stays blank and the program dies
+    in `DASessionScheduleWithRunLoop` (no disk arbitration daemon).
