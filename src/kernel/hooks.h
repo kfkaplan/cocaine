@@ -21,6 +21,9 @@ struct Thread;
 // Host call numbers (see ppc.h): one to come back from a guest function
 // cocaine called, and from here up, one per function taken over.
 constexpr u32 kGuestReturnCall = 0x3FFF;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+constexpr u32 kClassicRunCall = 0x3FFE;
+#endif
 constexpr u32 kHookCallBase = 0x4000;
 // Where in the comm page the "come back" host call sits, for each CPU.
 constexpr u32 kPPCGuestReturnAddr = 0xFFFF9FF0u;
@@ -92,3 +95,12 @@ const HookLibrary* al_hook_libraries(size_t& n);
 const HookLibrary* audio_hook_libraries(size_t& n);
 // src/kernel/hooks.cpp: the window server's screen updates
 const HookLibrary* display_hook_libraries(size_t& n);
+const HookLibrary* menu_hook_libraries(size_t& n);
+// src/kernel/window_bridge.cpp: integrated mode's native window surfaces
+const HookLibrary* window_hook_libraries(size_t& n);
+// How the program's toolkit frames one of its windows (IntegratedWindowFrame
+// bits), from the menu bridge, which can ask it.
+void integrated_window_framed(u32 window, u32 frame, u32 title_height, u32 parent);
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+const HookLibrary* classix_hook_libraries(size_t& n);
+#endif

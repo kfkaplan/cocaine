@@ -258,3 +258,52 @@ Moved from the README on 2026-11-18. Each step, what was done and what was learn
      `gui-v1.0` on GitHub (SKILL.md, "Cocaine.app").
    On hold, by the user's choice: the Dock and Finder (apps launching other
    apps through Launch Services) and VLC playing video.
+9. **Under way.** Classix CFM execution for Classic PowerPC PEFs.
+   The guest allocator backs the opt-in CFM loader and partial InterfaceLib.
+   Shared event, window, QuickDraw, TextEdit, menu, file and resource paths
+   support portions of Classic application startup and interaction. Resource
+   updates use isolated storage; relaunch persistence remains unverified.
+   Sampled sound and tones use Core Audio, and a limited Mixed Mode bridge
+   services guest 68k sound drivers and VBL tasks. Driver audio has been
+   confirmed after the latest memory and resource-lookup changes.
+   Further work includes Window Manager and region semantics, drawing and
+   controls, file operations and directories, Apple Event delivery, broader
+   callback support, and validation across applications. See known-gaps.md for
+   current limitations.
+10. **macOS-integrated windows for Leopard apps.** `COCAINE_INTEGRATED=1`
+   (the launcher's Integrate switch for PowerPC and 32-bit Intel programs)
+   replaces the desktop viewer window with one borderless native window per
+   on-screen guest window, cropped from the same shared display file (since
+   replaced by published backing stores, Mac title bars and mirrored
+   geometry; see below). The
+   window list comes from a guest Python helper watching Leopard's public
+   `CGWindowListCopyWindowInfo`, spawned the way the clipboard bridge's
+   helper is; input returns down the ordinary pipe as absolute guest display
+   coordinates, so the guest's own window server does all moving and
+   ordering and nothing is injected into it. Verified with TextEdit: the
+   guest menu bar and document window appeared as native host windows at
+   their guest geometry. Scale modes and pointer capture do not apply; the
+   guest desktop is not shown (SKILL.md's how-it-works, "Windows").
+   Cropping the display kept every window inside the guest display's
+   bounds (clipped under the Dock, stopped at its edges), and a larger
+   display or per-window screen capture didn't change that. Each guest
+   program now publishes its windows' own backing stores as they flush
+   (`window_bridge.cpp`): CoreGraphics' local `__CGSFlushWindowRegion` alone
+   saw only the menu bar; a window context's `CGContextFlush` goes through
+   `CGSDeviceSynchronize` instead, found by scanning PowerPC CoreGraphics
+   for calls into the flush helpers. Native drags are handed to macOS once
+   the guest starts moving its window, with the guest's drag undone.
+   Verified with GL Golf through the GUI: no Leopard desktop, the main,
+   About and Preferences windows drag anywhere, and the game plays.
+   Then the remaining limits: each program's menu bridge observer also
+   describes its windows (Cocoa style mask and `contentRectForFrameRect:`,
+   Carbon attributes, class and title-bar region) into the surface header,
+   so titled windows get Mac title bars with the guest's cropped off, and
+   it takes close, move and resize requests on the same socket. Native
+   moves and resizes are mirrored into the guest, whose display now matches
+   the main screen. Windows drawn straight to the display publish a header
+   only and are cropped from the composed display; a captured display (a
+   shield window of level 1000 or more covering it) fills the main screen;
+   pointer hold works as in the desktop viewer. Checked headless with GL
+   Golf (main window titled, closable, minimizable, 22-pixel title bar;
+   move, resize and close requests obeyed) and by `leopard-window-*`.

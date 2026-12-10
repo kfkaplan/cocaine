@@ -1,0 +1,23 @@
+#pragma once
+
+int sound_manager_version_callback_test();
+int sound_input_test();
+int sound_recording_test();
+int dialog_residency_hints_test();
+int alert_trace_test();
+int grow_zone_test();
+int resource_disk_size_test();
+int resource_attributes_test();
+int open_df_directory_test();
+int memory_reservation_test();
+int application_limit_test();
+int os_trap_patching_test();
+int new_control_test();
+int new_window_storage_test();
+int new_window_test();
+int dialog_backend_test();
+int monochrome_bitmap_test();
+int text_width_test();
+int port_size_test();
+int pixel_pattern_test();
+int standard_file_test();

@@ -43,7 +43,7 @@ struct ContentView: View {
     .padding()
     .onAppear {
       // Straight to running things once everything's set up.
-      if !chosen && model.isReady { tab = .run }
+      if !chosen && model.isReadyForTarget { tab = .run }
       chosen = true
     }
   }
@@ -82,30 +82,6 @@ struct StatusRow: View {
     case .bad: return .red
     case .warn: return .orange
     case .unknown: return .secondary
-    }
-  }
-}
-
-/// Command output, following along as it comes.
-struct LogView: View {
-  @ObservedObject var log: LogBuffer
-
-  var body: some View {
-    ScrollViewReader { proxy in
-      ScrollView {
-        Text(log.lines.map { $0.isEmpty ? " " : $0 }.joined(separator: "\n"))
-          .font(.system(.caption, design: .monospaced))
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .textSelection(.enabled)
-          .id("log")
-          .padding(8)
-      }
-      .background(Color(nsColor: .textBackgroundColor))
-      .clipShape(RoundedRectangle(cornerRadius: 6))
-      .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
-      .onChange(of: log.lines.count) { _, count in
-        if count > 0 { proxy.scrollTo("log", anchor: .bottom) }
-      }
     }
   }
 }
@@ -333,7 +309,7 @@ struct RunView: View {
             Spacer()
             Button("Choose…") {
               if let url = choosePath(directory: false, types: [.application, .unixExecutable, .item],
-                                      message: "Choose an old PowerPC or Intel Mac app") {
+                                      message: "Choose an old 68k, PowerPC or Intel Mac app") {
                 model.target = url
               }
             }
@@ -357,10 +333,27 @@ struct RunView: View {
           if let note = modeNote {
             Text(note).font(.caption).foregroundStyle(.orange)
           }
+          if model.targetArchitectures.contains(.classic68k) {
+            Toggle("Integrate windows and menus with macOS", isOn: $model.integratedClassic68k)
+              .disabled(model.running)
+            Text("Experimental - turn off to use the desktop viewer.")
+              .font(.caption).foregroundStyle(.secondary)
+          } else if !model.targetArchitectures.intersection([.powerpc, .intel]).isEmpty &&
+                      model.targetArchitectures.intersection([.classicPEF]).isEmpty {
+            Toggle("Integrate windows with macOS", isOn: $model.integratedOSX)
+              .disabled(model.running)
+            Text("Experimental - each guest window becomes a Mac window. Turn off to use the desktop viewer.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+          if model.targetArchitectures.contains(.classicPEF) {
+            Toggle("Trace QuickDraw drawing", isOn: $model.traceClassixDrawing)
+              .disabled(model.running)
+          }
         }
       }
       .formStyle(.grouped)
-      .frame(maxHeight: 220)
+      .frame(maxHeight: model.targetArchitectures.isEmpty ? 220 :
+        model.targetArchitectures.contains(.classicPEF) ? 320 : 280)
 
       HStack {
         if model.running {
@@ -370,12 +363,12 @@ struct RunView: View {
           Button("Kill All") { Task { await model.killAll() } }
           Button("Stop") { model.stop() }
         } else {
-          Text(readiness).foregroundStyle(model.isReady ? .secondary : Color.orange)
+          Text(readiness).foregroundStyle(model.isReadyForTarget ? .secondary : Color.orange)
           Spacer()
           Button("Kill All") { Task { await model.killAll() } }
           Button("Run") { Task { await model.run() } }
             .keyboardShortcut(.defaultAction)
-            .disabled(!canRun)
+            .disabled(!model.canRunTarget)
         }
       }
       LogView(log: model.runLog)
@@ -383,27 +376,25 @@ struct RunView: View {
     .onAppear { model.refresh() }
   }
 
-  private var canRun: Bool {
-    guard model.isReady, model.target != nil else { return false }
-    let archs = model.targetArchitectures
-    if archs.isEmpty || archs == .modern { return false }
-    switch model.mode {
-    case .auto: return true
-    case .powerpc: return archs.contains(.powerpc)
-    case .intel: return archs.contains(.intel)  // without the keys, command line programs still run
-    }
-  }
-
   private var readiness: String {
-    if !model.isBuilt { return "Cocaine isn't built yet - see the install tab." }
     if !model.sysrootReady { return "Import Leopard's system root first - see the install tab." }
+    if !model.targetArchitectures.intersection([.classicPEF, .classic68k]).isEmpty {
+      return model.classixBinaryExists
+        ? "Output"
+        : "Build the experimental Classix target first - see the README for the command."
+    }
+    if !model.isBuilt { return "Cocaine isn't built yet - see the install tab." }
     return "Output"
   }
 
   private var modeNote: String? {
     let archs = model.targetArchitectures
     guard model.target != nil else { return nil }
-    if archs.isEmpty || archs == .modern { return "That doesn't look like a PowerPC or 32-bit Intel program..." }
+    if archs.isEmpty || archs == .modern { return "That doesn't look like a 68k, PowerPC or 32-bit Intel program..." }
+    if archs.contains(.classic68k) {
+      if model.mode == .intel { return "This program has no 32-bit Intel code..." }
+      return "Classic 68k support is experimental - most programs do not work yet..."
+    }
     if archs.contains(.classicPEF) {
       if model.mode == .intel { return "This program has no 32-bit Intel code..." }
       return "PowerPC PEF/CFM support is experimental - some programs may not run..."

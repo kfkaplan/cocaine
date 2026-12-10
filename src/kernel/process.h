@@ -15,6 +15,11 @@
 #include "cpu/x86/x86.h"
 #include "macho/macho.h"
 #include "mem/guest_memory.h"
+#include "session/pacing.h"
+
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+struct ClassicLaunch;
+#endif
 
 struct Options {
   std::string sysroot;      // Mac OS X system root: where dyld and system libraries come from
@@ -24,9 +29,13 @@ struct Options {
   bool stats = false;       // print instruction count and speed at exit
   u64 max_insns = ~0ull;    // stop after this many guest instructions
   std::string self_path;    // where the cocaine program itself is, for running guest exec()
+  std::string host_app_path;  // original guest executable, for the host viewer's Dock identity
   std::string argv0;        // what the guest sees as argv[0], if not its own path
   bool as_root = false;     // tell the guest it is root: system daemons insist on it
   std::string session;      // name of the session to join, if started by a guest of one
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  ClassicLaunch* classic_launch = nullptr;
+#endif
 };
 
 // One guest thread's CPU state. Only the member matching the process's
@@ -34,6 +43,15 @@ struct Options {
 struct Thread {
   PPCState ppc;
   X86State x86;
+  struct BlueBox {
+    bool enabled = false;
+    bool redirect_syscalls = false;
+    bool preemptive = false;
+    u32 descriptor = 0, table = 0, task_id = 0, task_env = 0;
+    u32 trap_vector = 0, syscall_vector = 0, interrupt_vector = 0, pending_vector = 0;
+    u32 msr = 0x0000d030;  // initial user MSR; only the assist's bits are modeled
+    u32 pending_interrupts = 0;
+  } bluebox;
   u32 self_port = 0;   // this thread's Mach port name
   std::atomic<bool> done{false};  // set when the thread has ended
   pthread_t host{};    // the host thread running it
@@ -116,6 +134,8 @@ constexpr u32 kPPCDisplaySizeAddr = 0xFFFF9FE0u;
 // A running guest program: its memory, its threads, and the fake Mac OS X
 // kernel that answers its system calls.
 class Process {
+  friend class LeopardClassicFileSystem;
+
  public:
   Process(Arch arch, GuestMemory& mem, const Options& opt);
 
@@ -129,8 +149,10 @@ class Process {
 
   bool low_latency_pacing(bool fallback) const {
     const uint32_t* state = pacing_control_.load(std::memory_order_acquire);
-    return state ? __atomic_load_n(state, __ATOMIC_RELAXED) != 0 : fallback;
+    return state ? (__atomic_load_n(state, __ATOMIC_RELAXED) & kSessionLowLatency) != 0 : fallback;
   }
+
+  const std::string& session_name() const { return session_name_; }
 
   // Called from the host signal handler when a memory access faults.
   void report_fault(int sig, const void* host_addr, const void* context = nullptr);
@@ -149,6 +171,10 @@ class Process {
     bool is_float = false;
   };
   u32 call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& args);
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  bool call_guest_checked(Thread& t, u32 fn, std::initializer_list<u32> args, u32& result);
+  bool call_guest_args_checked(Thread& t, u32 fn, const std::vector<GuestArg>& args, u32& result);
+#endif
   // Puts the wallpaper behind every window: run in loginwindow once the
   // session is ready (see wallpaper.cpp).
   void draw_wallpaper(Thread& t);
@@ -204,6 +230,17 @@ class Process {
   u32 machdep_call(Thread& t, u32 num, SysArgs& a);
   void ppc_fast_trap(Thread& t, u32 num);
 
+  // ---- bluebox.cpp: PowerPC Classic pseudo-kernel assists ----
+  void bluebox_fast_trap(Thread& t, u32 num);
+  bool bluebox_syscall(Thread& t);
+  bool bluebox_trap(Thread& t, u32 pc);
+  void bluebox_deliver_interrupts(Thread& t);
+  bool bluebox_page_valid(const Thread& t) const;
+  bool bluebox_descriptor_valid(const Thread& t) const;
+  void bluebox_enter(Thread& t, u32 vector);
+  void bluebox_exit(Thread& t);
+  void bluebox_bad_descriptor();
+
   // ---- paths.cpp ----
   // Where a path the guest names lives on the host. System directories are
   // redirected into the system root.
@@ -229,6 +266,7 @@ class Process {
     u32 slide = 0;
     bool read = false, usable = false;
     std::vector<std::pair<std::string, u32>> exports;  // name (no underscore), unslid address
+    std::vector<std::pair<std::string, u32>> data_exports;
   };
   bool read_image(MappedImage& img);
   std::vector<MappedImage> images_;

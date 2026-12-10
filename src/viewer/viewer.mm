@@ -23,6 +23,8 @@
 
 #include "viewer/viewer.h"
 #include "viewer/clipboard.h"
+#include "viewer/host_identity.h"
+#include "viewer/integrate.h"
 #include "session/pacing.h"
 
 enum class ViewerScale { Actual, Integer, Fit };
@@ -67,6 +69,19 @@ bool configure_host_display(std::string& error) {
   if (!viewer_scale_options(mode, legacyPixels, error)) return false;
   if (getenv("COCAINE_DISPLAY")) return true;
   @autoreleasepool {
+    // Integrated windows map the guest display one to one onto the Mac's
+    // main (menu bar) screen, so guest windows can sit and grow wherever
+    // their native windows do there.
+    const char* integrated = getenv("COCAINE_INTEGRATED");
+    if (integrated && !strcmp(integrated, "1") && NSScreen.screens.count) {
+      const NSRect frame = NSScreen.screens[0].frame;
+      char value[32];
+      snprintf(value, sizeof value, "%.0fx%.0f", std::clamp(frame.size.width, 640.0, 4096.0),
+               std::clamp(frame.size.height, 480.0, 4096.0));
+      if (setenv("COCAINE_DISPLAY", value, 0) == 0) return true;
+      error = std::string("cannot set COCAINE_DISPLAY: ") + strerror(errno);
+      return false;
+    }
     NSScreen* screen = NSScreen.mainScreen;
     const NSSize size = screen ? default_guest_display(
         NSMakeSize(screen.visibleFrame.size.width - 40, screen.visibleFrame.size.height - 60))
@@ -131,6 +146,10 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
   bool skipMove;                   // the next movement includes putting the pointer back
   double moveX, moveY;             // movement not yet amounting to a whole point
   uint32_t* pacingControl;
+  bool classicCursorHidden;
+  NSCursor* transparentCursor;
+  NSCursor* classicCursor;
+  uint32_t classicCursorGeneration;
 }
 - (void)show;
 - (void)hold:(bool)hold;
@@ -139,9 +158,67 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
 - (void)sizeToDisplay;
 - (void)chooseScale:(NSMenuItem*)item;
 - (void)toggleLowLatency:(NSMenuItem*)item;
+- (void)syncClassicCursor;
 @end
 
 @implementation CocaineDisplayView
+- (void)resetCursorRects {
+  [super resetCursorRects];
+  if (classicCursorHidden) {
+    if (!transparentCursor) {
+      NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+      NSBitmapImageRep* pixels = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
+          pixelsWide:16 pixelsHigh:16 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+          isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+      if (!pixels.bitmapData) {
+        fprintf(stderr, "cocaine: cannot create transparent Classic cursor\n");
+        return;
+      }
+      memset(pixels.bitmapData, 0, pixels.bytesPerRow * pixels.pixelsHigh);
+      [image addRepresentation:pixels];
+      transparentCursor = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+    }
+    [self addCursorRect:[self imageRect] cursor:transparentCursor];
+  } else {
+    [self addCursorRect:[self imageRect] cursor:classicCursor ?: NSCursor.arrowCursor];
+  }
+}
+- (void)syncClassicCursor {
+  const bool hidden = pacingControl &&
+      (__atomic_load_n(pacingControl, __ATOMIC_ACQUIRE) & kSessionClassicCursorHidden);
+  bool changed = hidden != classicCursorHidden;
+  classicCursorHidden = hidden;
+  if (pacingControl) {
+    SessionCursor cursor;
+    uint32_t generation = classicCursorGeneration;
+    if (read_session_cursor(pacingControl, generation, cursor)) {
+      NSCursor* shape = nil;
+      if (cursor.custom) {
+        NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
+            pixelsWide:16 pixelsHigh:16 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+        if (!bitmap.bitmapData) {
+          fprintf(stderr, "cocaine: cannot create Classic viewer cursor image\n");
+          return;
+        }
+        for (unsigned y = 0; y < 16; ++y)
+          memcpy(bitmap.bitmapData + y * bitmap.bytesPerRow, cursor.rgba.data() + y * 64, 64);
+        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+        [image addRepresentation:bitmap];
+        shape = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(cursor.h, cursor.v)];
+        if (!shape) {
+          fprintf(stderr, "cocaine: cannot create Classic viewer cursor\n");
+          return;
+        }
+      }
+      classicCursor = shape;
+      classicCursorGeneration = generation;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  [self.window invalidateCursorRectsForView:self];
+}
 - (NSRect)imageRect {
   const CGFloat backing = self.window.backingScaleFactor ?: 1;
   return viewer_image_rect(width, height, self.bounds, backing, scaleMode, legacyPixelScale);
@@ -159,6 +236,7 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
   self.layer.contentsScale = backing;
   picture.contentsScale = backing;
   [CATransaction commit];
+  [self.window invalidateCursorRectsForView:self];
 }
 - (void)layout {
   [super layout];
@@ -194,9 +272,9 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
 }
 - (void)toggleLowLatency:(NSMenuItem*)item {
   if (!pacingControl) return;
-  const uint32_t value = __atomic_load_n(pacingControl, __ATOMIC_RELAXED) ? 0 : 1;
-  __atomic_store_n(pacingControl, value, __ATOMIC_RELAXED);
-  item.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+  const uint32_t value = __atomic_fetch_xor(pacingControl, kSessionLowLatency, __ATOMIC_RELAXED) ^
+                         kSessionLowLatency;
+  item.state = (value & kSessionLowLatency) ? NSControlStateValueOn : NSControlStateValueOff;
 }
 // Hands the layer the picture as it is now. The guest's pixels are 32 bits
 // each with the unused byte first, in the guest CPU's byte order. They are
@@ -355,6 +433,7 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
 }
 - (void)tick:(NSTimer*)timer {
   if (__atomic_load_n(frame, __ATOMIC_ACQUIRE) != shown) [self show];
+  [self syncClassicCursor];
   const uint32_t at = __atomic_load_n(held, __ATOMIC_ACQUIRE);
   const uint32_t now = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
   const bool active = NSApp.isActive && self.window.isKeyWindow;
@@ -372,7 +451,12 @@ static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale m
 @end
 
 int run_viewer(const char* path, const std::string& session,
-               const std::string& self, const std::string& sysroot) {
+               const std::string& self, const std::string& sysroot,
+               const std::string& host_app_path) {
+  // COCAINE_INTEGRATED=1 presents each guest window as a native macOS window
+  // instead of the one desktop window.
+  if (const char* integrated = getenv("COCAINE_INTEGRATED"); integrated && !strcmp(integrated, "1"))
+    return run_integrated_viewer(path, session, self, sysroot, host_app_path);
   const int fd = open(path, O_RDONLY);
   struct stat st;
   if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(DisplayFileHeader)) return 1;
@@ -388,7 +472,9 @@ int run_viewer(const char* path, const std::string& session,
   unlink(path);  // it lives on for as long as the two programs have it mapped
 
   @autoreleasepool {
+    void* identity = cocaine_host_identity_prepare(host_app_path.c_str());
     [NSApplication sharedApplication];
+    cocaine_host_identity_apply(identity);
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSScreen* screen = NSScreen.mainScreen;
     const NSRect room = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
@@ -397,6 +483,7 @@ int run_viewer(const char* path, const std::string& session,
     std::string error;
     if (!viewer_scale_options(mode, legacyPixels, error)) {
       fprintf(stderr, "%s\n", error.c_str());
+      cocaine_host_identity_dispose(identity);
       return 1;
     }
     const NSSize size = viewer_content_size(head->width, head->height, mode, legacyPixels, screen);
@@ -432,10 +519,13 @@ int run_viewer(const char* path, const std::string& session,
     [view.layer addSublayer:view->picture];
     window.contentView = view;
     [view layoutPicture];
+    NSString* appName = host_identity_name(identity);
+    if (!appName.length) appName = @"cocaine";
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
-    NSMenuItem* appItem = [menu addItemWithTitle:@"cocaine" action:nil keyEquivalent:@""];
-    NSMenu* appMenu = [[NSMenu alloc] initWithTitle:@"cocaine"];
-    NSMenuItem* quit = [appMenu addItemWithTitle:@"Quit cocaine" action:@selector(performClose:) keyEquivalent:@"q"];
+    NSMenuItem* appItem = [menu addItemWithTitle:appName action:nil keyEquivalent:@""];
+    NSMenu* appMenu = [[NSMenu alloc] initWithTitle:appName];
+    NSMenuItem* quit = [appMenu addItemWithTitle:[@"Quit " stringByAppendingString:appName]
+                                         action:@selector(performClose:) keyEquivalent:@"q"];
     quit.target = window;
     appItem.submenu = appMenu;
     NSMenuItem* viewItem = [menu addItemWithTitle:@"View" action:nil keyEquivalent:@""];
@@ -455,7 +545,7 @@ int run_viewer(const char* path, const std::string& session,
     latency.target = view;
     latency.enabled = view->pacingControl != nullptr;
     if (view->pacingControl)
-      latency.state = __atomic_load_n(view->pacingControl, __ATOMIC_RELAXED)
+      latency.state = (__atomic_load_n(view->pacingControl, __ATOMIC_RELAXED) & kSessionLowLatency)
                           ? NSControlStateValueOn : NSControlStateValueOff;
     viewItem.submenu = viewMenu;
     NSApp.mainMenu = menu;
@@ -484,6 +574,7 @@ int run_viewer(const char* path, const std::string& session,
                                                       object:NSApp queue:nil
                                                   usingBlock:^(NSNotification* note) {
                                                     stop_clipboard_bridge();
+                                                    cocaine_host_identity_dispose(identity);
                                                   }];
     // Twice a screen's usual refresh rate; a tick with nothing new costs nothing.
     NSTimer* timer = [NSTimer timerWithTimeInterval:1.0 / 120 target:view selector:@selector(tick:) userInfo:nil repeats:YES];

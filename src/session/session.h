@@ -8,4 +8,5 @@
 // first program is one that will want the window server. Returns an exit
 // status.
 int run_session_server(const std::string& self_path, const std::string& sysroot, int root_pid,
-                       const std::string& name, bool powerpc, bool windows);
+                       const std::string& name, bool powerpc, bool windows,
+                       const std::string& host_app_path);

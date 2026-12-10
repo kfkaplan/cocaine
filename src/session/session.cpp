@@ -158,8 +158,9 @@ std::string to_string(CFTypeRef v) {
 class Server {
  public:
   Server(const std::string& self_path, const std::string& sysroot, pid_t root,
-         const std::string& name, bool powerpc, bool windows)
-      : self_path_(self_path), sysroot_(sysroot), name_(name), root_(root), windows_first_(windows),
+         const std::string& name, bool powerpc, bool windows, const std::string& host_app_path)
+      : self_path_(self_path), sysroot_(sysroot), name_(name), host_app_path_(host_app_path),
+        root_(root), windows_first_(windows),
         big_endian_(powerpc) {}
 
   int run();
@@ -187,7 +188,7 @@ class Server {
   void send(mach_port_t to, s32 id, bool be, const std::vector<u8>& guest, mach_port_t port,
             mach_msg_type_name_t how);
 
-  std::string self_path_, sysroot_, name_;
+  std::string self_path_, sysroot_, name_, host_app_path_;
   pid_t root_;
   // The guests' bootstrap port; the port new processes find by the session's
   // name; and where the kernel reports on service ports.
@@ -595,6 +596,10 @@ void Server::launch(Job& job) {
   if (job.as_root) cmd.push_back("--as-root");
   cmd.push_back("--session");
   cmd.push_back(name_);
+  if (!host_app_path_.empty()) {
+    cmd.push_back("--host-app");
+    cmd.push_back(host_app_path_);
+  }
   if (g_verbosity > 1) cmd.push_back("-v");
   if (getenv("COCAINE_DAEMON_STRACE")) cmd.push_back("--strace");  // for working on cocaine itself
   cmd.push_back("--");
@@ -1378,6 +1383,13 @@ void Server::shut_down() {
   }
   rmdir(shm.c_str());
   unlink((dir + "/gl-pacing").c_str());
+  if (DIR* d = opendir(dir.c_str())) {
+    while (const dirent* e = readdir(d)) {
+      if (strncmp(e->d_name, "menus-", 6) == 0 || strncmp(e->d_name, "window-", 7) == 0)
+        unlink((dir + "/" + e->d_name).c_str());
+    }
+    closedir(d);
+  }
   rmdir(dir.c_str());
   if (syslog_ >= 0) unlink((sysroot_ + "/private/var/run/syslog").c_str());
 }
@@ -1497,7 +1509,8 @@ int Server::run() {
 }  // namespace
 
 int run_session_server(const std::string& self_path, const std::string& sysroot, int root_pid,
-                       const std::string& name, bool powerpc, bool windows) {
-  Server server(self_path, sysroot, (pid_t)root_pid, name, powerpc, windows);
+                       const std::string& name, bool powerpc, bool windows,
+                       const std::string& host_app_path) {
+  Server server(self_path, sysroot, (pid_t)root_pid, name, powerpc, windows, host_app_path);
   return server.run();
 }

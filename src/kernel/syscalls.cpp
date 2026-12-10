@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -144,6 +145,7 @@ SysRet result(long r) { return r < 0 ? SysRet::err(errno) : SysRet::ok((u32)r); 
 // Mach traps, which just return a value in r3.
 void Process::ppc_syscall(Thread& t) {
   PPCState& s = t.ppc;
+  if (bluebox_syscall(t)) return;
   SysArgs a;
   a.big_endian = true;
   for (int i = 0; i < 8; i++) a.w[i] = s.gpr[3 + i];
@@ -190,6 +192,12 @@ void Process::ppc_syscall(Thread& t) {
 void Process::ppc_fast_trap(Thread& t, u32 num) {
   PPCState& s = t.ppc;
   switch (num) {
+    case 0x6005:
+    case 0x6006:
+    case 0x6007:
+    case 0x7FFA:
+      bluebox_fast_trap(t, num);
+      break;
     case 0x7FF1:  // set this thread's pthread pointer; user code reads it back as SPRG3
       s.sprg3 = s.gpr[3];
       break;
@@ -1157,15 +1165,72 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
       r = sys_socket_call(num, a);
       break;
 
-    // Extended attributes: none.
+    // Extended attributes: descriptor-based Finder and resource metadata only.
     case 240:  // listxattr
     case 241:  // flistxattr
       r = SysRet::ok(0);
       break;
     case 234:  // getxattr
-    case 235:  // fgetxattr
       r = SysRet::err(ENOATTR);
       break;
+    case 235: {  // fgetxattr
+      const int fd = a.i();
+      const std::string name = path_arg();
+      const u32 buffer = a.u(), size = a.u(), position = a.u();
+      const int options = a.i();
+      if (bad || (size && !mem_.range_ok(buffer, size))) {
+        r = SysRet::err(EFAULT);
+      } else if (name != XATTR_RESOURCEFORK_NAME && name != XATTR_FINDERINFO_NAME) {
+        r = SysRet::err(ENOATTR);
+      } else {
+        r = result(fgetxattr(fd, name.c_str(), size ? mem_.host(buffer) : nullptr,
+                            size, position, options));
+      }
+      break;
+    }
+    case 237: {  // fsetxattr
+      const int fd = a.i();
+      const std::string name = path_arg();
+      const u32 buffer = a.u(), size = a.u(), position = a.u();
+      const int options = a.i();
+      struct stat status{};
+      char path[PATH_MAX], resolved[PATH_MAX], root[PATH_MAX];
+      if (bad || (size && !mem_.range_ok(buffer, size))) {
+        r = SysRet::err(EFAULT);
+      } else if ((name != XATTR_RESOURCEFORK_NAME && name != XATTR_FINDERINFO_NAME) ||
+                 (name == XATTR_FINDERINFO_NAME && size != 32) || position || options) {
+        r = SysRet::err(EPERM);
+      } else if (fstat(fd, &status) < 0) {
+        r = SysRet::err(errno);
+      } else if ((!S_ISREG(status.st_mode) ||
+                  (status.st_nlink != 1)) &&
+                 !(name == XATTR_FINDERINFO_NAME && S_ISDIR(status.st_mode))) {
+        r = SysRet::err(EPERM);
+      } else {
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags < 0) {
+          r = SysRet::err(errno);
+        } else if ((flags & O_ACCMODE) == O_RDONLY &&
+                   !(name == XATTR_FINDERINFO_NAME && S_ISDIR(status.st_mode))) {
+          r = SysRet::err(EBADF);
+        } else if (fcntl(fd, F_GETPATH, path) < 0 || !realpath(path, resolved) ||
+                   !realpath(opt_.sysroot.c_str(), root)) {
+          r = SysRet::err(errno);
+        } else {
+          const std::string filename(resolved), sysroot(root);
+          const std::string prefix = sysroot + "/";
+          const std::string writable = prefix + ".cocaine/";
+          if (filename.compare(0, prefix.size(), prefix) == 0 &&
+              filename.compare(0, writable.size(), writable) != 0) {
+            r = SysRet::err(EROFS);
+          } else {
+            r = result(fsetxattr(fd, name.c_str(), size ? mem_.host(buffer) : nullptr,
+                                size, 0, 0));
+          }
+        }
+      }
+      break;
+    }
 
     // ---- identity ----
     case 20: r = SysRet::ok((u32)getpid()); break;

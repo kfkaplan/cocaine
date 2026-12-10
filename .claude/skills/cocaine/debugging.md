@@ -18,6 +18,7 @@ environment variables, none of which change anything unless set:
 | `COCAINE_VIEWER_SNAPSHOT=file.png` | have the viewer save what its window shows, twelve seconds in |
 | `COCAINE_VIEWER_SCALE=actual` | viewer sizing: `actual` is one guest pixel per Mac logical point, `integer` uses the largest whole physical-pixel scale fitting the window, `fit` scales proportionally. Also in the View menu (Command-1/2/3). Takes precedence over `COCAINE_VIEWER_DOUBLE` |
 | `COCAINE_VIEWER_DOUBLE=0` | legacy override: one physical screen pixel per guest pixel, or two with `1`, fitting down if necessary. Only applies when explicitly set; game-specific defaults are retained. The View menu clears this override for that viewer |
+| `COCAINE_INTEGRATED=1` | macOS-integrated windows and standard Cocoa/Carbon menus for Leopard programs: each guest window's own backing store is published by `src/kernel/window_bridge.cpp` as `<session>/window-<id>` and shown in a native window (`src/viewer/integrate.mm`; `windows_guest.py` lists the windows); `src/kernel/menu_bridge.cpp` reads menus inside the guest and dispatches native selections on its main run loop. The guest display defaults to the Mac's main screen size in this mode. The launcher's "Integrate windows with macOS" switch sets it |
 | `COCAINE_NOTE_MSG=number,first-last` | log every process that sends one of those Mach requests, and the answer it gets |
 | `COCAINE_CALLS=address,address` | log each call a PowerPC guest makes to one of those addresses, with its arguments |
 | `COCAINE_WATCH=address` | log each PowerPC store of a word to that address, and the code that made it |
@@ -26,6 +27,18 @@ environment variables, none of which change anything unless set:
 | `COCAINE_TRACE_BYTES=n` | how many bytes of each Mach message `--strace` shows (48 unless set); more helps when working out a protocol |
 | `COCAINE_NOTE_PATCHES=file` | append a line to `file` each time CoreGraphics is mapped, saying how many of the display-size patches took |
 | `COCAINE_JIT=0` | interpret guest code instead of translating it |
+| `COCAINE_CLASSIX_MATH=1` | in an opt-in Classix build, route PPC `libSystem` `ceil` through Classix MathLib |
+| `COCAINE_CLASSIC_68K=1` | in an opt-in Classix build, run the experimental 68k CODE loader; `--max-insns` optionally bounds execution |
+| `COCAINE_CLASSIC_QD_BRIDGE=1` | with `COCAINE_CLASSIC_68K=1` and a Leopard sysroot, enable the partial in-process PowerPC QuickDraw and default-volume bridges; the separate PowerPC bootstrap has a 500-million-instruction limit |
+| `COCAINE_CLASSIC_PRESENT=1` | with the 68k QuickDraw bridge, present its session-sized 8-bit screen through Leopard's window server and enable limited mouse and keyboard input; uses the normal display size and viewer scaling modes, but full window management is not supported |
+| `COCAINE_CLASSIC_INTEGRATED=1` | opt-in native macOS windows and menus for the standalone 68k QuickDraw bridge instead of the whole-desktop viewer; the launcher's 68k integration switch explicitly sets this to `1` or `0` and defaults to off. Leopard runs still use the desktop viewer |
+| `COCAINE_CLASSIC_LOCAL_SCRAP=1` | opt into process-local 68k Scrap Manager data instead of sharing the integrated host clipboard |
+| `COCAINE_CLASSIX_TRACE_CALLS=file` | in an opt-in Classix build, append each native PPC callback's symbol name, input registers and up to 8 saved LRs from the stack back chain (`bt=`), followed by its `r3` result when it returns; `FillRect` records port, bounds, pattern, colors, surface size and dirty region, while `DrawPicture` records the PICT, port, rect, context/image dimensions, destination, transform and clip |
+| `COCAINE_CLASSIX_TRACE_DRAWING=1` menu diagnostics | `CLASSIX_MENU_SELECTION_TRACE` records native menu-selection requests and results, including cancellations |
+| `COCAINE_CLASSIX_TRACE_DRAWING=1` | in an opt-in Classix build, print `DrawPicture`, `CopyBits`, `FillRect` and `EraseRect` details, screen-port opens and closes, `InvalRect` calls, up to 64 QuickDraw random reseeds, bounded local/global coordinate conversions and TextEdit geometry, full-port clears, large `CopyBits` source-pixel hashes, bounded palette-animation calls and recolored-pixel counts, `BeginUpdate`/`EndUpdate` window, caller and dirty-rectangle details, port transitions, non-null `GetNextEvent` results (event kind, message, caller, and mask), the first null result, up to eight PPC VBL install and removal results and 16 callback dispatches, the first PPC callback with procInfo `0x9802`'s target, TOC, and 32 instruction words, and native callback names to standard error; the Run tab's QuickDraw trace toggle enables it for PEF runs and it is off by default, while an inherited nonzero value still enables it; interpreter trace settings are cached for the process lifetime |
+| `COCAINE_CLASSIX_TRACE_IMPORTS=1` | in an opt-in Classix build, log symbols resolved from native libraries |
+| `COCAINE_CLASSIX_TRACE_SOUND=0` | in an opt-in Classix build, suppress routine InterfaceLib, Sound Manager, MixedMode 68k and PPC callbacks (including PPC target/resolved-address lines, the first 256 unique PCs and code words in the first selector-0x00, selector-0x07, selector-0x0d, and selector-0x0f callbacks and scheduled-task callback, selector-21 VBL instruction traces, the last 12 instructions for the first eight nonzero scheduled VBL returns or when a callback hits an unsupported trap, Mixed Mode descriptor, or unmapped-memory fault, with register/stack context for unsupported descriptor dispatch, and MDRV work-area, state, and 16-byte data-target summaries for the first eight callbacks then every 60th callback; reads and writes across the 0xC04-byte MDRV data allocation are logged up to 128 each), sound-resource (`snd `, MIDI, instrument, driver, effect, and song), and Gestalt traces; VIA reads and writes, including zero-value offset-0 accesses, are logged for the first 64 accesses each; non-silence SoundBase writes for the first 32 writes, and peaks for the first eight VBL blocks then once per second; errors remain visible |
+| `COCAINE_CLASSIC_SOUND_TIMING=1` | log monotonic timestamps for SoundBase underruns and the first overrun, and Classix native calls taking at least 30 ms; native call duration can include guest callbacks and VBL servicing |
 | `COCAINE_JIT_BARRIERS=1` | Intel translator: put a memory barrier after every guest instruction (an experiment in memory ordering; slow) |
 | `COCAINE_JIT_STATS=1` | on exit, say how much was translated and which instructions were left to the interpreter (AltiVec ones too: opcode 4 with the low 6 bits for the three-source forms, else the low 11); a number of seconds instead also reports then, for programs that don't end |
 | `COCAINE_FAULT_MEM=r6:160,@2eebd0:16` | when a PowerPC guest crashes, also print memory at those registers or addresses (the crash report always names the library each caller is in) |
@@ -41,7 +54,7 @@ environment variables, none of which change anything unless set:
 | `COCAINE_AL_DUMP=dir` | write each buffer of sound a game hands OpenAL to `dir`, one raw file each, 16-bit samples in this Mac's byte order, named by order, buffer, format and rate (see `src/al/al.cpp`) |
 | `COCAINE_AL_TRACE=1` | log each OpenAL call that leaves an error, and the source, listener and buffer-name calls with their arguments |
 | `COCAINE_AUDIO_DUMP=file` | also write everything the guest plays to `file`, as raw 44.1 kHz stereo 32-bit floats |
-| `COCAINE_FAULT_CODE=1` | when an Intel guest crashes, also print the code around the instruction and the native backtrace |
+| `COCAINE_FAULT_CODE=1` | when an Intel guest crashes, also print the code around the instruction and the native backtrace; also prints host backtraces for unmapped guest accesses. Classix PEF host faults additionally report the guest allocation containing the fault address; PPC interpreter failures dump registers, nearby code at the fault PC and LR, 32 bytes at r5, 48 bytes of stack memory, and up to 16 valid stack frames with saved-register areas. They also report the last 32 direct guest calls and the last negative signed-halfword load per register, including its base, offset, source address and memory at the time of the fault; these historical loads may no longer correspond to current register values. The GUI enables this for Classix PEF runs unless overridden |
 | `COCAINE_JIT_VERIFY=1` | run each translated Intel SSE instruction through the interpreter too, and report any difference |
 | `COCAINE_JIT_POISON=1` | report any read of flags the Intel translator decided nobody reads |
 | `COCAINE_JIT_SKIP=70,62` | leave those Intel SSE instructions (by second opcode byte) to the interpreter |
@@ -49,11 +62,204 @@ environment variables, none of which change anything unless set:
 | `COCAINE_JIT_WRITABLE=0` | Intel translator: interpret code in writable memory instead of translating it |
 | `COCAINE_JIT_MATHS=0` | have the Intel translator leave floating point and vector instructions to the interpreter, as it did at first |
 
+Drawing tracing also logs the first native call at each of up to 8192 PPC return addresses as `CLASSIX_DRAW_CALL`, to identify imported calls made by guest drawing routines.
+
+The QuickDraw trace also records bounded Classix dialog creation, user-item
+installation and drawing, modal update-filter results, and distinct TextBox
+rectangles, foreground and background colors, and background-color changes.
+It does not record TextBox contents.
+
+When ModalDialog finds a non-dialog front window, its error includes the guest
+caller, current port and up to 32 window addresses, kinds and visibility states.
+
+For Classix InterfaceLib changes, build `cocaine` (for example,
+`cmake --build build/classix --target cocaine`) to refresh the bundled
+`ClassixInterfaceLib`; building only `classix-interfacelib` leaves the bundle
+used by the launcher stale.
+
+Standard File regressions are `classix-standard-file` (ABI, callbacks, type
+filtering, working directories, cancellation and physical home privacy) and
+`classix-standard-file-ui` (head IPC, native panel presentation and cancellation).
+The filesystem tests create fixtures beneath their working directory.
+CTest injects the test-only `classix-test-home` interposer to give
+`classix-fsspec` and `classix-standard-file` a synthetic fixture home; production
+privacy code has no override, even when the checkout itself is in `~/Library`.
+`classix-file-eof-leopard` exercises the real Leopard-backed Classix data-fork
+transport; `classix-fsspec-leopard` exercises resource validation through the
+service, catalog enumeration, Finder metadata and FCB fork sizes. `classix-sound-file-api-leopard`
+checks service-backed sound reads and file-mark preservation.
+`classix-filesystem-client` checks descriptor passing, directory enumeration,
+resource and Finder metadata reads, Leopard catalog dates and fork sizes, and
+identity after a file's original pathname is replaced. Run from the checkout
+under `~/Library`, `classix-fsspec-leopard` exercises the catalog fallback,
+because the guest can't see its fixtures by path; run it from `/tmp` to use
+Leopard's catalog. `classic-runtime` checks the 68k File Manager bridge's
+refnum mapping, async completions and teardown against a fake, and
+`classic-launch` runs a 68k program that creates, writes, reads back and
+inspects a file through real Leopard CarbonCore, in both CPU modes.
+`classic-runtime` checks private resource-dialog text handles, mutation isolation
+and disposal without a presenter. `classic-integrated-native` runs synthetic
+DLOG/DITL guests through direct and callable traps, item/text/control access,
+TextEdit setup, user-item pen-state save/restore, modal filter callbacks and
+native radio/button clicks and text round-trips. Missing, truncated, unsupported
+and invalid-callback resources fail before modal presentation. These fixtures
+do not automate Widget Workshop or test microphone capture.
+`classic-integrated-standard-file-background` checks that hidden or disposed
+guest windows remain visible behind native open and save panels as non-interactive
+snapshots, and that closing the panel removes them.
+`classic-runtime-test --pixel-pattern` checks direct and callable 68k `FillCRgn`
+with complex regions; `classic-monochrome.py` checks Leopard rendering of color,
+monochrome and table-free pixel patterns with clipping in both CPU modes.
+`build/classix/classic-runtime-test --dialog-residency-hints` checks the obsolete
+68k `CouldDialog`, `FreeDialog`, `CouldAlert` and `FreeAlert` traps through direct,
+callable and auto-pop entries. They consume one signed-word ID and do nothing
+else, matching the System 7-and-later Dialog Manager rather than the original
+diskette-era resource-residency operations. The historical Dialog Manager's
+`CouldDialog`, `CouldAlert`, `FreeDialog` and `FreeAlert` entries all share
+`DoObsoleteExit` ([source](https://github.com/elliotnunn/supermario/blob/master/base/SuperMarioProj.1994-02-09/Toolbox/DialogMgr/DialogMgr.a)).
+The test checks absent/malformed resources, unchanged loaded-handle flags,
+no resource preloading, preserved resource-loading/error/alert-stage state and
+invalid stacks, without requiring Dialog Manager initialization or presentation.
+With `--trace`, 68k `Alert` logs substituted button/static-text labels before
+requiring integrated presentation, so alerts can be diagnosed headlessly.
+Quotes, backslashes, controls and non-ASCII MacRoman bytes are escaped; output
+is absent without `--trace`. `classic-runtime-test --alert-trace` checks this
+without a QuickDraw bridge or native presenter.
+`classic-runtime-test --grow-zone` checks 68k `SetGrowZone` registration through
+direct and callable OS traps, NIL removal, Pascal callback arguments/results,
+nonzero-result retries, zero-result termination, CPU/stack preservation and
+protected-handle resizing after a callback disposes an emergency handle.
+An unproductive callback is stopped with a diagnostic and allocation failure
+after 64 consecutive calls without increasing total free space or the largest
+free block (measured after purging/compaction). Actual incremental freeing resets
+the guard; tests cover 80 small frees, transient bookkeeping-only callbacks and
+a repeatedly positive callback that makes no heap progress.
+The default application arena invokes its callback only after compaction and
+purging fail; the needed size is the modeled arena's aligned physical allocation
+(it has no inline Classic block headers). `GZRootHnd`/`GZSaveHnd` exposes the
+protected handle during the call and is restored afterward. The callback bridge
+supports pointer/handle disposal, emptying and real handle-state operations;
+callbacks must not allocate, load code segments or present UI. Arbitrary custom
+heap allocation and custom/system-heap grow-zone execution remain unsupported.
+Semantics: [SetGrowZone](https://dev.os9.ca/techpubs/mac/Memory/Memory-125.html)
+and [MyGrowZone](https://dev.os9.ca/techpubs/mac/Memory/Memory-147.html).
+`classic-runtime-test --reserve-memory` checks `ReserveMem`/`ResrvMem`
+(`0xa040`, system variant `0xa440`) through direct/callable entries. Reservation
+plans a low-address contiguous gap by relocating unlocked handles upward,
+including across fixed pointers/locked handles without touching their storage;
+it does not allocate or retain a reservation. Compaction, purging and the
+existing application grow-zone recovery are used when necessary. Tests cover
+data preservation, the next handle's placement, unchanged free-byte counts,
+purging, system/default isolation, zero/negative requests and custom-zone errors.
+Both modeled heaps already have their full fixed extent; arbitrary custom zones
+and expanding those arenas remain unsupported.
+Reference: [ReserveMem](https://dev.os9.ca/techpubs/mac/Memory/Memory-98.html).
+`classic-runtime-test --application-limit` checks `SetApplLimit` (`0xa02d`)
+through direct/callable entries, including absolute byte limits, `MemErr`,
+`MaxApplZone` interoperability, application-versus-current-zone behavior and
+unchanged existing allocations. `ApplLimit` at low memory `0x130` starts at the
+modeled application arena's upper boundary (`0x00d00000`); supported setter
+calls update it without shrinking the already-expanded heap. Limits above that
+fixed arena and custom application zones return `memFullErr` without changing
+the limit. Direct low-memory replacement of the application-zone/limit globals
+remains unsupported by `MaxApplZone`; use the supported setter.
+Reference: [SetApplLimit](https://dev.os9.ca/techpubs/mac/Memory/Memory-140.html).
+`classic-runtime-test --os-trap-patching` checks per-runtime legacy
+`SetTrapAddress` (`0xa047`, compatibility `0xa147`), `SetOSTrapAddress`
+(`0xa247`) and existing `SetToolTrapAddress` (`0xa647`) interoperability.
+Legacy get/set calls classify the low nine-bit number identically:
+`0x00`–`0x4f`, `0x54` and `0x57` select the OS table; all other numbers select
+the toolbox table. Explicit OS/toolbox calls use their respective eight-/ten-bit
+indices. Getters read back installed patches, including invalid addresses;
+bad targets/stacks are rejected when dispatched, rather than silently ignored.
+OS A-line patch calls supply the full instruction in D1.w, preserve its high
+word on entry, restore D1/D2/A1/A2 and (unless bit 8 requests an A0 result) A0,
+and set N/Z from D0.w while clearing V/C and preserving X on return.
+The obsolete A046 getter retains its A0-return compatibility behavior.
+Saved native entries bypass the patch table for JMP head chains and JSR tail
+chains, retaining SYS/CLEAR/selector flags from a matching D1 instruction.
+Restoring an original native OS stub restores that entry's default variants.
+A raw JSR to a getter's returned patch address is a register-routine call, not
+an A-line dispatch: the caller supplies D1 flags and gets no dispatcher register
+preservation. Tests cover both paths, nested OS traps, originally unsupported OS
+entries, table isolation, restoration and independent runtime instances.
+This models application-local patches, not cross-process/system-wide patches or
+Apple's come-from patch machinery. The separate restricted callback interpreter
+does not gain general OS patch execution support.
+References: [SetTrapAddress](https://dev.os9.ca/techpubs/mac/OSUtilities/OSUtilities-186.html),
+[SetOSTrapAddress](https://dev.os9.ca/techpubs/mac/OSUtilities/OSUtilities-179.html)
+and [OS trap calling conventions](https://dev.os9.ca/techpubs/mac/OSUtilities/OSUtilities-170.html#HEADING170-71).
+`classic-runtime-test --resource-disk-size` checks `GetResourceSizeOnDisk`
+(`SizeResource`, `0xa9a5`) through direct, callable and auto-pop entries.
+The result uses the resource fork's parsed byte length, not the current handle
+size, and does not load or decompress data. Resized, emptied, unloaded,
+compressed and zero-length resources are covered; detached/released/nonresource
+and NIL handles return -1 with `resNotFound`. Resource forks remain read-only.
+Reference: [GetResourceSizeOnDisk](https://dev.os9.ca/techpubs/mac/MoreToolbox/MoreToolbox-82.html).
+`classic-runtime-test --resource-attributes` checks `GetResAttrs` (`0xa9a6`)
+through direct, callable and auto-pop entries. It returns the resource map's
+attribute byte in a zero-extended Pascal word, independently of Memory Manager
+handle flags, without loading even compressed resource data. Unloaded/emptied
+resources remain valid; detached, released, nonresource, NIL, arbitrary and
+corrupted handles return zero with `resNotFound`. A successful query clears
+`ResErr`, preserving `MemErr` and `ResLoad`. `SetResAttrs` remains unsupported.
+Reference: [GetResAttrs](https://dev.os9.ca/techpubs/mac/MoreToolbox/MoreToolbox-60.html).
+`classic-runtime-test --open-df-directory` checks non-hierarchical `OpenDF`
+(`HFSDispatch` selector `0x1a`, trap `0xa060`) with poisoned `ioDirID`.
+The bridge sends directory ID zero to `PBHOpenDFSync` to use the current
+working directory, then restores the caller's unused field; hierarchical
+`HOpenDF` (`0xa260`) keeps its explicit directory ID. Direct/callable forms and
+success/error results are checked against a fake backend without launching UI.
+`build/classix/classic-integrated-native-test --alert-icons` runs only the shared
+68k alert icon regressions: application/system monochrome and matching color
+resources, application-resource precedence, reload after `ReleaseResource` and
+`DetachResource` (including detached-data independence), enabled
+icon activation, disabled selection rejection, and missing/truncated/malformed
+icon resources. It bypasses the earlier dialog-control fixtures.
+`build/classix/classic-integrated-native-test --dialog-icons` runs the normal
+DLOG/DITL icon cases without creating a native presenter: application and system
+monochrome/color resources, live item lookup/replacement, redraws, color-icon
+disposal versus retained resource handles, enabled/disabled modal hits and
+missing/malformed resources, through direct and callable dialog traps.
+`build/classix/classic-integrated-native-test --dialog-pictures` checks enabled
+and disabled picture hits through direct and callable traps and native activation.
+`classic-integrated-native --keyboard-input` checks native keyboard delivery
+before a mouse click, `GetKeys`-only polling and its Classic bit layout, and
+Delete character translation without consuming the queued key events.
+`classic-runtime` checks that `StillDown` observes both the host mouse button
+and pending mouse events without dequeuing them, including a released button
+with an empty event queue.
+`classic-integrated-native --dialog-edit-text` checks full-letter visibility
+in an 11-by-15 Classic edit rectangle, both in the field and its active editor.
+`classix-alias-leopard` runs from `/tmp` so Leopard can see its fixtures and
+checks Classix alias creation, relative and minimal aliases, resolution after
+rename, handle growth and rejection of targets outside the exposed roots.
+
+Mixed Mode faults include the 68k A2 operand register. When a truncated
+24-bit pointer matches multiple guest mappings, the sound trace lists the
+conflicting full addresses and allocation names; the bridge rejects that
+read instead of selecting an unrelated allocation.
+
+QuickDraw copy traces sample guest-backed and surface-backed destinations separately,
+including copies rejected by clipping; `emptyAt` identifies the first empty
+intersection and `sample` is the count in that category.
+
 ## Tests
 
 ```bash
 ctest --test-dir build --output-on-failure
 ```
+
+For focused Classic window, desktop repaint and visibility checks, use
+`ctest --test-dir build/classix -R '^classic-window$' --output-on-failure`.
+It requires the Leopard sysroot and skips if that root is unavailable.
+The Classic runtime's named manager tests live in `tests/classic-runtime-*.cpp`;
+the shared fixtures are in `tests/classic-runtime-support.h`, while
+`tests/classic-runtime.cpp` retains the callback and end-to-end harness.
+The [README](../../../README.md#building-and-running) describes configuring
+the optional Classix build and running its `classic-` and `classix-` tests.
+The [Classic execution overview](how-it-works.md#classic-execution-paths)
+distinguishes standalone 68k, Classix PPC and Mixed Mode callbacks.
 
 Each test in `tests/guest/` is built as a guest program and as a reference,
 and the emulated program must print exactly what the reference prints, bit
@@ -117,6 +323,9 @@ src/kernel/         the fake kernel: process loading, BSD system calls, sysctl,
                     getattrlist, sockets, threads, processes, signals, IOKit
                     and its input system, decrypting protected programs, and
                     taking over guest library functions (hooks.cpp)
+                    Classic PPC lives in the optional Classix path; standalone
+                    68k execution is in classic68k.cpp, with trap routing in
+                    classic68k_traps.cpp and shared bridges in separate files
 src/session/        the session server, cocaine's stand-in for launchd
 src/viewer/         the window that shows the guest system's display
 src/gl/, src/al/    OpenGL and OpenAL for guests, done by the Mac's own

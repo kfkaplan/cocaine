@@ -203,7 +203,10 @@ makes `gui/build/Cocaine.zip` for a release. Releases are tagged `gui-vX.Y`
   written as 64 bytes to `<sysroot>/.cocaine/osk` with mode 600, removed to
   the Trash, never logged. `Architectures.of` reads the Mach-O, fat or
   PowerPC PEF header (an app's main program from its bundle) for the Run
-  tab's mode checks. PEF is identified but not yet allowed to run.
+  tab's mode checks. PEF/CFM targets use `build/classix/cocaine` and set
+  `COCAINE_CLASSIX_PEF=1`; the Run button stays disabled until that experimental
+  binary exists. Direct Finder launches still go through Leopard's
+  `LaunchCFMApp` and cannot resolve Classix's `InterfaceLib`.
   `killAll` (the Run tab's Kill All, since 1.3) counts with `pgrep -x cocaine`,
   sends `pkill -x cocaine`, and `-9` to any still there three seconds on; the
   exact name leaves the launcher itself (Cocaine) alone. Log lines are plain
@@ -217,12 +220,13 @@ makes `gui/build/Cocaine.zip` for a release. Releases are tagged `gui-vX.Y`
   small script that waits for the app to quit, swaps the bundle and reopens
   it. An older release is never offered, and GitHub being unreachable says
   nothing. A release must carry a `.zip` asset or it is ignored.
-- `Views.swift`: the tabs. Run is blocked only when the program has no code
-  for the chosen CPU; a missing key only warns (command line Intel programs
-  don't need it). The Run tab has no recent list: only the last program is
-  remembered, for the next launch, under the UserDefaults key `recents` (a
-  one-item array, so lists saved by 1.0 still restore their first entry).
-  The Keys tab doesn't show where the keys are kept.
+- `Views.swift`: the tabs. Run is blocked when the program has no code for the
+  chosen CPU or its required executable is missing; a missing key only warns
+  (command line Intel programs don't need it). The Run tab has no recent list:
+  only the last program is remembered, for the next launch, under the
+  UserDefaults key `recents` (a one-item array, so lists saved by 1.0 still
+  restore their first entry). The Keys tab doesn't show where the keys are
+  kept.
 - Wording: the user rewrote the app's text on 2026-11-19 in their own style
   (lowercase status words such as "ready", "not built", "up to date"; dashes
   rather than colons, as in "built from abc1234 - older than the source").

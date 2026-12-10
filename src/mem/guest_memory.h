@@ -82,6 +82,8 @@ class GuestMemory {
   // Lowest unmapped run of `size` bytes inside [lo, hi) that starts on a
   // multiple of `align`, or 0 if none.
   u32 find_free(u64 size, u32 lo, u64 hi, u64 align = kPageSize) const;
+  // Largest currently free page-aligned run, without reserving it.
+  u64 largest_free_run(u32 lo, u64 hi) const;
   // True if every page of the range is mapped with some access, so the
   // kernel layer can touch it. `need` adds required protection bits
   // (kRead/kWrite).

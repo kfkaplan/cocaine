@@ -4,7 +4,7 @@ import Foundation
 @main
 struct ArchitectureTests {
   @MainActor
-  static func main() throws {
+  static func main() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try! FileManager.default.removeItem(at: dir) }
@@ -106,7 +106,113 @@ struct ArchitectureTests {
     try check("no-sections", noSections, [])
     try check("ppc-mach-o", [0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 18], [.powerpc])
     try check("intel-mach-o", [0xce, 0xfa, 0xed, 0xfe, 7, 0, 0, 0], [.intel])
+    let defaults = UserDefaults.standard
+    let preferenceKeys = ["checkoutPath", "sysrootPath", "recents", "integratedClassic68k",
+                          "traceClassixDrawing"]
+    let savedPreferences = preferenceKeys.map { defaults.object(forKey: $0) }
+    defer {
+      for (key, value) in zip(preferenceKeys, savedPreferences) {
+        if let value { defaults.set(value, forKey: key) }
+        else { defaults.removeObject(forKey: key) }
+      }
+    }
+    let checkout = dir.appendingPathComponent("checkout")
+    for folder in [".git", "build/classix", "sysroots/10.5/usr/lib"] {
+      try FileManager.default.createDirectory(at: checkout.appendingPathComponent(folder),
+                                               withIntermediateDirectories: true)
+    }
+    for file in ["CMakeLists.txt", "sysroots/10.5/usr/lib/dyld"] {
+      try Data().write(to: checkout.appendingPathComponent(file))
+    }
+    let launcherStub = """
+    #!/bin/sh
+    if [ "$1" = "--info" ]; then
+      echo 'kind:         Classic CODE resources'
+      exit 0
+    fi
+    echo "presentation=${COCAINE_CLASSIC_INTEGRATED-unset}" > "$(dirname "$0")/presentation"
+    echo "drawing=${COCAINE_CLASSIX_TRACE_DRAWING-unset}" > "$(dirname "$0")/drawing"
+    """
+    for binary in ["build/cocaine", "build/classix/cocaine"] {
+      let path = checkout.appendingPathComponent(binary)
+      try Data(launcherStub.utf8).write(to: path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+    }
+    defaults.set(checkout.path, forKey: "checkoutPath")
+    defaults.set("", forKey: "sysrootPath")
+    defaults.set([], forKey: "recents")
+    defaults.removeObject(forKey: "integratedClassic68k")
+    defaults.removeObject(forKey: "traceClassixDrawing")
+    let launchModel = AppModel()
+    let classicTarget = dir.appendingPathComponent("classic-launch-stub")
+    try Data().write(to: classicTarget)
+    launchModel.target = classicTarget
+    await launchModel.run()
+    let classicPresentation = checkout.appendingPathComponent("build/classix/presentation")
+    let desktopResult = try String(contentsOf: classicPresentation, encoding: .utf8)
+    precondition(desktopResult == "presentation=0\n",
+                 "68k integration must be opt-in")
+    launchModel.integratedClassic68k = true
+    await launchModel.run()
+    let integratedResult = try String(contentsOf: classicPresentation, encoding: .utf8)
+    precondition(integratedResult == "presentation=1\n",
+                 "68k integration setting did not reach the runtime")
+    launchModel.target = dir.appendingPathComponent("pef")
+    await launchModel.run()
+    let drawing = try String(contentsOf: checkout.appendingPathComponent("build/classix/drawing"),
+                             encoding: .utf8)
+    precondition(drawing == "drawing=\(Shell.environment["COCAINE_CLASSIX_TRACE_DRAWING"] ?? "unset")\n",
+                 "PEF launch unexpectedly enabled or overwrote QuickDraw tracing")
+    launchModel.traceClassixDrawing = true
+    await launchModel.run()
+    let tracedDrawing = try String(contentsOf: checkout.appendingPathComponent("build/classix/drawing"),
+                                   encoding: .utf8)
+    precondition(tracedDrawing == "drawing=1\n",
+                 "QuickDraw trace setting did not reach the PEF runtime")
+    launchModel.traceClassixDrawing = false
+    launchModel.target = dir.appendingPathComponent("intel-mach-o")
+    await launchModel.run()
+    let leopardResult = try String(contentsOf: checkout.appendingPathComponent("build/presentation"),
+                                   encoding: .utf8)
+    precondition(leopardResult ==
+                   "presentation=\(Shell.environment["COCAINE_CLASSIC_INTEGRATED"] ?? "unset")\n",
+                 "68k integration changed the Leopard launch environment")
+    for (key, value) in zip(preferenceKeys, savedPreferences) {
+      if let value { defaults.set(value, forKey: key) }
+      else { defaults.removeObject(forKey: key) }
+    }
     if CommandLine.arguments.count > 1 {
+      let classic = dir.appendingPathComponent("classic")
+      try Data().write(to: classic)
+      var map = Array(repeating: UInt8(0), count: 62)
+      func put16(_ value: UInt16, at offset: Int) {
+        map[offset] = UInt8(value >> 8)
+        map[offset + 1] = UInt8(value & 0xff)
+      }
+      put16(28, at: 24)
+      put16(62, at: 26)
+      map.replaceSubrange(30..<34, with: Array("CODE".utf8))
+      put16(1, at: 34)
+      put16(10, at: 36)
+      put16(0xffff, at: 40)
+      put16(1, at: 50)
+      put16(0xffff, at: 52)
+      map[57] = 28
+      let header: [UInt8] = [0, 0, 1, 0, 0, 0, 1, 36, 0, 0, 0, 36, 0, 0, 0, 62]
+      map.replaceSubrange(0..<16, with: header)
+      let fork = header + Array(repeating: UInt8(0), count: 240) +
+        [0, 0, 0, 24] + Array(repeating: UInt8(0), count: 24) +
+        [0, 0, 0, 4, 0, 0, 0, 0] + map
+      try Data(fork).write(to: URL(fileURLWithPath: classic.path + "/..namedfork/rsrc"))
+      precondition(Architectures.of(classic, classicInspector: CommandLine.arguments[1]) == .classic68k,
+                   "68k resource fork not recognized")
+      precondition(RunMode.auto.supports(.classic68k) && RunMode.powerpc.supports(.classic68k))
+      precondition(!RunMode.intel.supports(.classic68k))
+      precondition(!RunMode.auto.supports([]) && !RunMode.auto.supports(.modern))
+      let empty = dir.appendingPathComponent("empty")
+      try Data().write(to: empty)
+      precondition(Architectures.of(empty, classicInspector: CommandLine.arguments[1]).isEmpty,
+                   "empty file recognized as a 68k application")
       func checkCLI(_ name: String, _ arch: String, _ message: String, _ status: Int32 = 126) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -124,11 +230,21 @@ struct ArchitectureTests {
       try checkCLI("pef", "i386", "is a PowerPC PEF/CFM file, not i386")
       try checkCLI("no-sections", "ppc", "not a Mach-O file")
     }
-    if CommandLine.arguments.count > 2 {
+    if CommandLine.arguments.count > 3 && CommandLine.arguments[2] == "--68k" {
+      let program = URL(fileURLWithPath: CommandLine.arguments[3])
+      precondition(Architectures.of(program,
+                                    classicInspector: CommandLine.arguments[1]) == .classic68k)
+      let model = AppModel()
+      model.target = program
+      model.mode = .auto
+      precondition(model.canRunTarget, "68k program is not ready to run")
+      model.mode = .intel
+      precondition(!model.canRunTarget, "68k program enabled for Intel mode")
+    } else if CommandLine.arguments.count > 2 {
       precondition(Architectures.of(URL(fileURLWithPath: CommandLine.arguments[2])) == [.powerpc, .classicPEF])
-    }
-    if CommandLine.arguments.count > 3 {
-      precondition(Architectures.of(URL(fileURLWithPath: CommandLine.arguments[3])) == [.powerpc, .classicPEF])
+      if CommandLine.arguments.count > 3 {
+        precondition(Architectures.of(URL(fileURLWithPath: CommandLine.arguments[3])) == [.powerpc, .classicPEF])
+      }
     }
     print("GUI architecture tests passed")
   }

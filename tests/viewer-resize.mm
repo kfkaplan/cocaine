@@ -164,8 +164,8 @@ int main() {
       std::string path;
       uint32_t *reader, *writer;
       ~ControlCleanup() {
-        munmap(reader, sizeof *reader);
-        munmap(writer, sizeof *writer);
+        munmap(reader, kSessionPacingSize);
+        munmap(writer, kSessionPacingSize);
         unlink(path.c_str());
         rmdir(path.substr(0, path.rfind('/')).c_str());
       }
@@ -226,6 +226,55 @@ int main() {
         fprintf(stderr, "scale and latency checkmarks are not independent\n");
         return 1;
       }
+    }
+    __atomic_fetch_or(writer, kSessionClassicCursorHidden, __ATOMIC_RELEASE);
+    [view syncClassicCursor];
+    [view resetCursorRects];
+    if (!view->classicCursorHidden || !view->transparentCursor) {
+      fprintf(stderr, "hidden Classic cursor was not applied to the viewer\n");
+      return 1;
+    }
+    NSBitmapImageRep* cursorImage = (NSBitmapImageRep*)view->transparentCursor.image.representations.firstObject;
+    if (![cursorImage isKindOfClass:NSBitmapImageRep.class] || !cursorImage.hasAlpha ||
+        !cursorImage.bitmapData) {
+      fprintf(stderr, "hidden Classic cursor has no transparent image\n");
+      return 1;
+    }
+    for (NSInteger i = 0; i < cursorImage.bytesPerRow * cursorImage.pixelsHigh; ++i) {
+      if (cursorImage.bitmapData[i] != 0) {
+        fprintf(stderr, "hidden Classic cursor image is not transparent\n");
+        return 1;
+      }
+    }
+    std::array<uint8_t, 1024> rgba{};
+    rgba[0] = 230; rgba[1] = 20; rgba[2] = 70; rgba[3] = 255;
+    if (!publish_session_cursor(writer, rgba, 6, 5)) return 1;
+    [view syncClassicCursor];
+    NSCursor* shape = view->classicCursor;
+    NSBitmapImageRep* shapeImage = (NSBitmapImageRep*)shape.image.representations.firstObject;
+    if (!shape || shape.hotSpot.x != 6 || shape.hotSpot.y != 5 ||
+        !shapeImage.bitmapData || memcmp(shapeImage.bitmapData, rgba.data(), 8) != 0 ||
+        !view->classicCursorHidden) {
+      fprintf(stderr, "Classic viewer color cursor or hidden state was not preserved\n");
+      return 1;
+    }
+    [view toggleLowLatency:latency];
+    if ((__atomic_load_n(reader, __ATOMIC_RELAXED) & kSessionClassicCursorHidden) == 0) {
+      fprintf(stderr, "latency toggle lost the Classic cursor state\n");
+      return 1;
+    }
+    __atomic_fetch_and(writer, ~kSessionClassicCursorHidden, __ATOMIC_RELEASE);
+    [view syncClassicCursor];
+    if (view->classicCursorHidden) {
+      fprintf(stderr, "Classic cursor was not restored\n");
+      return 1;
+    }
+    if (view->classicCursor != shape) return 1;
+    if (!publish_session_cursor(writer, {})) return 1;
+    [view syncClassicCursor];
+    if (view->classicCursor) {
+      fprintf(stderr, "Classic viewer cursor did not reset to the arrow\n");
+      return 1;
     }
     [window setContentSize:NSMakeSize(1000, 800)];
     [view layoutSubtreeIfNeeded];

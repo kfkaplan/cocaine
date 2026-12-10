@@ -603,8 +603,9 @@ void Process::share_display(u32 addr, u64 shared_bytes) {
     std::string self = opt_.self_path, flag = "--view", file = path;
     std::string sessionFlag = "--session", session = session_name_;
     std::string rootFlag = "--sysroot", root = opt_.sysroot;
+    std::string appFlag = "--host-app", app = opt_.host_app_path;
     char* argv[] = {self.data(), sessionFlag.data(), session.data(), rootFlag.data(), root.data(),
-                    flag.data(), file.data(), nullptr};
+                    appFlag.data(), app.data(), flag.data(), file.data(), nullptr};
     // What the viewer writes (the mouse) comes back down a pipe and is
     // posted to the guest's input system.
     int ends[2] = {-1, -1};

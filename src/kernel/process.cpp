@@ -25,6 +25,8 @@ thread_local Thread* t_current = nullptr;  // the guest thread this host thread 
 constexpr u64 kSlice = 1 << 20;
 
 void on_host_fault(int sig, siginfo_t* info, void* context) {
+  const char* message = "cocaine: host fault handler entered\n";
+  (void)write(STDERR_FILENO, message, sizeof("cocaine: host fault handler entered\n") - 1);
   if (g_process) g_process->report_fault(sig, info->si_addr, context);
   _exit(128 + sig);
 }
@@ -455,9 +457,17 @@ int Process::run_thread(Thread& t) {
 
 int Process::run_ppc(Thread& t) {
   PPCState& s = t.ppc;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  // The Classic bootstrap and each nested Leopard call have separate budgets.
+  const bool classic = opt_.classic_launch != nullptr;
+  const u64 start_count = s.icount;
+  u64 nested_count = 0;
+#endif
   for (;;) {
     if (exited_) return exit_code_;
     if (t.done) return 0;
+    bluebox_deliver_interrupts(t);
+    if (exited_) return exit_code_;
     if (t.returned) {  // the end of a guest function cocaine called
       t.returned = false;
       return 0;
@@ -466,17 +476,32 @@ int Process::run_ppc(Thread& t) {
       deliver_signals(t);
       if (exited_) return exit_code_;
     }
-    const u64 left = opt_.max_insns > s.icount ? opt_.max_insns - s.icount : 0;
+    u64 counted = s.icount;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+    if (classic) counted -= start_count + nested_count;
+#endif
+    const u64 left = opt_.max_insns > counted ? opt_.max_insns - counted : 0;
     const PPCStop st = ppc_run(s, left < kSlice ? left : kSlice);
     switch (st.kind) {
       case PPCStopKind::Syscall:
         ppc_syscall(t);
         if (exited_) return exit_code_;
         break;
-      case PPCStopKind::HostCall:
+      case PPCStopKind::HostCall: {
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+        const u64 before = s.icount;
+#endif
         host_call(t, st.insn & 0xFFFF);
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+        if (classic) nested_count += s.icount - before;
+#endif
         break;
+      }
       case PPCStopKind::Trap:
+        if (bluebox_trap(t, st.pc)) {
+          if (exited_) return exit_code_;
+          break;
+        }
         std::fprintf(stderr, "cocaine: the guest hit a trap instruction at 0x%08x\n", st.pc);
         dump_registers(t);
         return 128 + SIGTRAP;
@@ -488,7 +513,7 @@ int Process::run_ppc(Thread& t) {
       case PPCStopKind::Budget:
         if (left > kSlice) break;  // only the end of a slice
         log_warn("stopped after %llu guest instructions (--max-insns)",
-                 (unsigned long long)s.icount);
+                 (unsigned long long)(counted + left));
         return 124;
     }
   }

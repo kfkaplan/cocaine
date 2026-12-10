@@ -21,10 +21,10 @@ bool GuestMemory::init(bool big_endian, std::string& err) {
   host_page_ = (u64)sysconf(_SC_PAGESIZE);
   // The guard after the window makes an access that runs past the last guest
   // byte fault instead of touching unrelated host memory.
-  // Guest address 0 is placed in the last 4 KB of a host page, so that the
-  // guest's zero page has a host page to itself. Programs start at 0x1000,
-  // and with 16 KB host pages they would otherwise share a host page with
-  // the zero page, making null-pointer accesses quietly succeed.
+  // Guest address 0 is placed in the last 4 KB of a host page, so Classic
+  // low-memory globals can be mapped without exposing adjacent guest memory.
+  // Programs start at 0x1000, which keeps ordinary allocations on a separate
+  // host page; the Classic allocator still rejects a null guest pointer.
   skew_ = host_page_ > kPageSize ? host_page_ - kPageSize : 0;
   void* p = mmap(nullptr, skew_ + kSpan + kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (p == MAP_FAILED) {
@@ -236,6 +236,23 @@ bool GuestMemory::protect(u32 addr, u64 size, u8 prot) {
     f = (f & (kMapped | kDirty | kShared)) | (prot & 7);
   }
   return true;
+}
+
+u64 GuestMemory::largest_free_run(u32 lo, u64 hi) const {
+  if (hi > kSpan) hi = kSpan;
+  const u64 start = page_ceil(lo) / kPageSize;
+  const u64 end = hi / kPageSize;
+  std::lock_guard<std::mutex> lk(mu_);
+  u64 longest = 0, current = 0;
+  for (u64 i = start; i < end; ++i) {
+    if (pages_[i] & (kMapped | kShared | kReserved)) {
+      if (current > longest) longest = current;
+      current = 0;
+    } else {
+      current += kPageSize;
+    }
+  }
+  return current > longest ? current : longest;
 }
 
 u32 GuestMemory::find_free(u64 size, u32 lo, u64 hi, u64 align) const {

@@ -99,6 +99,7 @@ final class LogBuffer: ObservableObject, @unchecked Sendable {
 /// A command that may run for a while, its output passed on a line at a time.
 final class RunningCommand: @unchecked Sendable {
   private let process = Process()
+  private(set) var terminationReason: Process.TerminationReason?
   private let lock = NSLock()
   private var partial = Data()
 
@@ -136,6 +137,7 @@ final class RunningCommand: @unchecked Sendable {
         if let self {
           self.take(rest, onLine)
           self.finish(onLine)
+          self.terminationReason = p.terminationReason
         }
         done.resume(returning: p.terminationStatus)
       }

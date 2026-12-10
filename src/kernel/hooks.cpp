@@ -62,7 +62,8 @@ u32 le32(const u8* p) { return (u32)p[3] << 24 | (u32)p[2] << 16 | (u32)p[1] << 
 // `slice_offset`: names without the leading underscore, unslid addresses.
 // Also the __TEXT segment's address and file offset.
 bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u32& text_vmaddr, u32& text_fileoff,
-                  std::vector<std::pair<std::string, u32>>& out) {
+                  std::vector<std::pair<std::string, u32>>& out,
+                  std::vector<std::pair<std::string, u32>>& data) {
   const int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
   auto read_at = [&](u64 at, u64 n, std::vector<u8>& buf) {
@@ -110,9 +111,9 @@ bool read_exports(const std::string& path, u64 slice_offset, bool big_endian, u3
       // first section (__text), not a debugging entry.
       if (strx >= strs.size() || strs[strx] != '_') continue;
       const std::string name((const char*)&strs[strx + 1], strnlen((const char*)&strs[strx + 1], strs.size() - strx - 1));
-      if ((type & 0xE0) || (type & 0x0E) != 0x0E || sect != 1 ||
-          (!(type & 0x11) && name != "VFBSelectMode")) continue;
-      out.emplace_back(name, value);
+      if ((type & 0xE0) || (type & 0x0E) != 0x0E || !sect ||
+          (!(type & 0x11) && name != "VFBSelectMode" && name != "_CGSFlushWindowRegion")) continue;
+      (sect == 1 ? out : data).emplace_back(name, value);
     }
   }
   close(fd);
@@ -356,29 +357,40 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
   }
 
   // Is it one whose functions cocaine supplies?
-  const HookLibrary* lib = nullptr;
-  for (auto list : {gl_hook_libraries, al_hook_libraries, audio_hook_libraries, display_hook_libraries}) {
+  // Several features may take over different functions of one library (the
+  // window server's display and integrated windows both use CoreGraphics).
+  std::vector<const HookLibrary*> libs_here;
+  for (auto list : {gl_hook_libraries, al_hook_libraries, audio_hook_libraries, display_hook_libraries,
+                    menu_hook_libraries, window_hook_libraries,
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+                    classix_hook_libraries,
+#endif
+                   }) {
     size_t nlibs = 0;
     const HookLibrary* libs = list(nlibs);
     for (size_t k = 0; k < nlibs; k++) {
       if (!powerpc && !libs[k].intel) continue;
-      if (ends_with(img.path, libs[k].suffix)) lib = &libs[k];
+      if (ends_with(img.path, libs[k].suffix)) libs_here.push_back(&libs[k]);
     }
   }
 
-  if (lib) {
+  if (!libs_here.empty()) {
     if (!read_image(img) || !img.usable) return;
     std::unordered_map<std::string, void (*)(GuestCall&)> mine;
     std::unordered_set<std::string> keep;
-    for (size_t k = 0; k < lib->count; k++) {
-      mine[lib->specs[k].name] = lib->specs[k].fn;
-      if (lib->specs[k].keep) keep.insert(lib->specs[k].name);
+    std::string prefix;
+    for (const HookLibrary* lib : libs_here) {
+      for (size_t k = 0; k < lib->count; k++) {
+        mine[lib->specs[k].name] = lib->specs[k].fn;
+        if (lib->specs[k].keep) keep.insert(lib->specs[k].name);
+      }
+      if (*lib->prefix) prefix = lib->prefix;
     }
-    const size_t pl = strlen(lib->prefix);
+    const size_t pl = prefix.size();
     u32 taken = 0;
     for (const auto& [name, addr] : img.exports) {
       auto it = mine.find(name);
-      if (it == mine.end() && (!pl || name.compare(0, pl, lib->prefix) != 0)) continue;
+      if (it == mine.end() && (!pl || name.compare(0, pl, prefix) != 0)) continue;
       const u32 where = addr + img.slide;
       if (where < at || where + 4 > at + len) continue;
       // The private mode record layout below is known only for this build.
@@ -549,7 +561,8 @@ bool Process::read_image(MappedImage& img) {
   if (img.read) return img.usable;
   img.read = true;
   u32 text_vmaddr = 0, text_fileoff = 0;
-  if (!read_exports(img.path, img.slice_offset, arch_ == Arch::PPC, text_vmaddr, text_fileoff, img.exports))
+  if (!read_exports(img.path, img.slice_offset, arch_ == Arch::PPC, text_vmaddr, text_fileoff,
+                    img.exports, img.data_exports))
     return false;
   // Only the mapping of __TEXT says where the library went.
   img.usable = img.offset == img.slice_offset + text_fileoff;
@@ -562,6 +575,9 @@ u32 Process::guest_symbol(const std::string& name) {
   for (MappedImage& img : images_) {
     if (!read_image(img)) continue;
     for (const auto& [n, addr] : img.exports) {
+      if (n == name) return addr + img.slide;
+    }
+    for (const auto& [n, addr] : img.data_exports) {
       if (n == name) return addr + img.slide;
     }
   }
@@ -593,7 +609,25 @@ u32 Process::call_guest(Thread& t, u32 fn, std::initializer_list<u32> args) {
 }
 
 u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& args) {
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  u32 result = 0;
+  call_guest_args_checked(t, fn, args, result);
+  return result;
+}
+
+bool Process::call_guest_checked(Thread& t, u32 fn, std::initializer_list<u32> args, u32& result) {
+  std::vector<GuestArg> words;
+  for (u32 a : args) words.push_back({a});
+  return call_guest_args_checked(t, fn, words, result);
+}
+
+bool Process::call_guest_args_checked(Thread& t, u32 fn, const std::vector<GuestArg>& args,
+                                     u32& result) {
+  result = 0;
+  if (!fn) return false;
+#else
   if (!fn) return 0;
+#endif
   if (arch_ != Arch::PPC) {  // the arguments on the stack, and a return address that comes back here
     const X86State saved = t.x86;
     X86State& s = t.x86;
@@ -606,12 +640,18 @@ u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& arg
     mem_.w32(args_at - 4, kX86GuestReturnAddr);
     s.eip = fn;
     t.returned = false;
-    run_x86(t);
-    const u32 result = s.reg[X86State::EAX];
+    const int status = run_x86(t);
+    const u32 value = s.reg[X86State::EAX];
     const u64 icount = s.icount;
     t.x86 = saved;
     t.x86.icount = icount;
-    return result;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+    result = value;
+    return status == 0 && !exited_ && !t.done;
+#else
+    (void)status;
+    return value;
+#endif
   }
   const PPCState saved = t.ppc;
   PPCState& s = t.ppc;
@@ -638,10 +678,16 @@ u32 Process::call_guest_args(Thread& t, u32 fn, const std::vector<GuestArg>& arg
   s.lr = kPPCGuestReturnAddr;
   s.pc = fn & ~3u;
   t.returned = false;
-  run_ppc(t);
-  const u32 result = s.gpr[3];
+  const int status = run_ppc(t);
+  const u32 value = s.gpr[3];
   const u64 icount = s.icount;
   t.ppc = saved;
   t.ppc.icount = icount;
-  return result;
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  result = value;
+  return status == 0 && !exited_ && !t.done;
+#else
+  (void)status;
+  return value;
+#endif
 }

@@ -200,6 +200,10 @@ SysRet Process::sys_execve(const std::string& path, u32 argv, u32 envp,
     cmd.push_back("--session");
     cmd.push_back(session_name_);
   }
+  if (!opt_.host_app_path.empty()) {
+    cmd.push_back("--host-app");
+    cmd.push_back(opt_.host_app_path);
+  }
   if (g_verbosity > 0) cmd.push_back(g_verbosity > 1 ? "-vv" : "-v");
   if (!args.empty()) {
     cmd.push_back("--argv0");

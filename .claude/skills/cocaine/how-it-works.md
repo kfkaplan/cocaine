@@ -2,12 +2,1857 @@
 
 Moved from the README on 2026-11-18. The design of each piece, with the reasons; keep it current when a piece changes.
 
+## Classic execution paths
+
+These are separate experimental paths, not a booted Mac OS 9 environment:
+
+### Classix PPC architecture
+
+Classix loads PPC PEF/CFM applications in its own `VirtualMachine`. Its 32-bit
+guest addresses are mapped through cocaine's reserved `GuestMemory`, and
+cocaine supplies a partial InterfaceLib plus selected Leopard-backed helpers.
+This is independent of the standalone 68k loader. See the
+[Classix implementation notes](#architecture) and
+[Classix limitations](known-gaps.md#classix-ppc).
+
+### Standalone 68k architecture
+
+Musashi executes classic `CODE` resources in a private 16 MiB, 24-bit address
+space with its own A5 world, heaps, resources, traps and low-memory globals.
+Optional Leopard bridges provide selected QuickDraw and File Manager services,
+while desktop and integrated frontends present the guest. Several real 68k
+applications can start and exercise supported menus, windows, dialogs, sound
+or games, but no application is evidence of complete compatibility. See the
+[standalone 68k implementation notes](#architecture) and
+[standalone 68k limitations](known-gaps.md#standalone-68k).
+
+### Mixed Mode architecture
+
+Classix can enter Musashi for selected 68k callbacks within the PPC
+application's guest memory. This bridge borrows mapped Classix memory and
+callback state; it does not enter the standalone runtime's address space or
+provide a complete 68k Toolbox. See
+[Mixed Mode limitations](known-gaps.md#mixed-mode).
+
+### Blue Box architecture
+
+The PowerPC kernel's separate Blue Box assists route descriptor exceptions and
+interrupt notifications toward guest-supplied vectors. They do not provide a
+Classic pseudo-kernel, a System Folder or a runtime. See
+[Blue Box limitations](known-gaps.md#blue-box).
+
+The [known gaps](known-gaps.md) describe limitations, and the
+[debugging guide](debugging.md) lists build and diagnostic controls.
+
+### Memory and callback boundaries
+
+- **Classix PPC** runs in its own `VirtualMachine` and guest address space.
+  Its 32-bit addresses are backed by cocaine's `GuestMemory`; they are not
+  addresses into the standalone 68k runtime.
+- **Standalone 68k** runs Musashi over its own private 16 MiB memory image.
+  Mixed Mode callbacks instead receive a `Classic68kMemory` bridge over the
+  caller's selected mapped guest memory; callback validation, reads, writes and
+  pointer/resource operations do not become part of the standalone image.
+- **Mixed Mode** enters 68k through explicit callback bridges. The Musashi
+  adapter has process-global active-runtime state, so callback entry rejects
+  nested 68k execution; sound servicing likewise avoids re-entering an active
+  68k run. The standalone runtime saves and temporarily suspends its active
+  state only at controlled callback boundaries that run on the same emulation
+  thread. Preserve this boundary when extracting managers.
+
+## Architecture
+
 - **Guest memory.** A native Apple Silicon process can't use addresses below
   4 GB, which is exactly where a 32-bit program lives. So cocaine reserves a
   4 GB window and guest address A is host address `base + A`.
 - **CPU cores.** One interpreter per architecture (`src/cpu/ppc`,
   `src/cpu/x86`). They run guest code until it traps into the kernel. They are
   the simple, exact reference.
+- **Blue Box architecture details.** The PowerPC kernel's experimental Classic interface
+  (`src/kernel/bluebox.cpp`) registers per-thread guest descriptors, redirects
+  their trap-table exceptions and system calls to guest pseudo-kernel vectors,
+  and queues interrupt notifications. It does not provide the pseudo-kernel or
+  Mac OS 9 itself. Descriptor pages are validated rather than wired, and the
+  saved MSR is a limited model, so this is not yet a full Classic runtime.
+- **Classix PPC architecture details.** `COCAINE_CLASSIX_EXPERIMENT` fetches pinned
+  GPLv3-or-later Classix sources into an opt-in build. `COCAINE_CLASSIX_MATH=1`
+  hooks PPC `libSystem` `ceil`; the same build adapts Classix's 32-bit guest
+  addresses to cocaine's reserved 4 GB `GuestMemory`.
+  PPC Memory Manager blocks and resource handles share four-byte-aligned heap
+  regions. Freed blocks are reused and adjacent free blocks coalesce; new
+  allocations are cleared. PPC loads can read the actual neighbouring or free
+  bytes in a mapped region, while allocation metadata and bounded native
+  operations retain the requested sizes. Each block has four trailing bytes
+  to keep empty handle targets distinct from subsequent allocations. Other
+  Classix allocations still own separate host pages. This is not a complete Classic heap layout: handle
+  master pointers initially sit next to their data, and there is no heap
+  compaction or purging.
+  PPC `DisposePtr` frees only an allocation's base pointer. An unallocated
+  or interior pointer sets `MemError` to `memWZErr` (-111), leaving memory
+  untouched rather than throwing a host exception or freeing a guessed base.
+  A null pointer remains a successful no-op. `memWZErr` is a documented
+  [`DisposePtr` result](https://dev.os9.ca/techpubs/mac/Memory/Memory-79.html);
+  this rejection policy does not imply that invalid interior pointers are
+  supported by Classic.
+  PPC `MaxMem` writes zero growth and reports a conservative snapshot of the
+  largest currently free guest-address run or heap free block, accounting for
+  host-page rounding, allocation search slack and the handle's four-byte
+  master pointer. The page-table snapshot includes non-Classix mappings and reservations; it is not
+  a heap-zone or host-memory guarantee. No blocks are purged or compacted.
+  The first query logs this limitation. The CFM resolver supplies Classix's
+  partial MathLib. Standard scalar functions include `sin`, classification,
+  NaN, nextafter, integer rounding, relation, financial operations, decimal
+  conversion and double/80-bit transfers. The
+  native macOS math and CarbonCore routines provide their numerical results;
+  pointer-based calls validate and marshal guest memory in big-endian order.
+  `rint`, `nearbyint` and `rinttol` read the PPC rounding mode, but floating-point environment and
+  exception emulation are incomplete. MathLib rejects its uninitialized
+  `_FE_DFL_ENV`, and its other unimplemented functions report errors when
+  called. Missing weak CFM libraries and
+  weak symbols resolve to zero; missing strong imports still fail. PPC FixMath
+  uses native integer arithmetic with Leopard-compatible rounding and saturation
+  for fixed-point operations. Its transcendental and floating-point conversion
+  routines and `Wide*` operations call Leopard CarbonCore through the same
+  persistent, serialized helper used by ColorPicker; guest wide values and
+  optional remainder pointers are marshalled explicitly. Classic date and
+  time calls use local wall-clock seconds since 1904; setters adjust only a
+  per-Classix-instance virtual offset. Date conversion edge cases and long
+  dates use the Leopard helper. Localized date parsing and formatting remain
+  unimplemented. Classix's DITL enumerator advances over even-padded items
+  and interprets the item-disable bit; the host control bridge applies the
+  enabled state and excludes disabled buttons from press feedback.
+  `GetMemFragment` copies guest PEF bytes into a private mapping, validates
+  the supported loader and relocation forms before using Classix's linker,
+  and returns a guest connection and main transition vector. It runs fragment
+  initializers and final-close terminators through the PPC interpreter; imports
+  can resolve against libraries already loaded by the fragment manager.
+  Classix's PPC `fneg` flips the raw binary64 sign bit, preserving NaN
+  payloads and FPSCR; the record form copies FPSCR's top nibble to CR1.
+  Double-precision fused multiply-add/subtract instructions use fused host
+  arithmetic; their record forms copy FPSCR's current top nibble to CR1,
+  though PPC floating-point exception state is not yet emulated.
+  `cmake/ClassixIntegerInstructions.cmake` corrects Classix's integer
+  instructions: `cmpi` is a signed compare, `cmp`/`cmpl`/`cmpi` copy XER[SO]
+  into the CR field, `sraw` sets CA only when a negative value loses 1-bits,
+  `addme`/`subfme` carry whenever CA was set, and rotates by 0 are defined.
+  `stfdx` stores frS (Classix stored the FPR numbered like the base GPR,
+  which could leave object positions stale) and `bclrl` branches to the old LR before linking
+  (tests/classix-interpreter.cpp). `lswx` of a whole number of words no
+  longer clears the register after the last, `stswx` wraps from r31 to r0,
+  and `stwcx.` reports its success in CR0[EQ]. PPC `OffsetRgn` pins coordinates leaving
+  the 16-bit plane and drops what becomes empty (`offset_pinned`) rather than
+  failing, as QuickDraw does not report an error there.
+  `GetNewDialog` creates a color window and a private DITL copy with button,
+  checkbox, radio button, static-text and edit-text views, plus resource-backed
+  PICT and monochrome ICON items and PPC user-drawn items; `DisposeDialog` releases owned allocations
+  without disposing image resources. Missing images are logged and left empty.
+  `DrawDialog` and `UpdateDialog` redraw the images and refresh the native
+  views, invokes installed user-item callbacks in the dialog port, and item lookup
+  and counting use the private DITL. `SetDialogItem` installs user-item callbacks
+  and bounds; other item replacements are not supported. `SetDialogItemText`
+  replaces the guest text data while preserving the handle and updates the
+  corresponding native static or edit field. Like Leopard, it ignores a null
+  handle without reading the string; `GetDialogItemText` reads the text data.
+  PICT items use the existing partial PICT decoder; color icons are not
+  supported. `SetDialogDefaultItem` records a push-button item and sets the
+  corresponding native default button. `ModalDialog` waits through the shared
+  event path, invokes PPC filters, handles default/cancel keys, tracks standard
+  controls and redraws dialog updates. Other windows' update events are deferred
+  and restored when the modal call returns. Edit-field keyboard input goes
+  through the native field editor for enabled edit items, including insertion,
+  deletion, navigation, selection and Tab/Shift-Tab focus traversal.
+  `SelectDialogItemText` focuses edit items and clamps the selection to their
+  text; static items are left unchanged. Edits synchronize to guest text handles
+  on keyboard handling, modal completion and `GetDialogItemText`; setting text
+  also updates an active native editor. Input must fit a 255-byte MacRoman
+  string; unrepresentable or longer edits are rejected without changing text.
+  The update region is not yet used to clip the refresh. Caller-supplied dialog
+  storage and other item types remain unsupported.
+  PPC `Alert` reads the ALRT bounds, DITL ID and four stage nibbles, plays the
+  requested number of system beeps, and uses the same modal dialog path and
+  PPC filter as `ModalDialog`; it returns the selected item or -1 for a
+  non-displaying stage or missing resource. Repeated alerts advance the stage
+  up to three; a different ID or `ResetAlertStage` starts again. Static DITL
+  text expands `ParamText` substitutions when a dialog is created, without
+  recursively expanding parameter values. Auto-positioning, alert color
+  tables, custom `ErrorSound`, and updating already-open dialogs when
+  parameters change are not implemented.
+  Palette changes publish recolored screen ports without synthesizing Window
+  Manager update events: only actual windows receive those events. This keeps
+  modal event polling from encountering graphics-port addresses as windows.
+  PPC Color
+  QuickDraw color tables store the last index in `ctSize`, rather than the
+  number of entries. `ProtectEntry` changes the current device table's
+  protection flag, preserving the other bits, and reports range and
+  protection errors through `QDError`. `ReserveEntry` updates the reservation
+  flag, client ID and table seed, and reports errors through `QDError`;
+  `GetCTSeed` supplies new seeds within the Classix instance. `SetClientID`
+  changes the current graphics device's client ID, while `SetDeviceAttribute`
+  changes the specified device's attribute flags. PPC `MakeITable` runs
+  Leopard QuickDraw in a bounded helper process and copies its inverse table
+  into the Classix guest handle; transient Leopard scratch bytes are cleared.
+  Answers are cached by the exact request (table bytes and resolution, up to
+  64 entries), since programs copy one table into many offscreen worlds and
+  each helper run starts a Leopard process (about 200 ms); a cache hit has no
+  wait and so no sound safe point.
+  `SetEntries` updates the current device palette, invalidates its inverse
+  table, and updates tracked screen surfaces. `Index2Color` and `Color2Index`
+  use the current port's depth and palette; indexed color tables can be copied
+  from application resources or Leopard's built-in tables with `GetCTable`
+  and released with `DisposeCTable`. `GetCTable` accepts empty tables whose
+  `ctSize` is -1 and provides writable room for up to 256 entries. This remains
+  a partial Color Manager. PPC ColorPicker's RGB, CMY, HSL and HSV conversions
+  and fixed-point helpers use Leopard's CommonPanels implementations in a
+  persistent, serialized helper process, preserving its rounding behavior.
+  The helper is stopped on reconfiguration or unload; failed requests are
+  reported and a later call may start a fresh helper. `GetColor` presents a
+  modal native color panel in the Classix UI process, decodes the Classic
+  MacRoman prompt, and returns the selected RGB color over IPC. Cancel and
+  closing the panel leave the guest's output color unchanged. Placement is
+  constrained to the Classic desktop; the native panel does not reproduce the
+  appearance of the original Classic dialog.
+  `SetSoundVol` updates the shared
+  68k low-memory volume and scales Classic audio output linearly; `GetSoundVol`
+  reads its low three bits into a guest short. Its `--info` path can
+  relocate a Classic PEF, and `COCAINE_CLASSIX_PEF=1` opts into execution
+  through Classix's InterfaceLib.   The PPC InterfaceLib
+  `ClipRect` replaces the guest clip region with the requested rectangle;
+  `SetClip` replaces it with the supplied region. Both apply the result,
+  intersected with the visible region, to the native context. Empty guest,
+  visible or update regions suppress all drawing; `CopyBits` to a non-current
+  port bypasses its port clip without changing that clip.
+  InterfaceLib's `p2cstr` and `c2pstr` convert strings in
+  place and return the original guest pointer. They respect allocation bounds
+  for tracked guest memory and mapped-range bounds elsewhere; `c2pstr`
+  truncates input at the Pascal maximum of 255 bytes. `EqualString` marshals
+  length-prefixed strings and their case/diacritic sensitivity flags to
+  Leopard CarbonCore through the persistent shared helper, preserving Classic
+  MacRoman comparison rather than substituting Unicode collation. Inputs may
+  be read-only; lengths are checked against guest allocation or mapping bounds.
+  PPC `Munger` snapshots its handle and input buffers, then uses Leopard
+  CarbonCore through the same helper. Resizing keeps the master pointer stable,
+  updates resource bounds, and tracks separately allocated data for disposal.
+  Locked handles can grow only within their existing allocation.
+  The Resource Manager
+  tracks current resource-file references and
+  serializes `UpdateResFile` to isolated
+  per-app overlays or guest resource-fork xattrs, leaving original application
+  bundles untouched. Persistence across relaunch remains unverified.
+  `CallUniversalProc` has a limited 68k callback path using 68020 mode so
+  32-bit guest code and stack addresses are not truncated to 24 bits. It
+  reads the standard 20-byte `0xAAFE` routine records and dispatches 68k
+  entries while preserving the callback stack. All 68k callbacks use the
+  same bounded 20-million-instruction budget. Callback `NewPtr` allocations
+  remain owned by the guest across callbacks, with their logical sizes preserved
+  for `GetPtrSize`; remaining allocations are released when the guest unloads.
+  The callback bridge also resolves read/write guest pages beyond logical
+  allocation boundaries, without fabricating their contents; unmapped pages
+  remain inaccessible.
+  PPC load instructions can read the mapped Classic low-memory page at address
+  zero; API null pointers and PPC stores through zero remain invalid.
+  Its QuickDraw geometry traps
+  support `SetRect` and `OffsetRect`, including calls through trap stubs.
+  Mixed Mode 68k Sound Manager callbacks use the same channels and mixer as
+  Classix's PPC Sound Manager, including double-buffer playback.
+  Classix `FindWindow` runs application 68k WDEF `wCalcRgns` and `wHit` messages
+  against a temporary Classic window record for the host-selected candidate.
+  The Pascal stack and QuickDraw region operations are separate from the
+  ordinary C-stack callback path. For supported 68k WDEFs, `wDraw` renders
+  into a separate frame IOSurface using a limited QuickDraw canvas with a
+  single monochrome `DeviceLoop` device. The AppKit head keeps the content
+  surface separate, clipped to its content bounds so it cannot cover the frame,
+  and uses the original window proc ID to select standard
+  striped, untitled, or fallback native chrome. New window ports, their
+  PixMaps, and their visible and clip regions start in local coordinates;
+  screen bounds are used for placement, not for drawing into the surface.
+  The PPC screen port and main graphics device share the AppKit head's
+  physical desktop dimensions in logical points, including the area behind the
+  Dock and the screen edges. The host screen frame is stable while the Dock hides or appears, so
+  guest surfaces and window coordinates do not shift with `visibleFrame`.
+  The head hides the Dock while a visible Classic window overlaps its
+  reserved screen edge. PPC `LMSetMBarHeight` also hides the host menu bar
+  when the guest sets its height to zero, and restores it when the height
+  becomes nonzero; AppKit requires the Dock to be hidden with the menu bar.
+  Otherwise the Dock is restored when no window covers its reserved edge.
+  Screen compositing, window placement and mouse coordinates use the physical
+  screen bounds; the physical topmost pixel maps to guest row zero.
+  A native menu selection made without a pending PPC `MenuSelect` queues a
+  guest menu-bar mouse-down and returns the saved selection when the guest
+  calls `MenuSelect`.
+  Dragging uses the guest's original click point and each native event's
+  screen position rather than resampling the host cursor. Oversized windows
+  remain anchored at the drag area's upper-left corner instead of being
+  shifted left and down by inverted containment limits.
+  Unsupported WDEF operations
+  are logged; draw and hit testing fall back independently. For PPC entries, the 68k path
+  currently bridges only the C-stack `procInfo` `0xC1` signature (one
+  32-bit argument), resolving low-address aliases before using Classix's
+  `CallUniversalProc` path; other PPC callback signatures and relative
+  descriptors remain unsupported. The PPC path resolves transition vectors,
+  including vectors embedded in instantiable sections, before invoking guest
+  callbacks. It maintains persistent
+  low-memory globals and VBL queue registration. It initializes an empty
+  queue with the system VBL entry before linking a driver's task; malformed
+  queue pointers are rejected.
+  The bridge gives the low-memory VIA pointer a memory-backed register area
+  and `SoundBase` space for two 370-sample blocks when its pointer is zero
+  or unmapped. Valid mapped pointers are preserved regardless of their value.
+  MDRV writes unsigned 8-bit PCM to even byte offsets. The
+  bridge starts with the first sample written in a VBL tick and wraps at
+  the block boundary. It streams the resulting frame, including silent
+  frames, to Core Audio at the VBL rate. The output resampler preserves its
+  phase and interpolates across frame boundaries instead of clamping each
+  frame's last sample. An eight-tick (~133 ms) music-only
+  preroll absorbs short event-loop stalls without delaying sound effects;
+  if a longer stall empties the queue, music refills it before resuming.
+  VIA timer and interrupt behavior are not emulated yet.
+  Each serviced VBL tick advances the guest low-memory `Ticks` counter;
+  `WaitNextEvent`, `GetNextEvent`, and `SystemTask` service due VBL tasks
+  cooperatively, with event waits capped to one tick while tasks are active.
+  Window selection, redraw boundaries and `CopyBits` also service due Mixed
+  Mode tasks on the guest thread, without reentering an active callback.
+  InterfaceLib native-call trampolines service due tasks before entering
+  Toolbox functions, allowing drawing loops to advance audio without asking
+  for events. Other native libraries leave this optional hook unset. The
+  callback guard prevents recursive servicing, and PPC register state is
+  preserved. This does not interrupt arbitrary PPC instructions or service
+  audio inside a single blocking native call.
+  Uncompressed `SndPlayDoubleBuffer` copies ready guest PCM into two host
+  slots. Core Audio consumes them without accessing guest memory and queues
+  exhausted slots for the owning guest thread. Resampling interpolates across
+  ready buffer boundaries rather than holding the last sample. The PPC interpreter polls
+  every 1,024 instructions, including branch-only loops, and after native calls
+  return; event, Delay, channel-status and direct MakeITable helper waits
+  also service callbacks at explicit safe points. MakeITable snapshots and
+  revalidates its inputs around the wait; internal inverse-table operations do
+  not yield. Native call depth suppresses polling in nested guest interpreters and suppresses
+  explicit servicing when another native call remains active. Dispatch uses
+  a separate guest stack and copied PPC state; 68k doublebacks use Pascal
+  `procInfo` `0x3c0`. Disposal and quiet cancel queued slots under the same
+  serialized service lock. The Classic output unit is stopped and disposed
+  before its callback state is destroyed at shutdown. Long native calls
+  without a safe point can still starve audio, so the double-buffer Gestalt
+  capability is not advertised.
+  When resolving a stripped 24-bit pointer, the bridge skips empty high-byte
+  ranges using the allocator's next-allocation boundary; it still rejects
+  ambiguous aliases before falling back to mapped guest pages.
+  After each callback, the dispatcher checks the live VBL queue before reading
+  the task again or running another due task: a driver can unlink and dispose
+  either record during that callback.
+  Mixed Mode passes callback arguments and results through unchanged; MDRV
+  selector meanings vary by driver version.
+  Classix `VInstall`/`VRemove` schedule and remove zero-phase PPC callbacks;
+  palette animation has not yet been visually confirmed.
+  MIDI resource lookups do not start or stop playback. Original drivers use
+  the   shared 68k callback and SoundBase audio paths. Resource lookup only locates
+  driver data; playback requires execution through the implemented driver path.
+  `ReadPartialResource` reads unloaded catalog resources without loading their
+  handles, validates guest handles and output buffers, copies available bytes
+  for overlong requests, and reports `paramErr` through
+  `ResError` rather than aborting. This is not a Mac OS 9 runtime; the normal
+  build and runtime are unchanged. `GetNewMBar` builds a guest `MenuBarHeader`
+  and `MenuBarMenu` array referencing the corresponding `MENU` handles;
+  `SetMenuBar` parses that layout with checked guest-memory reads, and
+  `SetMenuBar` owns a copy of the supplied list, and `GetMenuBar` returns an
+  independent, caller-owned copy. Disposing either supplied or returned
+  handles must not invalidate the active menu list. PPC `CheckItem` updates
+  the guest item mark; mark changes update the corresponding native menu item
+  without rebuilding the menu bar, and survive later redraws. Both
+  `NewCWindow` and `GetNewCWindow` allocate a 156-byte Classic
+  WindowRecord followed by its state-data handle and two state rectangles.
+  PPC `NewCWindow` accepts a nil title as an empty title and validates
+  non-nil Pascal strings. They pass the
+  window definition ID to the host: standard untitled dialog variants use a
+  key-capable borderless window, while document and movable dialog variants
+  retain the native title bar. File Manager
+  filename reads use checked guest-memory copies, including mapped stack
+  memory. `SendBehind` sends the guest window key and behind-window key over
+  UI IPC; the host orders it behind the requested window by window number,
+  or behind all windows at its level for a nil key. Window creation follows
+  the same ordering without activating windows placed behind others. Native
+  mouse-down ordering is suppressed for Classic window content and frames.
+  If AppKit nevertheless activates a clicked background window, the host
+  restores its prior place and key window; explicit guest ordering cancels
+  this guard. Window ports have guest
+  visible- and clip-region handles. New windows start with an unrestricted
+  clip region; their visible region constrains drawing to the window. Window
+  creation, movement, resizing, visibility changes, closing, selection and
+  ordering recompute visible regions against overlapping windows and refresh
+  each native drawing context's complex clip. Movement, resizing, hiding and
+  closing invalidate
+  newly exposed content; resizing with the update flag also invalidates the
+  resized window's replacement surface, so applications
+  that do not call `CalcVisBehind` still receive correct clipping. `CalcVis`
+  refreshes the visible region's rectangular bounds from the port.
+  `InvalRect` clips and accumulates each window's invalid rectangle and queues
+  a coalesced update event; invalidations made during an update remain pending
+  for the next update. `BeginUpdate` clips drawing to the union of invalidated
+  rectangles until `EndUpdate`, even when the guest changes its clip rectangle;
+  the guest clip remains in effect afterward. `BeginUpdate` empties the guest
+  update-region handle; new invalidations during drawing remain pending after
+  `EndUpdate`. The handle exposes only the pending union's bounding rectangle.
+  PPC `FSMakeFSSpec` resolves relative Classic paths from the application's
+  parent directory, or from the isolated guest root returned by `FindFolder`.
+  It assigns directory IDs, converts MacRoman names, returns a usable
+  specification with `fnfErr` for an absent leaf, and supports absolute
+  `Macintosh HD:` paths. Parent traversal can leave the application folder
+  and continue to the host filesystem root; Classic documents remain a
+  separate root. Symlink targets are checked against the host's private
+  home paths and system-root write protection.
+  PPC Standard File open and save use the same macOS panels as the 68k
+  runtime. The Classix head sends the selected host path to the runtime,
+  which maps its parent to a Classic directory ID and checks it through the
+  descriptor-confined File Manager before returning a reply. Finder file
+  types, invisible flags, aliases, MacRoman names and PPC `FileFilterUPP`
+  callbacks are checked after selection; the selected file's identity is
+  revalidated. Dialog hooks require a guest dialog record and currently cause
+  explicit cancellation rather than being ignored. The picker starts at the
+  File Manager default, remembers the last selected folder, and falls back to
+  isolated Classic documents when inaccessible.
+  Legacy replies carry session-local working-directory references; `SetVol`,
+  `GetVol`, `PBGetWDInfoSync`, `FSOpen`, `HOpen` and `FSMakeFSSpec` understand
+  them. `StandardGetFile` returns the volume/directory/name FSSpec directly.
+  Every host directory open checks its descriptor's physical
+  path against home privacy, including paths through symlink ancestors.
+  `FSpCreateResFile` creates an empty resource map and Finder type, creator
+  and script metadata there, without replacing an existing resource fork or
+  data fork; failures are reported through `ResError`.
+  `FSpOpenResFile` and application-relative `OpenResFile` validate the fork
+  map and load it as the current resource catalog; read-only opens reject
+  resource additions and updates. PPC `PBGetFCBInfoSync` reports the
+  application and opened resource forks by reference or index, retaining
+  descriptors for file identity and reporting current fork lengths. PPC
+  `GetEOF` reads data-fork lengths from those open descriptors and
+  resource-fork lengths from their resource xattrs, without moving the mark.
+  Lengths outside the signed 32-bit Classic range return an I/O error.
+  PPC data-fork opens support read, write, read/write and shared-write modes;
+  `FSRead`, `FSWrite` and `SetEOF` use the open fork's mark. Writable host
+  folders include the application folder and browsed host directories; Apple's
+  system root and private home paths remain protected. Symlinks to accessible
+  regular files are followed; non-regular and multiply-linked files are rejected.
+  Classix data-fork transfers, resizing and length queries go through a
+  persistent Leopard filesystem helper. The runtime passes its already
+  checked descriptor over a Unix socket for fork transfers. Readable forks use Leopard File Manager calls;
+  write-only transfers and data lengths use guest POSIX calls on the retained
+  descriptor because `/dev/fd`-opened Carbon forks do not handle these reliably.
+  Sound-file reads and FCB fork lengths also use the helper. Opened resource
+  catalogs consume the descriptor's validated resource-fork bytes, and catalog
+  Finder metadata and directory enumeration use descriptor-based helper calls.
+  Enumeration restores the directory descriptor's position after reading.
+  `PBGetCatInfo` takes dates and fork sizes from Leopard's
+  `FSGetCatalogInfo`: the helper gets the descriptor's path with `F_GETPATH`,
+  checks that it names the same device and inode, and checks Leopard's node
+  ID against it again afterwards, because `/dev/fd` references report no
+  creation date and empty resource forks. When the path isn't visible to the
+  guest (home privacy) or names another node, the helper answers 1 and the
+  catalog falls back to the descriptor's own host metadata. The application's
+  resource fork is read through the helper at `__LibraryInit` and handed to
+  the catalog as bytes; the old named-fork mapping remains the fallback, and
+  an existing resource overlay still wins. Resource updates go through the
+  helper's chunked `U`/`A`/`Z` operations. `ChangedResource` marks the owning
+  catalog dirty, and `WriteResource` writes that handle's owning catalog even
+  when another resource file is current. The catalog retains saved resource
+  bytes so a single-resource write does not flush other pending changes.
+  `FSpSetFInfo` sends its checked descriptor and 16 Finder bytes to the helper,
+  which preserves the extended Finder metadata. Writes reject multiply-linked
+  files and protected system-root locations, including through symlinks.
+  `GetFPos` and `SetFPos` use the same per-open mark, including an independent
+  mark for resource forks; seeking past EOF moves the mark there and returns
+  `eofErr`.
+  `FSpDelete` removes closed files, links and empty directories in writable
+  folders, invalidating deleted directory IDs. Removing a symlink removes the
+  link rather than its target; open forks and the default directory are checked.
+  `ResolveAliasFile` recognizes ordinary files and directories and resolves
+  Finder alias files with Leopard's `FSResolveAliasFile`. It follows chains one
+  link at a time, checking and reopening every target before the next link. Cycles
+  and chains over 256 links fail.
+  Classix `NewAlias`, `NewAliasMinimal` and `ResolveAlias` use `FSNewAlias`,
+  `FSNewAliasMinimal` and `FSResolveAlias` in the filesystem helper. An alias
+  must refer to the real node, not `/dev/fd/N`, so the helper obtains the
+  checked descriptor's path and verifies its device and inode and Leopard's
+  node ID. Paths hidden by guest home privacy cannot be used. Resolved paths
+  are converted back to Classix FSSpecs only after checking the exposed root,
+  opening components and matching device and inode.
+  Updated alias bytes stay in the guest handle; when a Classix-owned handle
+  must grow, its master pointer stays fixed while its data allocation moves.
+  A checked directory
+  can move into private home before `openat`; rechecking its descriptor cannot
+  prevent that access.
+  `PBGetCatInfoSync` looks up and enumerates mapped directories and reports
+  Finder metadata, fork sizes and Classic-local timestamps. `FSpGetFInfo`
+  reads the Finder information of a mapped file or directory.
+  Resource counting and indexed lookup follow the open catalog chain;
+  `CloseResFile` removes a catalog from subsequent searches.
+  Resource reference-list offsets are honored when loading catalogs.
+  The selected system root is passed to the Classix host bridge for GUI and
+  command-line launches. PPC `InitWindows` initializes the menu-bar height to
+  20 in low memory at `0x0baa`; `LMGetMBarHeight`, `LMSetMBarHeight` and
+  `GetMBarHeight` access the same value. On app deactivation the Classix head
+  cancels native menu tracking and completes any pending `MenuSelect` with no
+  selection, so the guest does not wait for a hidden menu. PPC `ForeColor` and `BackColor` map
+  legacy color numbers to QuickDraw RGB values. Foreground changes update the
+  current port's fill and stroke colors; background changes affect erasing and
+  text without changing the foreground. `RGBBackColor` and `GetBackColor`
+  set and retrieve color-port backgrounds. On gray ports the existing packed
+  8-bit RGB representation makes `GetForeColor` and `GetBackColor`
+  approximate non-black and non-white values; `RGBBackColor` remains
+  unsupported there.
+  PPC `Gestalt('qd  ')` reports `0x0220` (Color QuickDraw 1.2), matching
+  Classix's implemented color drawing and port support; this version report
+  does not imply that every QuickDraw routine is implemented.
+  Every InterfaceLib export that Classix leaves as a "not implemented" stub
+  is rewritten by `cmake/ClassixToolbox.cmake` (run after all other Classix
+  patches, since they match the original stub text) to call
+  `classix_toolbox_handler(__func__)` (`src/kernel/classix_toolbox.cpp`).
+  Implementations register by name with `CLASSIX_TOOLBOX(Name)` in the
+  `classix_toolbox_*.cpp` files by area: `memory`, `quickdraw`, `text`,
+  `lowmem`, `files` (File/Device Manager, aliases, Standard File, CFM disk
+  fragments), `os` (time, atomics, Gestalt, processes, scrap, traps, events,
+  sound utilities, power and display leftovers), `ui` (windows, controls,
+  dialogs, balloons), `menus` (menus, lists, icons, palettes), `resources`
+  (Resource Manager, TextEdit, PictUtils), `appleevents` (AE, components,
+  Launch) and `glue` (the lowercase C-string wrappers). A name with no
+  handler gets `classix_toolbox_unavailable`: it logs "Classix X is not
+  available on this Mac" once and answers `unimpErr`, or 0 for the calls
+  listed in `kValueReturning`. Handlers may call other InterfaceLib exports
+  through `classix_tb::call`, but never one that calls back into the stub
+  being implemented.
+  PPC toolbox trap-address lookup shares a per-process patch table among
+  `GetToolboxTrapAddress`, `GetToolTrapAddress` and the toolbox form of
+  `NGetTrapAddress`. Its built-in callable PPC targets cover `SetRect` and
+  `OffsetRect`; other unpatched traps share a target that explicitly fails if
+  called. The corresponding setters update the table, but it does not patch
+  68k trap dispatch. OS traps have their own per-`Globals` table
+  (`classix_toolbox_os.cpp`): `SetOSTrapAddress` patches read back through
+  `GetOSTrapAddress`, `GetTrapVector` and `NGetTrapAddress`, and an unpatched
+  OS trap reads as 0, never as `_Unimplemented`, so `TrapAvailable`-style
+  checks treat every OS trap as present. `GetOSTrapAddress` must not call
+  `NGetTrapAddress`, which calls it back for OS traps.
+  PPC ToolUtils `BitAnd` computes a 32-bit bitwise AND.
+  PPC `NewHandleClear` allocates through the existing fixed-address handle
+  allocator and clears the requested data bytes. Zero-length handles report
+  size zero, and `DisposeHandle` releases these contiguous allocations.
+  Every Classix guest allocation starts zeroed (`ClassixGuestAllocator`), as
+  Classic heaps did. Classix's own 0xAF debug fill gave programs
+  garbage indices that could be consumed as palette indexes. The fill had also
+  hidden a missing flag: the main display's color table sets `ctFlags`
+  0x8000 (a device table, indexed by position) and seed 8. Without the flag,
+  copies of it made by `HandToHand` were indexed by their `value` fields,
+  which `SetEntries` keeps as reservation bits, and every picture drawn
+  through them collapsed to one color.
+  Both runtimes honor the System 7 position word that follows a `WIND`,
+  `DLOG` or `ALRT` title (`classic_auto_position` in src/macho/classic.cpp):
+  0x280A centers on the main screen, 0x300A uses the alert position (a third
+  of the free space above), 0x380A staggers, and bit 0x8000 makes the parent
+  (front) window the reference. Results are clamped below the menu bar and
+  title bar. Classix applies it in `GetNewDialog`, `Alert` and
+  `GetNewWindow`, and through a CMake patch of `GetNewCWindow`; the 68k
+  runtime applies it in `get_new_color_window`.
+  macOS raises the clicked window while activating an app, before the app
+  sees the click, which put a modal Classix alert behind the window clicked.
+  `ClassixRestoreListedOrder` (cmake/ClassixWindowList.h) reorders the
+  visible windows to the Classic window list, front to back, on
+  `NSApplicationDidBecomeActiveNotification` and at each mouse-down, and
+  keys the frontmost listed window.
+  PPC QuickDraw `SetOrigin` shifts port and pixel bounds and the visible
+  region, preserves the pen and clip coordinates, and translates drawing and
+  dirty rectangles for the port's surface.
+  PPC QuickDraw calls that draw into a port with guest-owned pixels (an
+  application `baseAddr`) go through `ClassixPortDrawing`
+  (src/kernel/classix_copybits.cpp). It converts the pixels to an RGB bitmap,
+  lets Classix draw there, and writes the clipped pixels back to their
+  indices. Each writeback caches nearest palette matches for repeated RGB
+  colors, while retaining tracked indices for unchanged pixels. Each call
+  converts only the area it can touch:
+  - shape calls use their rectangle;
+  - polygon calls use their points;
+  - text calls use rows around the pen's baseline;
+  - lines use their ends.
+  Converting the whole port for every string or oval is avoided because it can
+  make even partial drawing expensive.
+  PPC QuickDraw region handles use the shared region codec and Boolean
+  operations. `OpenRgn` records rectangle frames and horizontal or vertical
+  line contours per port, and `CloseRgn` constructs their even-odd region.
+  It hides and restores the pen, and framed rectangle and line drawing honor
+  pen visibility. The Window Manager initializes `GrayRgn` in low memory
+  from the screen bounds below the menu bar; `GetGrayRgn` and
+  `LMGetGrayRgn` return the same mutable handle.
+  `CalcVisBehind` returns immediately for a null starting window. The host
+  maintains a Classic front-to-back list independently of AppKit's visible-only
+  order: hiding and showing preserve position, selecting moves to the front,
+  creation and `SendBehind` honor hidden references, and closing removes entries.
+  `CalcVisBehind` and `PaintBehind` snapshot this complete list and skip hidden
+  entries without losing the starting position. Visibility clips content to
+  `GrayRgn` and the display, subtracts structures above, and updates affected
+  `visRgn` handles in port coordinates. Custom WDEF shapes use the 68k WDEF
+  shape path; standard windows use the host frame. `PaintBehind` invalidates
+  exposed content, redraws frames and paints the desktop pattern in the
+  remaining region of the screen surface. Showing or selecting a hidden
+  window invalidates its full content for its first update.
+  The Classix host marks window content for display when a dirty rectangle
+  arrives, without waiting for the guest's next event call. Presentation
+  aligns cropped dirty regions to source pixels and disables interpolation,
+  preserving one-pixel details during partial and Retina redraws.
+  `OpenCPort` initializes a screen-backed color port with its own graphics
+  state, guest-format PixMap, regions and pixel patterns; `CloseCPort`
+  releases those records without freeing the caller's port. The PixMap does
+  not expose the surface pixels to guest code.
+  PPC QuickDraw `Random` reads and updates the guest's `randSeed` global,
+  initialized by `InitGraf`, so restoring a seed reproduces the same sequence.
+  `FlushEvents` removes only low-level mouse, keyboard, and disk events;
+  update and other synthetic events neither get removed nor stop the scan.
+  Native key-down and key-up events share a null-safe MacRoman conversion;
+  arrow keys use their Classic character codes and retain their hardware codes.
+  `GetKeys` returns the host's current per-key state and publishes pending
+  direct window pixels; losing application focus clears the key state.
+  `GetNextEvent` polls without waiting, and both it and `WaitNextEvent`
+  dequeue only when a non-null event was returned, preserving events arriving
+  after an empty poll. Window update events remain pending until `BeginUpdate`
+  clears them; returning one moves it behind other pending events. Updates for
+  hidden windows remain pending but are not returned until the window is shown.
+  Apple Event handler installation, lookup and removal use separate
+  per-process application and system tables; event delivery and a system-wide
+  table are not implemented. `GetWMgrPort` lazily creates a monochrome
+  screen-backed port, preserving the current port. This does not implement a
+  full Window Manager desktop or the color `GetCWMgrPort`.
+  `HiliteWindow` updates the WindowRecord hilite byte; Cocoa remains
+  responsible for native key-window and title-bar appearance.
+  PPC `GetWRefCon` and `SetWRefCon` access the guest WindowRecord's refCon field,
+  including direct guest changes; creation initializes it from its arguments
+  or `WIND` resource. WindowRecord `nextWindow` is not yet synchronized with
+  Cocoa's window order.
+  `LMGetCurActivate` and `LMSetCurActivate` read and write the WindowRef at
+  guest low-memory address `0x0A64`. QuickDraw `EmptyRect` returns true for
+  rectangles whose top is not above the bottom or whose left is not before the
+  right. `GetIndString` reads 1-based Pascal strings from `STR#` resources into
+  a checked guest `Str255` buffer; missing resources and out-of-range indices
+  produce an empty string. `SetWTitle` transfers updated Pascal titles to the
+  native window. Classic `CloseWindow` orders a window out without disposing
+  its port; `DisposeWindow` closes and removes the native window.
+  `DrawPicture` decodes indexed, monochrome and direct-color PICT bitmap
+  records, including cropped source rectangles, and flushes before publishing
+  the dirty region; PICT region masks and other formats remain unsupported.
+  A picture made of several bitmap opcodes (version-1 mask PICTs are often
+  stacks of horizontal `PackBitsRect` strips) is composited strip by strip
+  at each strip's place in the picture frame, keeping palette indices only
+  when all strips share one colour table and together cover the frame.
+  PPC `FrameRoundRect` clips the existing patterned fill to an
+  inset rounded outline, honoring pen dimensions and visibility; it currently
+  supports only `patCopy` and approximates QuickDraw's rasterization with
+  Quartz. New gray and color ports initialize their pen location, size and
+  mode. `PaintRect` handles `patXor` against the existing bitmap pixels,
+  retaining indexed GWorld palette identities and using the shared Color Manager
+  conversion for indexed pen colors, including duplicate palette entries.
+  Raw indexed pixels may contain values absent from a sparse color table;
+  they display as black but retain their original indices through drawing and
+  XOR, with XOR results limited to the bitmap depth.
+  `PenNormal` restores the solid pen pattern. PPC `CopyBits` supports scaled `srcCopy` between registered ports,
+  tracked GWorld PixMaps and guest bitmaps, including non-current
+  destinations and region masks. PPC GWorld drawing and `CopyBits` use the
+  PixMap's guest-owned pixels as their shared backing, so direct writes through
+  `GetPixBaseAddr` and QuickDraw operations see each other's results.
+  When the host menu bar is taller than Classic's 20-pixel menu, the stable
+  Classic desktop starts below the host menu's excess height. Its guest screen
+  bounds and host coordinate conversions use that same desktop, so applications
+  size full-height windows and their controls to the available space.
+  Standard growable document windows expose their bottom-right grow box to
+  `FindWindow` and draw it through `DrawGrowIcon`; the guest's `GrowWindow`
+  tracking displays a non-interactive outline, and `SizeWindow` applies the
+  dimensions when the drag ends.
+  Standard PPC scroll bars draw into their owning window and share geometry
+  for rendering, hit testing, and live thumb tracking; arrow and page actions
+  run while pressed. Classic controls are guest-dereferenceable handles, and
+  `NewControl` reads its ninth argument, the refCon, from the PPC stack.
+  Moving or resizing a control invalidates the old window contents.
+  Source bitmap views need only contain the
+  sampled pixels, not padding after the last sampled row. Indexed bitmap
+  color tables are validated and read in bulk before decoding; 8-bit pixels
+  use a byte-aligned palette lookup while retaining per-pixel index checks. Raw destination
+  commits examine only the clipped area, and raw destinations read and
+  write only the affected rows for both CopyBits and CopyMask, preserving
+  neighboring packed pixels and row padding; line drawing bounds its raw bitmap
+  conversion to the stroked area. Full-size indexed bitmap contexts initialize
+  their palette indices directly. `GetCIcon` separates a `cicn` resource into
+  guest-owned icon, color-table and pixel handles; `PlotCIcon` scales its mask
+  into a region and uses `CopyBits`, with a monochrome fallback for gray ports.
+  `DisposeCIcon` releases all three handles. Indexed PICTs keep a per-pixel palette-index plane
+  beside each bitmap context; scaled `CopyBits` transfers those indices in
+  bitmap row order. Palette tracking retains the original palette identities
+  across animation, so subsequent offscreen copies use the current display
+  colors and remain eligible for later `AnimatePalette` updates.
+  Palette changes invalidate the full affected bitmap surface so IOSurface
+  redraw crops stay aligned. `EndUpdate` closes its dirty-region batch so
+  later palette frames publish their own updates instead of remaining queued
+  after a dialog opens. The PPC TextEdit implementation calculates line starts
+  from the destination width and font advances, and recalculates them after
+  text edits or `TECalText`. New monostyled edit records inherit the current
+  port's text attributes and derive their initial line metrics from the font.
+  Their view rectangle clips the destination text. PPC `TETextBox` uses the
+  same MacRoman byte measurement, wrapping and line drawing, aligns each
+  line in its rectangle, intersects the rectangle with the port clip
+  without changing the port or its text position, erases the box first even
+  for empty text, and
+  draws through the same port drawing path as other QuickDraw calls, so
+  offscreen ports receive the text. QuickDraw and TextEdit can
+  register user-supplied TrueType fonts in `.cocaine/classix/fonts/` under the
+  Classic family name. An optional `families.tsv` in that directory maps
+  Classic family IDs and names to PostScript names (one tab-separated entry
+  per line), allowing `GetFNum` and text rendering to find locally imported
+  fonts and host fonts with different names. The local import contains regular
+  outlines; QuickDraw font styles are not yet selected from separate faces.
+  Otherwise missing families use available host fonts (Times for New York,
+  Geneva for other unavailable families). New QuickDraw ports select their
+  default font, and recreated contexts restore the port's font and size.
+  Text is drawn from Classic 1-bit bitmap strikes where they exist, as
+  QuickDraw drew it: Leopard's `.dfont` suitcases in the system root's
+  `/System/Library/Fonts` and `/Library/Fonts` still carry the `NFNT`
+  strikes of Geneva, Monaco, Times, Helvetica and Courier at their Classic
+  sizes (`src/kernel/classix_bitmap_font.cpp` reads only the resource maps,
+  then each FOND's association table). `src/kernel/classix_text_shim.h` is
+  force-included into the whole InterfaceLib target and renames
+  `CGContextSelectFont`, `SetFontSize`, `SetTextDrawingMode`, `SetAlpha`,
+  `Save`/`RestoreGState` and `ShowText` to wrappers that mirror the text
+  state per context (Quartz has no getters for it); `ShowText` with a plain
+  strike at exactly the selected size and an unscaled upright text matrix
+  fills the glyph pixels and advances by whole pixels, otherwise it falls
+  through to outlines. Invisible or zero-alpha shows only measure, so widths
+  match. `GetFontInfo` reports the strike's metrics. The header avoids
+  CoreGraphics headers itself, since MacTypes' `Point` clashes with
+  Classix's; styled faces and app-supplied `sfnt`/`NFNT` resources still
+  use host outlines.
+  PPC `OpenPort` creates a gray context sharing the main screen IOSurface,
+  with independently owned visible and clip regions that `ClosePort` releases.
+  The host refreshes that surface from visible managed windows and composites
+  dirty screen-port pixels back into their content, respecting front-window
+  frames. Window drawing refreshes only the changed screen area; selecting a
+  screen port still prepares the whole surface. `FrameRect` batches its four
+  strips into one dirty publication without changing an enclosing update.
+  Context clipping remains independent for each port. This does not
+  provide a full desktop framebuffer or support custom `SetPortBits` bitmaps.
+  The main device's guest-accessible 8-bit buffer is a two-way mirror of the
+  visible managed windows, tracked from the moment `GetMainDevice` creates it
+  (games often blit straight to `gdPMap`'s `baseAddr` without calling
+  `GetPixBaseAddr`). At cursor, pixel-unlock, key-poll and event-loop
+  boundaries, when screen memory changed, screen pixels are reconciled
+  (`ClassixIndexedScreen::sync`): a direct guest write wins and is pushed to the
+  owning window; a QuickDraw-drawn window pixel is pulled in, preferring the
+  current index, then the PICT index, then the nearest palette colour; a
+  `SetEntries` change recolours pixels that showed the old entry. Pixels outside
+  every window keep their guest value. A window layout change reassigns pixel
+  ownership front to back instead of failing. Unchanged blocks are skipped only
+  when their owner, palette, guest indices and window pixels all match the
+  previous sync. `GetPixBaseAddr` forces a pull first. Once a program has
+  written screen memory, every QuickDraw `SetDirtyRect` also pulls the changed
+  window pixels in that rectangle at once (`ClassixIndexedScreen::pull`, via a
+  `UIChannel` observer): a later sync can't order drawing against direct
+  writes, so a program that erased through QuickDraw and then rewrote an index
+  a pixel already held, the affected pixels were lost. `SetPalette(-1, ...)` updates the default for subsequently
+  created ports without changing existing ports. Desktop and other
+  applications' pixels are not represented. `UIChannel` reads complete IPC
+  response values in wire order, even when pipe reads split a value, and sends
+  argument fields in order.
+- **Standalone 68k architecture details.** `--info` inspects native resource forks of files with
+  empty data forks and recognizes `CODE` 0 plus code segments as 68k code.
+  Resource maps can contain duplicate type/ID references despite Apple's
+  guidance to use unique IDs. The inspector retains every reference in map
+  order, validates the references it inspects, and classifies code using the first reference for
+  each ID, matching Leopard Resource Manager's ID lookup. Leopard can
+  enumerate duplicate empty resource references and return the first for ID
+  lookup; their presence alone is not grounds to reject the fork.
+  In the opt-in build, `COCAINE_CLASSIC_68K=1` runs a separate, single-threaded
+  Musashi 68020 with isolated 24-bit memory. The runtime steps it one
+  instruction per `m68k_execute` call, and each call arms Musashi's bus-error
+  `setjmp`; on macOS Musashi is built with `_setjmp`/`_longjmp`, because
+  Darwin's `setjmp` saves the signal mask with two system calls, which made
+  guest code about 3.5 times slower, including visible delays in frame
+  republishing and picture decoding. `classic-m68k` checks single steps
+  make no system calls. Integrated windows convert their 256 palette colours
+  once per republish, not per pixel, since fades republish every frame.
+  It builds an A5 world and jump table from `CODE` 0. `CurStackBase` points
+  to the bottom of the below-A5 globals, as expected by application startup
+  data initialization, rather than to the separate execution stack.
+  It loads segments on `LoadSeg`, and dispatches
+  `BlockMove`, `MoreMasters`, `MaxApplZone`, bounded `NewPtr`, `DisposePtr`
+  and `GetPtrSize`, handle state, `SetHandleSize` and `StripAddress`, `GetResource`,
+  `ReleaseResource`, `ResError`, partial `InitGraf`, `InitFonts`, `InitWindows`, `InitMenus`,
+  `TEInit`, `InitDialogs`, `InitCursor`, `HideCursor` and `ShowCursor`, `GetWMgrPort`, limited
+  `EventAvail`, limited `FlushEvents`, resource-backed `GetNewMBar`,
+  `SetMenuBar`, `GetMenuHandle`, limited `AppendResMenu`, `ParamText`, approximate
+  `DrawMenuBar`, and `ExitToShell`.
+  The obsolete `CouldDialog`, `FreeDialog`, `CouldAlert` and `FreeAlert`
+  residency hints consume their resource ID without loading or releasing
+  resources, matching the System 7-and-later Dialog Manager.
+  In integrated presentation, 68k `Alert` reads ALRT stage nibbles and DITL
+  button, static-text, ICON and PICT items. It substitutes `ParamText`, draws
+  images through Leopard QuickDraw (using a matching `cicn` if present, otherwise
+  the monochrome `ICON`), and waits for a native button or enabled icon, then disposes its
+  temporary window and restores the previous port and device. `StopAlert`,
+  `NoteAlert`, and `CautionAlert` first draw ICON IDs 0, 1, and 2 respectively
+  at the standard alert position, using the application resource before the
+  system fallback. Suppressed stages do not load or draw an icon. Direct and
+  callable traps share this path. Alert image lookup searches the 68k resource
+  chain first for each type/ID, then asks Leopard's Resource Manager for the
+  missing resource. The bridge loads and copies the real resource bytes and
+  releases its Leopard handle. The dialog resource cache owns the copied bytes
+  independently of loaded 68k handles, so releasing or detaching a handle cannot
+  discard its reload source. Cached resources participate in normal ID lookup
+  after application resource maps (not `Get1Resource`); full system-map
+  enumeration is still unavailable.
+  This supplies system alert icons without synthesized artwork or app-specific
+  IDs. The installed Leopard `HIToolbox.rsrc` contains `ICON` and `cicn` IDs 0–2;
+  its ID 2 color icon is an uncompressed 32×32, 4-bit image with a 1-bit mask.
+  Missing resources still fail explicitly. The current alert ID and stage use the Classic
+  low-memory globals, so inline stage queries and resets work. Suppressed stages
+  return without showing a window. Default alert sounds and `SysBeep` request the host system alert
+  sound; repeated requests may overlap. `ErrorSound` can install a 68k Pascal
+  sound procedure or disable the sound with nil; Mixed Mode descriptors, modal
+  filters and other item types are unsupported.
+  The standalone 68k Dialog Manager also loads `DLOG`/`DITL` through
+  `GetNewDialog` (`0xa97c`), keeping a private item-list copy, owned text/control
+  handles and a real `DialogRecord` with a TextEdit handle. Item lookup,
+  replacement, text transfer, edit selection, control title/value/highlight and
+  disposal use these guest records. DITL icon items load a matching `cicn` when
+  available, otherwise a 128-byte monochrome `ICON`, using the same application-
+  then-Leopard resource lookup as alerts. Their live item slot exposes the
+  image handle through `GetDialogItem`/`SetDialogItem`. Dialog-created color
+  icons are disposed with their component handles on failure or dialog disposal;
+  resource-backed monochrome handles and caller-installed replacements are not
+  owned by the dialog. `DrawDialog`/`UpdateDialog` scale and clip the icons into
+  guest pixels; enabled icons use the native presenter's existing transparent
+  user-item hit surface without changing the guest item type. Disabled icons
+  remain visible but cannot produce modal hits.
+  `DrawDialog`/`UpdateDialog` also draw PICTs; enabled picture items use the
+  same hit surface while disabled pictures cannot produce modal hits. They
+  refresh native buttons, checkboxes, radios and text fields, then invoke direct
+  Pascal user-item procedures in the dialog port. `ModalDialog` uses the same
+  native presentation helper as alerts, copies edited MacRoman text back, and
+  invokes an optional direct Pascal filter with pending dialog update events
+  before waiting for native item activation. This lets application filters paint
+  background pictures and call `BeginUpdate`/`UpdateDialog`/`EndUpdate` before
+  text is drawn over them. Unhandled updates use the same balanced update/draw
+  path; entering the modal wait alone does not redraw guest items. Native item
+  activations still reach the filter as mouse-down records before returning a
+  hit. Callback registers, stack, port and device are
+  preserved; nested dialog drawing uses separate continuation frames.
+  Filter event and item-hit storage sits above the callback's Pascal argument
+  block so local variables and nested Toolbox calls cannot overwrite it.
+  `GetNewDialog` reads its optional `dctb` and the item list's matching `ictb`.
+  Content/text colors initialize the dialog port, and its background is erased
+  when first visible, before application drawing. Static text style records
+  validate offsets and font names, apply their font/face/size/mode and RGB
+  overrides, and render through Leopard TextEdit instead of an unstyled AppKit
+  label. This shares the single-run style-scrap builder with `TEStyleNew`.
+  The native presenter does not overlay labels already drawn into guest pixels.
+  Control color tables and editable-item font/color overrides remain unsupported;
+  buttons and editable fields retain native styling.
+  Resource control items (DITL type 7) load their `CNTL` templates and use the
+  item-list bounds. Standard button, checkbox and radio procedures share the
+  existing control records. Popup-menu procedures load their `MENU`, retain a
+  popup data handle, and expose one-based selections through the same guest
+  control value used by `GetCtlValue`/`SetCtlValue`. Native popup controls preserve
+  disabled items and separators, return their selection before modal filters
+  run, and support a resource-specified title width. Hierarchical popup controls
+  and custom control procedures remain unsupported and fail explicitly.
+  Filters do not receive idle, arbitrary mouse or individual key events, so this
+  is not general Classic modal event dispatch. Caller storage,
+  Mixed Mode callbacks and modeless `DialogSelect` are not
+  implemented; `UpdateDialog` refreshes all items rather than clipping by its
+  supplied region. Parameter substitutions are snapshots at creation.
+  The 68k runtime fills the exception vector table (low memory `0x08`-`0xFF`)
+  with a stub at `0x2258` instead of leaving it zero, as a real Mac's table is
+  never zero. Some 68k code can accidentally read a low vector while
+  dereferencing a nil object; a real nonzero table can therefore affect its
+  result. With an empty table such a probe incorrectly appears disabled.
+  Running the stub (an unhandled CPU
+  exception) reports an unsupported trap and stops, so failures stay visible.
+  If another 68k app misbehaves like this, first check whether it dereferences
+  a nil object and reads undefined low memory.
+  A generic configuration-dialog path needs the live item list
+  at DialogRecord +156, Get/SetDialogItem, user-item drawing, radio titles/values,
+  Get/SetPenState and the TextEdit handle even without an edit item. Its
+  These resource shapes bound the shared implementation; no app ID is
+  special-cased and no microphone samples are invented.
+  Printing Manager `PrGlue` (`0xa8fd`) reads its long selector from the
+  Pascal stack, including through callable trap stubs. `PrOpen` and
+  `PrintDefault` report unavailable printing with low-memory `PrintErr`
+  (`0x944`) set to `iPrAbort` (128); print records remain unchanged.
+  `PrValidate`, `PrStlDialog` and `PrJobDialog` likewise set the error and
+  return false. `PrError` and `PrSetError` read and write the signed error
+  word, and `PrClose` preserves it. Unknown selectors still stop explicitly;
+  no printer driver or successful printing is emulated.
+  `CountResources` (`0xa99c`) counts matching resource-map entries, not loaded
+  handles, across the modeled maps independently of the current file. Empty, compressed and
+  unloaded resources count even with `ResLoad` disabled.
+  The result occupies the caller's Pascal word slot and clears `ResError`.
+  The partial System map has no enumerable cursor catalog, so counting
+  Leopard-backed `CURS` resources stops with an explicit diagnostic.
+  `GetIndResource` (`0xa99d`) selects open-map entries by signed,
+  one-based index in resource-map order, not by resource ID or loaded-handle
+  order. Like `CountResources`, it ignores `UseResFile`. It shares handles
+  and deferred loading with `GetResource`, including through callable trap
+  stubs. Invalid indices and missing types return nil and set `ResError` to
+  `resNotFound` (-192); successful lookups clear the error. System cursor
+  enumeration remains unavailable rather than treating an index as an ID.
+  The fork inspector retains raw resource-name bytes from the resource map,
+  checking name offsets and Pascal-string lengths against the map bounds.
+  `GetResInfo` (`0xa9a8`) returns the stored ID, type and Pascal name without
+  loading data. Unnamed resources return an empty Pascal string, and names
+  retain their original bytes rather than being decoded as UTF-8. Output
+  words and longs must be aligned; string buffers may be byte-aligned.
+  Unregistered or corrupt handles report `resNotFound` without changing the
+  output buffers. Deferred resources with a valid empty handle are supported.
+  `GetString` (`0xa9ba`) looks up `STR ` resources by signed resource ID using
+  the same handles and loading path as `GetResource`. It preserves the raw
+  Pascal-string bytes and does not copy an already loaded string. It honors
+  `ResLoad`, so unloaded strings can return empty handles for later explicit
+  loading. Missing strings return nil with `ResError` set to `resNotFound`
+  (-192); successful lookups clear the error. `STR#` lists are distinct
+  resources and are not treated as individual strings.
+  `OpenResFile` (`0xa997`) resolves raw Classic filename bytes through
+  Leopard's `FSMakeFSSpec`, `FSpMakeFSRef` and `FSRefMakePath`, preserving
+  MacRoman names and colon paths relative to the application directory.
+  The resolved path goes through `Process::host_path` before opening the
+  native resource fork read-only; home-directory privacy redirection is not
+  bypassed. Native and Leopard errors return -1 with the corresponding
+  `ResError`; malformed maps and empty forks are rejected.
+  `CreateResFile` (`0xa9b1`) copies and validates the guest Pascal name and
+  calls Leopard's `HCreateResFile` with the current default directory, then
+  copies Leopard's `ResError` to low memory. Empty names return `bdNamErr`.
+  This creates an empty map without disturbing an existing data fork, but does
+  not implement Classic `CreateResFile`'s additional poor-man's search-path
+  duplicate check.
+  Opened maps live in stable records owning their descriptors and resource
+  metadata, including valid forks without `CODE`. New files become current
+  at the head of the chain; reopening an inode returns its existing reference
+  without reselecting or reordering it. `GetResource` searches from the
+  current file toward older files, while counting and indexed lookup visit
+  every map newest-first regardless of `UseResFile`.
+  Resource handles retain their source-file identity, so `HomeResFile` and
+  deferred loading or reloading use the owning fork even with overlapping
+  IDs. `LoadSeg` still resolves application code. Preload attributes are
+  honored when `ResLoad` is enabled. Runtime teardown closes external fork
+  descriptors, but not the borrowed application descriptor. `CloseResFile`,
+  raw resource-map handles and writes remain unsupported.
+  `SetResLoad` (`0xa99b`) reads the first byte of its Pascal Boolean slot,
+  ignoring padding, and updates low-memory `ResLoad` (`0xa5e`). Disabled
+  lookups return stable empty handles for unloaded resources, including
+  application resources and Leopard-backed System cursors; loaded data is
+  preserved. Re-enabling loading does not eagerly load resources: the next
+  lookup or an explicit `LoadResource` fills the same handle. `LoadResource`
+  and `LoadSeg` load independently of `ResLoad`. Compressed resources can be
+  found without loading but still fail explicitly when loading is requested.
+  `GetToolTrapAddress` and `GetOSTrapAddress` expose callable guest stubs for
+  supported traps, and a shared unimplemented address for the rest.
+  Legacy `GetTrapAddress` (`0xa046`/`0xa146`) masks its input to nine bits
+  and selects the OS table for numbers `0x00`–`0x4f`, `0x54` and `0x57`,
+  otherwise the toolbox table, including guest patches. `SetTrapAddress` uses
+  the same selection; `SetOSTrapAddress` and `SetToolTrapAddress` patch the
+  corresponding per-run table. Patched OS calls preserve dispatcher registers,
+  pass the trap word in D1, and set condition codes from D0.w on return;
+  saved original stubs support chaining and restoration. Patched toolbox
+  A-line calls enter guest handlers with a return address, including auto-pop
+  calls. The original `LoadSeg` stub can be tail-chained from a guest patch.
+  `FixRatio`, `FixMul`, `Long2Fix` and `Fix2Long` consume their Pascal
+  arguments and write their result into the caller's reserved stack slot.
+  `HiWord` and `LoWord` return the signed 16-bit halves of a long value through
+  the same Pascal result convention, including callable trap forms.
+  `classic68k_sane` owns `FP68K`/Pack4 (`0xa9eb`) selector decoding and
+  operands, exposing only a memory bridge and per-run environment to the
+  runtime. It consumes selector and operand pointers from the Pascal stack.
+  Core add, subtract, multiply, divide, remainder, comparisons,
+  square root, sign operations and integral rounding use Musashi's existing
+  SoftFloat backend, preserving 80-bit precision rather than narrowing through
+  ARM64's double-sized `long double`. Conversions handle packed 80-bit and
+  padded 96-bit extended values, IEEE single/double and signed integer/comp
+  operands. Per-run SANE environments control rounding and precision, retain
+  exception flags and support procedure entry/exit and exception queries.
+  `FOCLASS` classifies the source without converting or quieting a NaN.
+  Decimal records can be converted to single or double precision via macOS's
+  numeric conversion routines, with guest rounding and exception flags isolated
+  from the host floating-point environment. Other decimal destination formats
+  remain unsupported.
+  Comparisons set Classic condition codes, including unordered NaNs.
+  Remainder uses nearest-even quotient selection and returns its signed low
+  seven bits in D0.w, including ratios too large for a host integer.
+  Backend rounding, precision and exception globals are restored after each
+  trap so SANE cannot change the emulated FPU's state. Unsupported selectors
+  and enabled exception halts fail explicitly.
+  Application-fork resources use stable guest handles until released; released
+  blocks and handles are reused, and CODE resources share storage with the
+  segment loader. The implicit application zone reserves master pointers in
+  64-entry blocks, initially and on `MoreMasters` or handle exhaustion.
+  Reservation is bounded by the fixed handle pool, not a modeled heap zone.
+  Allocated handles retain their lock, purgeable and resource flags. Ordinary
+  handles, application resources and disposable regions can move during heap
+  compaction; unlocked purgeable blocks can be emptied under allocation pressure.
+  Pointer allocations, loaded CODE, bridge-owned manager storage and changed
+  resources stay pinned. Application and system handles use separate bounded
+  arenas; custom zones and zone headers are not modeled.
+  `MaxMem` and `MaxMemSys` purge all eligible handles, compact their arenas and
+  return the largest allocatable block in D0 with zero additional growth in A0.
+  `PurgeSpace` and `PurgeSpaceSys` return total free bytes in D0 and contiguous
+  bytes in A0 without touching the stack or purging memory. The application
+  query adds unlocked purgeable resource, managed and region allocations to a
+  copy of the free list, merging adjacent blocks and the unallocated tail.
+  Locked and pinned handles and the separate CODE arena are excluded. System
+  queries include system handles and pointers.
+  `CompactMem` and `CompactMemSys` move unlocked blocks down within gaps bounded
+  by pinned allocations. Overlapping moves use memmove; master pointers and
+  runtime ownership metadata are updated together. Free lists include the
+  unallocated tail after compaction. Graphics globals and the current stack
+  remain protected. The result is returned in D0; A0 and the stack are preserved.
+  `MaxBlock` and `MaxBlockSys` use the same compaction plan to report the
+  largest obtainable contiguous block, without actually moving or purging
+  handles or changing free lists.
+  `PurgeMem` and `PurgeMemSys` accept a requested size in D0, returning noErr
+  after purging enough eligible blocks to satisfy the request, or memFullErr
+  if the heap cannot provide it. They preserve A0 and the stack and set MemErr.
+  Purging clears data pointers without recycling master pointers. Resource
+  backing is retained: GetResource and LoadResource reload into the same handle,
+  including cached Leopard cursor data. EmptyHandle and ReallocateHandle provide
+  the ordinary empty-handle lifecycle; reallocation clears lock/purge flags.
+  Allocation pressure first compacts, then purges and compacts again before
+  reporting exhaustion. Copying and resizing operations protect their source
+  handle during recovery so no cached source pointer is moved or purged.
+  `NewHandle`, `NewHandleSys`, `DisposeHandle`, `GetHandleSize` and `DetachResource`
+  support independently owned handles. `SetHandleSize` preserves the old bytes,
+  grows in place when possible, and otherwise moves unlocked ordinary,
+  resource and region handles; a locked block that cannot grow in place
+  returns `memFullErr`. CODE resources and other manager-owned handles cannot
+  be resized. `MoveHHi` cannot move blocks toward the high end of the heap.
+  The system arena is bounded storage, not a complete system zone.
+  A guest-visible vertical retrace queue supports system-based `VInstall` and
+  `VRemove`, zero-phase tasks and approximately 60 Hz callbacks. Guest queue
+  edits are validated, including removal of callbacks already pending.
+  `classic68k_vbl` owns queue synchronization, link rewriting, installation,
+  removal and pending-task cleanup while the runtime remains responsible for
+  dispatching due callbacks. Other phases and slot queues are unsupported. The
+  CPU runs in supervisor mode for Classic interrupt masking. Both blocks of the legacy `SoundBase` buffer
+  start with unsigned 8-bit silence. The standalone runtime captures the first
+  even-offset sample write across each VBL callback batch and sends that
+  370-sample block to the bootstrap's Core Audio output at 22,200 Hz, starting
+  at that write and wrapping within the block. Silent frames are kept for
+  timing, and the low-memory volume controls output gain. Synchronous and
+  immediate sound-driver volume controls ignore the asynchronous completion
+  field, which is not used by those calls. Guest drivers can produce music
+  and voice PCM after startup; loading can cause underruns.
+  `SysEnvirons` permits its separate effects VBL task to initialize instead
+  of taking a legacy fallback with a zero system version. Captured startup
+  output correlates above 0.98 with two application voice samples before
+  music starts.
+  VIA timing, interrupt behavior and general Sound Manager support remain incomplete.
+  `CurResFile`, `UseResFile` and `HomeResFile` use a virtual reference for the
+  application fork, also exposed through `CurMap` and `CurApRefNum`. With the
+  QuickDraw bridge, a partial virtual System resource map contains Leopard's
+  monochrome `CURS` resources. Application cursors take precedence until
+  `UseResFile(0)` selects the System map. Their bytes are copied into separate
+  68k resource handles. `SetCursor` copies the monochrome cursor record to
+  low-memory `TheCrsr` without changing the hide/show nesting level. Integrated
+  windows and the viewer display monochrome cursors with their hotspots, approximating inverse
+  pixels as black. `GetCCursor` materializes the application `crsr` resource or
+  Leopard's system cursor into independent 68k cursor, pixmap, pixel and color-table
+  handles; `SetCCursor` converts the indexed or direct pixels and mask to a native
+  cursor, and `DisposeCCursor` releases those handles. The viewer receives cursor
+  shapes through the session control mapping, independently of visibility and pacing.
+  Other resource
+  forks and System resource types are not provided.
+  `GetPicture` resolves application `PICT` resources through the same live
+  resource-handle metadata. `BitTst` consumes a pointer and signed 32-bit bit
+  number on the Pascal stack, counts bits most-significant first, and returns
+  a byte-aligned Pascal Boolean. Negative indexes address preceding bytes.
+  `BitAnd` and `BitOr` support direct and callable Pascal trap dispatch.
+  `Get1Resource` and `Get1NamedResource` search only the current resource map;
+  named lookup compares MacRoman names without case or diacritics.
+  `GetCIcon` validates
+  the shared `cicn` resource layout and creates independent icon, color-table
+  and pixel handles; `DisposeCIcon` releases those owned handles. `PlotCIcon`
+  scales the icon mask into the current color port's clipping region and uses
+  Leopard CopyBits for its indexed or direct-color pixels.
+  `SndSoundManagerVersion` returns the modeled version and `SndChannelStatus`
+  reports channel playback. Default output volume starts at full stereo and
+  scales sampled Sound Manager channels, but not legacy SoundBase output.
+  `ClassicSoundInput` handles the 68k Sound Input dispatch selectors, validates
+  packed SPBs and drains a bounded native AudioQueue input buffer on the guest
+  execution thread. The capture callback never accesses guest memory.
+  The default microphone supports mono/stereo unsigned 8-bit or big-endian
+  signed 16-bit PCM at 11.025, 22.05 or 44.1 kHz. Opening/querying a device
+  does not request microphone access; recording or enabling level metering
+  requests AVFoundation authorization. Denial and hardware/overflow errors
+  are reported explicitly. Runtime and launcher privacy descriptions are
+  bundled, including an embedded Info.plist for the command-line runtime.
+  Synchronous/asynchronous SPB recording supports buffer bounds, duration,
+  status, metering, pause/resume and partial stop. Nil-buffer asynchronous
+  recording supports metering without writing sample data. Completion routines
+  are queued and invoked with their SPB on the guest thread, using the Sound
+  Manager callback register/stack preservation path. Integrated modal idle
+  servicing drains capture, but completion delivery waits for guest execution
+  to resume. Input interrupt routines and direct-to-file recording return
+  explicit unsupported errors.
+  `SndRecord` presents a single Classic-style panel with Record, Pause/Resume,
+  Stop, Play, Save and Cancel controls, input metering, a progress bar and
+  elapsed/available time. Preview uses an independent native audio player and
+  does not alter guest playback. Recording stops at the supplied buffer limit,
+  leaving the panel open for playback, re-recording or saving. It captures up to
+  60 seconds of mono 22.05 kHz unsigned 8-bit PCM and constructing a format-1
+  `snd ` handle with a standard SoundHeader and offset-based buffer command.
+  The panel uses that fixed format rather than the requested initial quality;
+  custom modal filters are unsupported. A supplied sound handle retains its
+  allocation size: its capacity, less resource/header overhead, bounds recording
+  time, and unused sample storage is padded with silence. Only a nil input
+  handle receives a newly allocated, recording-sized handle. Cancellation
+  leaves supplied handles and their contents unchanged.
+  PPC Sound Input wrappers remain unimplemented.
+  `Gestalt` recognizes `sysv`, returning `0x0900` as a virtual Mac OS 9
+  compatibility target, not a claim that a System file or complete OS 9 APIs
+  are present. `mach` reports the virtual New World Mac model (406), rather
+  than leaving applications to interpret an undefined result as an older
+  machine. `proc` reports the emulated 68020 (3).
+  `qd  ` reports `0x0220` when the Leopard Color QuickDraw bridge
+  is active and zero for the partial monochrome implementation. Other selectors
+  return `gestaltUndefSelectorErr` and are logged.
+  `SysEnvirons` accepts record versions 1 and 2 and uses its register ABI
+  (D0 version, A0 record). It reports the same virtual `0x0900` system target,
+  the emulated 68020 and bridge-backed Color QuickDraw when available.
+  Machine, keyboard, AppleTalk and system-volume identifiers remain unknown,
+  and FPU support is not advertised. Invalid versions return `envBadVers`
+  or `envVersTooBig` without modifying the record.
+  `GetZone` returns the current low-memory zone identifier; custom zones
+  remain unsupported. `FreeMem` and `FreeMemSys` sum released blocks and
+  unallocated arena space, unlike `MaxMem`'s largest immediately allocatable
+  block.
+  The code and resource arenas are available to their fixed limits from startup,
+  so `MaxApplZone` needs no expansion in this model; guest-defined application
+  zone headers or heap limits stop explicitly.
+  `InitGraf` initializes the 68k QuickDraw globals and points `screenBits` to
+  an isolated monochrome guest framebuffer (640x480 without the bridge). Its arrow cursor is an
+  approximation; the framebuffer has no viewer or drawing implementation.
+  With `COCAINE_CLASSIC_QD_BRIDGE=1` and a Leopard sysroot, a PowerPC
+  Python bootstrap loads Leopard's QuickDraw and enters Musashi through a
+  one-shot host call in the same process. `InitGraf` creates an 8-bit
+  offscreen PowerPC `GWorld` and a 68k-visible screen device, PixMap, color table and pixel
+  storage. The bridged screen uses the session's `COCAINE_DISPLAY` dimensions,
+  including the normal host-sized default. Larger monochrome and indexed
+  framebuffers occupy pinned storage in the CODE arena, outside the application
+  heap and SoundBase area; subsequent CODE resources allocate after them.
+  Displays whose buffers exhaust that 24-bit arena fail explicitly.
+  `Color2Index`, `Index2Color`, `InvertColor`, `RealColor`,
+  `SetCPixel` and `GetCPixel` make
+  checked PowerPC calls; pixel calls synchronize the addressed byte so that
+  direct 68k writes are observed. `SetEntries` applies indexed or sequential
+  palette updates through Leopard and synchronizes the resulting color table
+  back to 68k memory; existing indexed pixels then use the updated colors.
+  The bridge explicitly calls `CTabChanged` and rebuilds the device inverse
+  table after updates, so RGB drawing cannot reuse the previous palette's indices.
+  It accepts direct edits to the entries being updated. `GetCTSeed` and
+  `QDError` call Leopard; `MakeITable(nil, nil, 0)` synchronizes the guest
+  device table and rebuilds the current Leopard device's inverse table.
+  Explicit color tables and inverse-table handles are also supported for
+  resolutions 3 through 5, using Leopard to generate the inverse table.
+  Application-owned GDevices can be selected and their attributes queried or
+  changed, although operations requiring a modeled screen still validate it.
+  `GetMaxDevice` returns the single modeled screen device, including for
+  off-screen and empty rectangles, as observed in Leopard QuickDraw. Device
+  queries can initialize the screen device before an application calls
+  `InitGraf`; initializing its graphics port later preserves that device.
+  `RGBForeColor` and `RGBBackColor` set the color-port state;
+  `GetForeColor` and `GetBackColor` read it.
+  Legacy `ForeColor` and `BackColor` preserve the full supplied long in
+  monochrome ports. In color ports they translate the eight named Classic
+  colors to RGB and resolve the index through Leopard's current color table;
+  unnamed values map to black, as in Color QuickDraw.
+  `OpenCPort`, `InitCPort` and `CloseCPort` manage a
+  full-screen color port with its own PixMap, regions, patterns and GrafVars;
+  its PixMap initially shares the screen's color table. A validated
+  application-modified 8-bit PixMap can draw into its own pixel storage.
+  `OpenPort`, `InitPort` and `ClosePort` manage monochrome ports and their
+  clipping regions, but arbitrary monochrome-port drawing remains incomplete.
+  Modified port-owned handles
+  cannot be reinitialized or closed, and their storage is reused on close.
+  The common 68k master-pointer table records the logical size of resource,
+  application and manager-owned handles, so `GetHandleSize` works for port
+  PixMaps and regions as well as ordinary handles. `RecoverHandle` resolves
+  an exact live data pointer through that same table and rejects disposed
+  or stale pointers. `HandToHand` copies
+  supported handles into independently allocated application handles.
+  Disposal invalidates that metadata before the master pointer is reused.
+  `SetPort` and `GetPort` access the current QuickDraw port, including
+  restoration of a nil port. With the QuickDraw bridge, `InitGraf` creates and
+  selects a screen-backed default color port, reused on reinitialization;
+  without the bridge the initial port remains nil. `SetPortBits` updates legacy
+  monochrome ports; managed color ports retain their IOSurface-backed PixMap.
+  With the bridge, `NewCWindow` creates a screen-backed color window from
+  direct bounds, title and flags; `GetNewCWindow` and `GetNewWindow` create
+  color-capable ports from application `WIND` resources. They require nil
+  caller storage and front insertion (or a nil behind pointer for the first
+  window). Existing window records and their regions and palettes
+  remain live. Visibility subtracts front windows from those behind them.
+  Hiding or showing a window preserves its list position; the front visible
+  window and clipping are recalculated without reordering hidden windows.
+  `SelectWindow` moves the selected window to the front without showing a
+  hidden window, recalculates visibility and invalidates newly exposed content.
+  `BringToFront` uses the same ordering and exposure path without changing
+  highlight or activation state; activation events track selection separately
+  from window order. `DragGrayRgn` and `DragTheRgn` track live mouse state in
+  the caller's local coordinates, constrain the offset point to the limit
+  rectangle, apply horizontal/vertical constraints and cancel outside the
+  slop rectangle. In the shared display they XOR a one-pixel region outline
+  through Leopard QuickDraw. Integrated presentation instead displays the
+  clipped, patterned outline in a transparent, mouse-ignoring native overlay
+  above the guest windows, including over the host desktop. The overlay moves
+  without modifying retained window pixels and is removed on release,
+  cancellation or interrupted execution. The calls return the displacement
+  without changing the source region or current port. Direct 68k action procedures run before
+  the low-memory `DragHook`; audio refills and VBL tasks remain serviced while
+  tracking. `DragTheRgn` uses the low-memory `DragPattern`.
+  Manual `CopyBits` tracking through unmanaged screen-backed ports uses the
+  same native overlay for full-color drag images. This includes application
+  `OpenCPort` ports, not just the Window Manager ports; actual pixel storage
+  identifies screen destinations, excluding offscreen surfaces and managed
+  window ports. While the mouse is held, clipped copies save underlying pixels
+  and derive image coverage from differences against that background. A composite
+  copy that restores the old position and draws the new one clears old coverage
+  and retains only changed pixels as the silhouette boundary. The presenter
+  uses the shared Classic `CalcMask` exterior flood fill to keep enclosed
+  interiors opaque even where their colors match the saved background.
+  Background connected to the outside stays transparent rather than following
+  the image as a rectangular patch.
+  Publication waits for display synchronization, not the intermediate restore blit.
+  Drawing uses the button state last observed by the guest's mouse/event calls;
+  it does not pump host input midway through a blit. The overlay's view uses
+  host-area dimensions so scaled guest displays keep drag images aligned.
+  Drag bitmaps and native overlay windows are cropped to their covered bounds;
+  unchanged images are not rebuilt on every display tick. Palette changes still
+  refresh an otherwise stationary drag image.
+  Window snapshots use the saved background beneath covered pixels, so drag
+  images never enter retained native window backing. Mouse release and runtime
+  cleanup remove the overlay; it ignores input and does not change focus.
+  Integrated mouse mapping preserves coordinates outside the originating
+  view during a drag instead of pinning them to its edges; only the 16-bit
+  Classic Point range is saturated. This lets the guest track a drag between
+  windows and evaluate its own limiting and slop rectangles.
+  `StillDown` peeks for pending mouse-down or mouse-up events without removing
+  them. With host input available, it also returns false when the mouse button
+  is released, as Leopard does; an empty queue alone does not mean the button
+  is held. Without presentation it retains queue-only observation.
+  `windowKind` is `userKind` (8), and normal selection
+  hilites the selected window. `SetWindowPic` and `GetWindowPic` retain an application-owned
+  picture handle. `DisposeWindow` removes a managed window, releases its
+  port, regions and automatic palette, preserves the other windows' order,
+  and invalidates exposed content. Windows share the full-screen framebuffer;
+  independent backing stores and arbitrary window ordering are unsupported.
+  `GetGWorld` returns the current port and device; `SetGWorld` with a nil
+  port restores the Window Manager's screen port. `GetCWMgrPort` lazily creates
+  a persistent screen-backed color manager port with the monochrome manager's
+  initial visibility and clip regions, without changing the current port.
+  This manager-owned port cannot be closed by the application.
+  Generic `ClosePort` recognizes managed color ports and uses the same ownership
+  validation and handle cleanup as `CloseCPort`; monochrome ports retain their
+  existing cleanup path.
+  `NewGWorld` supports 8-bit
+  indexed worlds with default or caller-supplied color tables. Their
+  guest-side pixels, palette, regions and port state are independent.
+  `noNewDevice` attaches an existing modeled graphics device, using its pixel
+  depth and color table without modifying or disposing that device.
+  Depth zero attaches the screen device and ignores the table and device
+  parameters; otherwise the device parameter is ignored unless `noNewDevice`
+  is set. `SetGWorld` and `GetGWorldDevice` preserve the attached device identity.
+  Owned offscreen devices cannot be disposed while another world borrows them.
+  A supplied table is validated against its handle size and the 8-bit depth,
+  then copied before allocation can compact the source handle. The world
+  retains the exact table size, seed, flags and entries even after the caller
+  modifies or disposes the original. Depth zero ignores the table parameter.
+  `QDExtensions` is also available through callable trap stubs.
+  `HiliteWindow` updates the managed window's highlight flag without changing
+  visibility, ordering or activation events. Visibility recalculation preserves
+  explicit highlights until the front window changes. Native frame appearance
+  still follows host focus rather than this guest flag.
+  `SetWTitle` copies the Pascal title into the window's owned title handle and
+  updates its native presentation title; `GetWTitle` copies it back to the
+  caller. Empty and 255-byte titles are supported. Closing a window disposes
+  its title handle, and retained windows keep their independent titles.
+  Drawing synchronizes the selected guest surface with a dimension-matched
+  Leopard GWorld; switching surfaces preserves guest pixels and palettes,
+  including shortened tables with fewer than 256 entries.
+  `GetGWorldPixMap`, `GetGWorldDevice`, `LockPixels`, `UnlockPixels`,
+  `GetPixBaseAddr` and `DisposeGWorld` cover these worlds. Other depths remain
+  unsupported.
+  PixMap and device queries, pixel locking and base-address lookup also accept
+  managed screen-backed color ports, not just offscreen worlds.
+  `DisposeGWorld` still requires an offscreen world. `CopyBits` accepts a
+  managed destination's dereferenced PixMap as well as its indirect portBits
+  representation, preserving current-port clipping and non-current destination
+  bounds through the same copy path.
+  All native bridge surfaces select the saved indexed screen GDevice explicitly,
+  preventing an offscreen or direct-color device from breaking `SetEntries`.
+  `DrawPicture` copies the complete live picture into a temporary Leopard handle,
+  draws it with the guest clip and destination rectangle, synchronizes clipped
+  pixels back, and disposes the temporary handle.
+  `GetFNum`, `RealFont`, `GetFontInfo`, `StringWidth`, `TextWidth`, `DrawString` and `DrawText` use Leopard's
+  Font Manager and QuickDraw. `TextFont`, `TextSize`, `TextFace` and `TextMode`
+  preserve style in each guest port; metrics and drawing install that style on
+  the native GWorld. Text drawing restores clipping and updates the guest pen
+  to the native final position. `DrawText` and `TextWidth` validate their raw
+  buffer, signed byte offset and count, then pass the selected bytes to Leopard
+  without a Pascal-string length limit.
+  The 68k `ScriptUtil` dispatcher supports
+  `StyledLineBreak` (`0x821cfffe`) through Leopard's implementation, preserving
+  its fixed-point remaining width, break offset and byte-sized Pascal result.
+  `DrawJust` (`0x8008001e`) uses Leopard's `DrawJustified` with signed slop
+  converted to fixed point and unit scaling. Both accept raw text buffers
+  rather than limiting input to Pascal strings; drawing shares the existing
+  style, clipping, color and pen synchronization path.
+  Other ScriptUtil selectors stop explicitly. Monostyled TextEdit uses the same
+  bridge for measurement and drawing; the rest of the Classic text API remains
+  incomplete.
+  `MoveWindow` preserves local port coordinates by shifting the bitmap origin
+  opposite the global movement; a nil window is ignored. Window creation,
+  movement and resizing preserve the application's clipping region, which
+  starts unrestricted. Visibility alone clips drawing to the window and screen,
+  so changing the origin does not mask borders against obsolete local bounds.
+  `SizeWindow`, `MoveWindow` and `ShowHide` read Pascal Booleans from the first
+  byte of their word-aligned argument slots, ignoring padding.
+  Hiding or disposing a window repaints exposed desktop pixels with `DeskPat`
+  and invalidates exposed visible-window content. Desktop damage excludes every
+  remaining visible window's structure and the menu strip. This uses the same
+  monochrome-pattern and native indexed-copy path as `PaintBehind`.
+  The window owns a global-coordinate update
+  regions: invalidation unions content-clipped local damage, validation removes
+  it, and event polling reports pending damage for visible managed windows in
+  front-to-back order.
+  `BeginUpdate` saves the visible region, intersects it with the damage in
+  port coordinates and clears the damage; `EndUpdate` restores visibility,
+  including after a port-origin change. Damage accumulated during drawing
+  remains pending. Window visibility is clipped to the display below the menu
+  bar. Nested updates and window geometry or visibility changes during an
+  update are rejected.
+  `MoveTo`, `Move`, `GetPen`, `PenSize`, `PenMode`, `PenNormal`, `PenPat`,
+  `BackPat`, `HidePen`
+  and `ShowPen` maintain pen state for managed color ports. Pen-state
+  access, movement, size, mode, normalization and visibility also work on
+  managed monochrome ports, including the Window Manager port; `PenPat` and
+  `BackPat` also update their inline patterns.
+  `GetPenState` and `SetPenState` use the inline eight-byte pattern in a
+  monochrome GrafPort rather than a color port's PixPat handle.
+  `LineTo` and `Line`
+  draw through Leopard's QuickDraw and update the 68k pen position. `FrameRect`,
+  their paint, erase, invert and fill variants, and the same variants for
+  ovals, rounded rectangles and arcs, plus `PaintRgn`, use Leopard's QuickDraw, passing pen
+  size, mode and visibility and
+  synchronizing the 8-bit screen around each operation. The monochrome Window
+  Manager port uses this same drawing bridge, with its inline pen/background
+  patterns and translated legacy foreground/background colors rather than
+  CGrafPort PixPat handles and RGB fields. Text and bitmap copies use the same
+  color translation. Managed application monochrome GrafPorts use native packed
+  1-bit Leopard GWorlds rather than the indexed screen. Each operation validates
+  an even, unflagged rowBytes, signed bitmap bounds, and the complete backing
+  range in a live pointer, handle, A5 globals, stack or screen allocation.
+  Bitmap bounds, portRect, visRgn and clipRgn intersect in guest coordinates;
+  the bridge applies the bitmap origin without rewriting the guest records.
+  Synchronization copies only active bytes per row and preserves padding and
+  unused low bits of an odd-width final byte. CopyBits and text readback merge
+  individual clipped bits, so non-byte-aligned clips cannot overwrite neighbors.
+  The cached offscreen GWorld is keyed by depth as well as size; switching back
+  to 8-bit surfaces restores their palette. Guest pixel addresses are never
+  retained across operations. SetOrigin shifts bitmap bounds, portRect and
+  visibility, leaving the clip and pen alone; coordinate conversion uses the
+  bitmap origin. CopyBits supports a current managed monochrome destination,
+  but non-current destinations still require a managed color port.
+  `classic-monochrome-bitmap` checks routing, live storage and rejected records;
+  `classic-monochrome-quickdraw` runs a synthetic resource-fork guest against
+  Leopard (both PPC interpreter and JIT), checking packed pixels, odd widths,
+  padding, clips, origin changes, overlapping copies, color/mono conversion and
+  pixel access without launching a real application or creating a display.
+  `GetPixPat` resolves application and Leopard system `ppat` resources and
+  reconstructs the pattern, pixel map, pixel data and optional color table as
+  independent guest handles; `DisposePixPat` releases them. Type 0 and
+  uncompressed type 1 patterns in the supported Classix formats are accepted;
+  malformed or unsupported resources stop explicitly. The owned handles are
+  pinned and cannot be disposed, emptied or resized individually. `FillCRgn`
+  reconstructs the live pixel pattern in Leopard QuickDraw and preserves region
+  clipping; monochrome patterns use Leopard `FillRgn`. Indexed patterns without
+  a color table use the foreground/background gradient, rejecting unspecified
+  8-bit rounding. `PenPixPat`, `BackPixPat`, other color-pattern drawing and
+  highlighting modes stop explicitly. `OpenRgn` and `CloseRgn`
+  use Leopard's QuickDraw recorder; if it reports an empty region after
+  drawing, recordings made exclusively from `FrameRect` use the exclusive-or
+  of the framed rectangles. Nested outlines preserve holes, disjoint outlines
+  remain separate, and repeated outlines cancel. Recordings involving other
+  primitives still fall back to approximate draw bounds.
+  `OpenPoly` and `ClosePoly` record `LineTo` points in a
+  guest polygon handle; `FramePoly` and `PaintPoly` draw the recorded outline or
+  fill. Other polygon operations and patterned rendering are unsupported.
+  fill operations accept an explicit 8-byte monochrome pattern.
+  `SetRect`, `OffsetRect` and `InsetRect` operate on guest rectangles, including
+  callable traps; coordinates outside the signed 16-bit range are rejected.
+  `EmptyRect` tests signed bounds, including zero or reversed dimensions.
+  `NewRgn`, `DisposeRgn`, `CopyRgn`, `SetEmptyRgn`, `SetRectRgn`, `RectRgn`,
+  `SectRgn`, `UnionRgn`, `DiffRgn`, `XorRgn`, `OffsetRgn`, `EqualRgn`,
+  `PtInRgn`, `RectInRgn` and `EmptyRgn` manage and query 68k region handles.
+  Region queries and `EmptyRect` return Pascal Booleans in the first byte of
+  the word-aligned return slot.
+  Complex regions are validated and converted to normalized bands for set
+  operations and hit-testing; offsets outside the signed coordinate range or
+  colliding with a complex-region sentinel are rejected. Owned handles grow
+  without changing the master pointer. Locked
+  handles cannot grow, and other handles cannot be resized. Leopard's PPC
+  region representation differs from the 68k format, so those bytes are not
+  passed to it directly. `ClipRect`, `SetClip` and `GetClip` manage clipping regions
+  for managed color and gray ports. Drawing and `CopyBits` intersect the clipping and
+  visible regions with the screen. Lines and shapes rebuild that intersection
+  as a Leopard region, temporarily install it on the GWorld, and synchronize
+  the screen after drawing. `CopyBits` clips its readback instead, preserving
+  Leopard's scaling behavior, then synchronizes the resulting screen back to
+  the GWorld. For a different managed color-port destination, it uses that
+  port's bounds and the explicit mask instead of the current port's clip, and
+  restores the current surface afterward.
+  `PortSize` changes only the lower-right corner of the current
+  port rectangle, using 16-bit coordinate arithmetic; it does not resize the
+  bitmap, window, visible region or clipping region. Drawing intersects that
+  rectangle with the bitmap bounds and both regions, including for the
+  monochrome Window Manager port and offscreen color worlds. Empty or inverted
+  rectangles produce an empty drawing clip. Coordinate conversion and surface
+  synchronization continue to use the bitmap origin, not the port rectangle.
+  `DrawDialog`, `UpdateDialog` and `ModalDialog` dispatch through the integrated
+  native dialog presenter, not the desktop QuickDraw renderer. A missing
+  presenter is diagnosed with the required integration setting; it is not
+  equivalent to a canceled dialog. The desktop path has no standard-control
+  renderer or modal hit tracking and must not synthesize a default item hit.
+  Visibility-region changes refresh the native context clip without discarding
+  the guest clip or an active update-region clip. `SetCPixel` respects the
+  clip; `GetCPixel` reads the pixel regardless of
+  clipping, as on Leopard.
+  Managed screen-backed color ports support `SetOrigin`, `LocalToGlobal` and
+  `GlobalToLocal`. Origin changes shift the port rectangle, PixMap bounds and
+  visible region without moving the clip or pen. A port rectangle may differ
+  from its full-screen PixMap; coordinate conversion and framebuffer indexing
+  use the PixMap origin. Point conversion selects the bounds offset from the
+  allocation layout: the guest 32-bit prefix for GWorld PixMaps and the host
+  layout for window PixMaps. When a host-layout color port has matching,
+  nonzero PixMap bounds and port rectangle, the rectangle supplies the window
+  origin. The selected Leopard GWorld follows that origin.
+  `CopyBits` supports 1-bit bitmaps, indexed 1-, 2-, 4- and 8-bit PixMaps,
+  direct RGB555 and xRGB PixMaps, Boolean transfer modes and
+  region masks,
+  and the full-screen color port. It marshals the source and the screen to
+  Leopard, which performs scaling; copying the source first preserves
+  overlapping screen copies. Empty source or destination rectangles are no-ops.
+  Indexed PixMaps using the screen color table use
+  neutral foreground and background colors to preserve indices; other color
+  tables are marshalled into a separate Leopard handle. Equal guest table
+  seeds retain index-preserving copies even when RGB entries differ; their
+  bridge seeds match the selected destination table. Different guest seeds
+  invalidate the source table for palette translation. Other
+  transfer modes stop explicitly.
+  `InitWindows` and `InitPalettes` initialize the application palette from
+  application `pltt` ID 0, or a white-and-black fallback when absent.
+  `GetNewCWindow` creates an independent palette from the matching `pltt`
+  resource or the current application default. `GetNewPalette` copies a
+  resource; `NewPalette`, `SetPalette` and `GetPalette` support explicit
+  associations. `SetPalette` reads the Boolean from the first byte of its
+  Pascal argument slot and ignores padding; false requests foreground updates,
+  while true requests all updates. `NSetPalette` update masks are preserved.
+  When palette activation changes the display color table, visible windows
+  requesting foreground or background updates invalidate their content; an
+  unchanged table does not cause a redraw. `CTab2Palette` resizes the
+  destination handle and copies color, usage and tolerance entries from a
+  validated color table. Palette
+  activation allocates colors on the single indexed display; animation updates
+  reserved entries through Leopard's `SetEntries`. Entry and usage access,
+  palette-to-table conversion, copying and resizing are also supported.
+  `GetCTable` first searches application `clut` resources, then asks Leopard
+  for its built-in color and grayscale tables. Each successful call returns
+  an independent writable handle, released by `DisposeCTable`; missing IDs
+  return nil. Table headers, entry counts and resource handles are checked
+  before copying. The temporary Leopard table is disposed after marshaling.
+  `PaletteDispatch` selector `0x0a14` (`HasDepth`) queries the modeled main
+  display with `gdDevType` and a color/monochrome flag. It returns mode ID
+  `0x83` for 8-bit color and zero for unavailable depths or monochrome.
+  Its Pascal ABI consumes ten argument bytes and writes a two-byte result;
+  direct traps and callable trap stubs use the same path. Invalid devices,
+  stacks and unsupported flag selectors stop explicitly.
+  This is incomplete: animated or explicit indexed foreground and background
+  drawing stops explicitly because Leopard's RGB drawing can choose a different
+  duplicate-color index. Palette update flags are stored but do not yet drive
+  window updates; color restoration and allocation need further work. System
+  palette resources and several PaletteDispatch operations are unavailable.
+  These operations require a full-screen color
+  port. Directly modified device layouts and color
+  tables stop explicitly rather than diverging from the PowerPC world. The previous
+  PowerPC world is restored and the temporary world is disposed on exit.
+  With `COCAINE_CLASSIC_PRESENT=1`, the bootstrap also loads Leopard
+  CoreGraphics and presents the entire session-sized indexed screen. The shared
+  viewer applies the same Actual Size, Integer Scale and Fit policies and mouse
+  mapping as it does for ordinary Leopard apps. It polls
+  68k pixel memory and the palette, converts changed frames to RGB and flushes
+  them through the guest window server. Mouse and keyboard events are forwarded
+  through Leopard's Event Manager. Custom cursor shapes, full window
+  compositing and window-event routing remain incomplete. General
+  drawing and font rendering remain incomplete.
+  `COCAINE_CLASSIC_INTEGRATED=1` instead uses the in-process AppKit frontend
+  in `src/kernel/classic_integrated.mm`. The runtime publishes window and menu
+  snapshots, indexed screen pixels and the palette through
+  `ClassicIntegratedPresentation`; Leopard still performs bridged QuickDraw
+  drawing. The host process uses the guest's Launch Services display name and
+  Dock icon, restoring both on teardown. Before `NSApplication` initializes,
+  the presenter registers the original guest file or app bundle as
+  `LSBundlePath`, so the Dock's Show in Finder selects the guest. The process
+  still runs the original cocaine executable and keeps its library paths.
+  If the guest path is unavailable, registration falls back to a temporary
+  guest-named `.app`, removed on teardown.
+  The icon is selected using
+  the Classic application's `BNDL` and `FREF` resources, with Finder's file
+  icon as fallback.
+  Classic indexed and monochrome icon resources use their system palettes and
+  masks; supported modern `icns` representations are decoded by AppKit.
+  Standard title-less dialog styles (`WIND` procIDs 1-3) use
+  borderless, non-movable host windows at their guest bounds; document styles
+  remain titled. Dialog Manager windows retain a black outline outside their
+  content, using a separate frame view so their pixels, native controls and
+  mouse coordinates are not inset or scaled to make room for the border.
+  Native-to-guest geometry conversion removes this presentation-only border.
+  Windows remain independent: the bridge does not infer owners, translate
+  display-relative palettes into documents, clip them to document content or
+  move them along with another window. With a visible titled document, titleless
+  application windows are auxiliary host windows that cannot become key or
+  main, but accept the first mouse click and preserve drag coordinates outside
+  their bounds. Dialog Manager windows remain key-capable, as do standalone
+  titleless applications without a document. Showing auxiliary windows orders
+  them without changing focus; when multiple normal windows first appear,
+  focus goes to the first eligible window in guest front-to-back order.
+  Native resize and zoom controls follow the standard Classic window style:
+  no-grow documents and dialog styles do not acquire a host resize handle.
+  Each window retains its own displayed content and refreshes
+  only guest-visible pixels, preserving contents behind overlapping windows.
+  Resizing preserves the overlapping backing area, and invalid framebuffer
+  regions do not overwrite retained content before guest repainting.
+  `MoveWindow` copies existing visible mono/indexed pixels overlap-safely,
+  repaints exposed areas and invalidates newly visible content, so an app need
+  not repaint every static pixel merely because its window moved. Active
+  QuickDraw origins remain consistent for subsequent port-local drawing.
+  Moving, resizing or disposing an invisible window uncovers nothing and
+  must not invalidate another window's content.
+  Exposure painting temporarily selects the Window Manager screen port/device
+  and restores the application's selected port, device and QuickDraw surface,
+  including an active offscreen GWorld. A null application GrafPort is
+  preserved without validating it as a drawable port.
+  New windows use content-local coordinates, with local (0,0) at the content's
+  global top-left. Update checking draws a visible window's `SetWindowPic`
+  picture through the shared `DrawPicture` helper instead of returning an
+  update event, restoring the application's port and device afterwards.
+  Exposure repainting can change the preserved-content list, so movement
+  looks up its saved entry again after repainting rather than retaining an
+  invalidated iterator.
+  The guest desktop and menu strip are not presented as another host window.
+  Rows of a window lying under the guest menu bar (the live `MBarHeight`,
+  low memory `0xBAA`) are published as the window's `hidden_top` and left out
+  of its native frame and image, so a full-screen window shows no blank band;
+  mouse positions map back to guest rows below the bar, and a host move of the
+  shown part moves the whole guest window by the same amount, hidden rows
+  included. Guest-local coordinates are unchanged. Each synchronization also
+  restores the guest's window order when the host has raised a window (by a
+  click, show or move), reordering windows relative to one another without
+  activating them or making them key; minimized windows are skipped, and a
+  guest `SelectWindow` changes the order normally.
+  Window visible regions are clipped to the guest's `GrayRgn` (low memory
+  `0x9EE`), not a fixed band below a 20-row bar: an application that hides the
+  menu bar (`MBarHeight` 0 and a full-screen `GrayRgn`) owns the top rows, and
+  `DrawMenuBar` then updates menu title positions without drawing over them.
+  Moving, resizing, hiding or disposing a window exposes only the part of it
+  that was visible (its old visible region in global coordinates), so windows
+  in front of it get no update and keep separately drawn content.
+  Native menus mirror standard guest labels, enabled state, check marks and
+  shortcuts. The host process's Launch Services display name is set to the
+  launched application file or bundle name, which supplies the macOS
+  application-menu label. This uses private Launch Services entry points;
+  failures are logged and leave the original name in place. Guest menu labels
+  and selection IDs remain unchanged. Selections return through the existing
+  guest event and `MenuSelect` path. AppKit selects after button-up, so the
+  bridge clears any retained content-view button-down state and
+  queues a synthetic button-down first at guest menu-bar row zero, ahead of any pending
+  physical mouse-up. This lets `FindWindow` report `inMenuBar` regardless of
+  the preceding content mouse position; the saved native command supplies the
+  `MenuSelect` result. Native mouse coordinates are translated back to guest
+  coordinates, and keyboard events retain Classic keycodes and modifiers.
+  The frontend initializes a regular AppKit application and key/main windows,
+  and services its run loop so the native menu bar is available.
+  During native menu tracking, a guarded timer services cooperative VBL/audio
+  work without rebuilding the open menu. Its stored callback owns both its
+  memory bridge and its reentrancy flag; the timer outlives the block that
+  installs it. Normal event synchronization does not run the tracking timer.
+  Native move and resize requests are coalesced and routed through the same
+  core operations as `MoveWindow` and `SizeWindow`, preserving local port
+  coordinates and application clipping while updating global bounds and
+  invalidating resized content. Guest-driven native geometry changes suppress
+  delegate feedback. Requests wait until active window updates and region
+  recording finish. A newly created native window receives its mapped guest
+  frame immediately, even if its guest bounds never change afterwards.
+  Host geometry is constrained to the modeled single
+  guest display; resizing changes guest bounds rather than scaling artwork.
+  A native close-box click queues a guest mouse-down, identified by `FindWindow`
+  as `inGoAway`; `TrackGoAway` reports the completed native click. The guest
+  decides whether to hide or dispose the window. Guest-driven disposal or
+  hiding does not create another close event.
+  Ordinary synchronization and window ordering preserve host minimization;
+  guest visibility alone must not repeatedly restore or front a minimized
+  native window.
+  The launcher exposes this experimental mode as a default-off Run switch;
+  disabling it restores the desktop viewer. Ordinary Leopard apps remain on
+  the desktop-viewer path, and guest filesystem isolation is unchanged.
+  The bootstrap strips Python environment variables and disables bytecode writes.
+  The same bootstrap loads CarbonCore for synchronous `GetVol` and `HGetVol`.
+  The bridge resolves the application's parent through guest filesystem calls,
+  sets it as the default using `HSetVol`, and marshals the volume name and
+  reference numbers from `PBHGetVolSync` into validated 68k parameter blocks.
+  `PBGetFCBInfo` supports the virtual application resource fork by opening its
+  real fork read-only in Leopard, querying its control block and closing it.
+  The bridge checks the file identity and translates the virtual reference.
+  Other File Manager traps go to Leopard through
+  `ClassicFileSystem::call_file_manager`, which copies each argument into a
+  reusable mapped transfer region, patches pointers between them, calls the
+  named CarbonCore routine with `call_guest_args_checked` and copies outputs
+  back. The 68k runtime (`forward_file_block`) copies a parameter block,
+  clears its queue header and completion fields, replaces the name, new-name,
+  FSSpec and buffer pointers with linked copies, zeroes `ioDirID` for non-H
+  calls (except `GetFileInfo`'s file number) and restores those fields after
+  the call. Leopard's refnums overlap the resource maps', so each Leopard open
+  gets a 68k refnum from 0x2000 up (`open_files`); unknown refnums return
+  `rfNumErr` without calling Leopard, and files still open at exit are closed.
+  The trap's HFS and async bits come from D1 when the call arrives through a
+  trap stub. Async calls run synchronously, then queue their completion
+  routine, which the dispatch loop calls between instructions like a VBL task
+  with A0 = the block, saving all registers and returning through 0x2208.
+  `HighLevelFSDispatch` (0xAA52, selector in D0, 1 = `FSMakeFSSpec` to 15 =
+  `FSpExchangeFiles`) pops Pascal arguments; `FSpOpenResFile` uses the
+  runtime's own resource maps through `open_resource_fork_spec`, and
+  `FSpCreateResFile` stores `ResError` in 0xA60. `FindFolder` is 0xA823 with
+  D0 = 0. classic68k.cpp is built without RTTI, so `ClassicFileSystem`'s
+  non-pure virtuals are defined inline in the header.
+  68k Standard File (0xA9EA selectors 1, 2, 5 and 6) presents macOS open
+  and save panels in both presentation modes. In integrated mode, if the guest
+  removes its last visible windows before opening a panel, the presenter
+  retains non-interactive snapshots of those windows while the guest transitions
+  to the panel, and removes them when the panel closes, new windows appear, or
+  the guest waits for input. Existing visible or minimized windows are not
+  replaced. The selected host folder is checked against guest
+  path redirection and system-root write protection, then resolved through
+  Leopard `FSPathMakeRef` and `FSGetCatalogInfo`.
+  The runtime rechecks the selected file with `PBGetCatInfoSync` and returns
+  either an FSSpec or a session-local working-directory reference. The native
+  save panel confirms replacements. File types and nested 68k filter
+  callbacks are checked after selection; unsupported callback traps fail
+  explicitly. Custom selectors and dialog hooks are not implemented.
+  Leopard does not export the old working-directory routines. The 68k runtime
+  implements `PBOpenWD`, `PBCloseWD` and `PBGetWDInfo` per runtime, resolving
+  directories with Leopard's `FSMakeFSSpec` and `PBGetCatInfoSync`. References
+  are reused for the same volume, directory and user identifier, and root
+  directories return the volume reference. Each new reference is checked
+  against mounted Leopard volumes. File parameter blocks, FSSpec calls,
+  resource-file specifications and `FindFolder` translate those references
+  before calling Leopard; explicit directory IDs override them except in
+  `HSetVol`. Volume-info calls return the real volume reference and obtain
+  a working directory's valence from its catalog entry. `SetVol` and
+  `HSetVol` update Leopard's default directory, and
+  `GetVol` and `HGetVol` retain their different working-directory results.
+  The synthetic `classic-working-directory` test uses real Leopard catalog
+  and fork operations in both translated and interpreted modes.
+  Paths go through the normal guest path translation, including home privacy.
+  `InitFonts` initializes font-related low-memory defaults and an empty
+  width-cache handle after `InitGraf`; repeated calls reuse the cache. The
+  cache and Window Manager port allocate from the heap's free blocks as well
+  as its unused tail, including after `ResrvMem` moves handles upward. It
+  warns that no system font is loaded, and font lookup and rendering are not
+  implemented without the bridge; the bridge-backed font path is described
+  below.
+  `InitWindows` builds a monochrome Window Manager port and rectangular
+  desktop and clipping regions in guest memory, and paints an approximate
+  desktop into the offscreen framebuffer. It preserves the current port and
+  reuses the initialized state on repeated calls. Modified screen bitmaps
+  are rejected; without the bridge `FrontWindow` supports only an empty window
+  list. Without the bridge, window creation and monochrome screen presentation
+  remain unsupported.
+  `GetNewCWindow` looks up and validates the current application `WIND`
+  handle, including guest edits; a missing resource returns nil. `NewCWindow`
+  and `NewWindow` (0xA913) copy direct bounds and Pascal title before allocations
+  and do not apply resource auto-positioning. `NewWindow` and `GetNewWindow`
+  approximate monochrome windows with the color-window path, not a real
+  monochrome GrafPort/WindowRecord; code inspecting that layout may fail.
+  Window records are 156 bytes; caller storage can be in the A5 world, an
+  allocated pointer block, or the live stack, subject to range and overlap
+  checks. Nil storage is allocated by the manager. The behind argument places
+  a window at the front (-1), back (nil), or immediately behind a managed
+  window. `CloseWindow` releases the window's structures but not its record;
+  `DisposeWindow` also frees a separately allocated pointer. Creation during
+  an update and invalid storage or insertion points stop explicitly.
+  The decoder preserves signed bounds, procedure ID, flags, refCon and
+  Pascal title. The guest window record exposes visible and go-away flags,
+  nextWindow and refCon at their Classic offsets, plus separate structure and
+  content region handles in global coordinates. Both currently approximate the
+  content rectangle and are updated on moves and resizes; window-definition
+  borders and title bars are not modeled. `GetWRefCon` and
+  `SetWRefCon` access that same guest field. `NewWindow` and `NewCWindow`
+  are also available as callable traps; the resource-based traps are not.
+  `PaintBehind` starts at the specified managed window, including a hidden
+  starting window's list position, and adds visible damaged content to the
+  update regions of it and the windows behind it. It preserves content pixels,
+  as required by its temporary clearing of `PaintWhite`, and clips away windows
+  in front. A nil starting window paints only the desktop. Desktop painting
+  excludes all visible window structures and respects complex gray and visible regions and the
+  monochrome desktop pattern. Its manager-owned regions can grow, and it
+  copies affected pixels to the 8-bit screen through Leopard.   Window decorations,
+  desktop hooks and color desktop patterns are unsupported.
+  `PaintOne` shares that damage and pixel-copy path, but paints only the specified
+  window or, for a nil window, the desktop. It preserves `SaveUpdate` and
+  `PaintWhite`: the former's Boolean byte controls update accumulation, while
+  the latter's word controls window-content erasure, not desktop painting.
+  It leaves the Window Manager port current and sets its clip region even for
+  empty damage. Damaged window frames are rejected.
+  For legacy application compatibility, `PaintOne` and `PaintBehind` can read
+  a region immediately after `DisposeRgn` while its backing bytes remain free.
+  Disposal keeps only the region's allocation metadata, not a live handle.
+  Painting decodes the unreclaimed bytes and emits a compatibility warning;
+  it does not substitute empty damage. Handle reuse removes this metadata,
+  and heap compaction/recovery clears it conservatively before allocations.
+  Normal region operations, handle-size queries and repeated disposal still
+  reject disposed handles. This tolerance is not a documented Classic API guarantee.
+  Both direct and callable `PaintOne` consume the two Pascal long arguments.
+  `CalcVisBehind` recalculates the visible region of the single managed window
+  from its content region and the gray region, translated to the port's origin.
+  It rejects visibility recalculation during `BeginUpdate`; multiple-window
+  occlusion is unsupported.
+  Menu bars load application `MBAR` and standard `MENU` resources into separate
+  guest-visible lists; `NewMenu` creates an initially empty menu, and
+  `AppendMenu` adds items using the classic text metacharacters. `DisposeMenu`
+  releases menus after removal from the current list. `GetMenu`, `InsertMenu`,
+  `DeleteMenu` and `SetMenuBar` manipulate lists, and lookups use menu IDs.
+  `DrawMenuBar` renders approximate
+  host-font titles into both monochrome and palette-indexed screen buffers.
+  `EnableItem`, `DisableItem`, `CheckItem`, `CountMItems` and `GetItem` operate
+  on the guest menu records; `MenuKey` matches enabled command keys.
+  `CheckItem` reads its Pascal Boolean from the first byte of the aligned
+  stack slot, ignoring padding, so both checking and unchecking update the mark.
+  With display presentation, `MenuSelect` tracks mouse motion and release,
+  draws a temporary menu, switches between menu titles and restores the screen.
+  `HiliteMenu` controls the selected title. Hierarchical menus use submenu IDs;
+  integrated presentation and desktop tracking support nesting. Menu colors,
+  custom definitions and scrolling are unsupported.
+  `AppendResMenu` loads and appends alphabetically sorted named resources from
+  open maps, excluding names beginning with `.` or `%` and preserving literal
+  menu characters. Font types and desk-accessory execution remain unsupported;
+  an empty desk-accessory list reports the missing system accessories. TextEdit
+  and dialog initialization allocate an empty scrap handle and fixed-capacity
+  parameter-string handles.
+  `ParamText` copies Pascal strings into those handles; null arguments leave
+  existing strings unchanged. Monostyled TextEdit supports basic editing,
+  selection including mouse dragging and double-click word selection, scrolling,
+  private scrap, wrapping, and drawing with a blinking caret. Double-click word
+  boundaries approximate MacRoman; completed mouse motion cannot be reconstructed.
+  The typed Scrap Manager supports explicit transfer to and from the
+  TextEdit scrap. Integrated presentation shares MacRoman text with the host
+  clipboard and other typed records with this bridge; unsupported host formats,
+  clipboard races and unrepresentable text return errors. Nonintegrated mode
+  requires explicit process-local opt-in, and `UnloadScrap` returns an error.
+  `TEStyleNew` creates a styled TextEdit model and `TEDispatch` selector 7
+  (`TEStyleInsert`) validates and retains style scraps, adjusting run offsets
+  across replacements. Styled display and scrolling reconstruct the text in
+  Leopard's own TextEdit using `TEStyleNew`, `TEStyleInsert`, `TESetAlignment`,
+  `TEUpdate` and `TEDispose`, preserving font, size, face and RGB color changes.
+  TextEdit redraws use the guest port's pen and background patterns. In
+  particular, the erase step must not install a solid foreground background
+  pattern: subsequent styled drawing would fill blank space with the last
+  text run's foreground color.
+  The shadow TERec keeps the monostyled layout fields for existing manager
+  bookkeeping; direct styled-record access, general styled interaction,
+  style-scrap clipboard transfer and hooks remain unsupported. Other
+  `TEDispatch` selectors stop explicitly.
+  Native EditText fields keep a white background without AppKit's
+  inset bezel, with black text and a small system font scaled with the guest
+  view. This leaves even an 11-by-15 Classic single-character rectangle usable
+  both before and during editing without expanding its guest bounds.
+  Host-created push buttons use AppKit views with explicit
+  mouse-press feedback. For guest-drawn dialog controls on the IOSurface,
+  press feedback and Classic control tracking remain unverified.
+  68k `NewControl` (0xA954) creates a 296-byte guest control handle for
+  standard button, checkbox, radio and scrollbar procedure IDs, links it into
+  its managed window, and preserves its bounds, Pascal title, visibility,
+  value range and refCon. Existing control value, title and hilite traps accept
+  these handles. `DisposeControl`, `KillControls`, and closing the owner
+  release standalone controls; manager-owned control handles are pinned and
+  cannot be disposed, emptied or resized directly. Dialog item controls keep
+  their existing Dialog Manager ownership. Standalone control creation records
+  state only: drawing, input tracking and custom control definitions are not
+  implemented, including for controls initially marked visible. Control
+  definition/data handles are not populated, reversed value ranges are
+  rejected, and an unavailable custom heap zone returns a nil handle with
+  `MemError` set.
+  Cursor initialization copies the arrow into low memory and resets the cursor
+  level. `HideCursor` and `ShowCursor` maintain the nested visibility level and
+  signal the viewer through the session control word, or update the native
+  integrated windows' cursor rectangles. The transparent cursor applies only
+  over guest content. The low-latency pacing bit is independent.
+  Unsupported text and sound callbacks stop explicitly; general dialogs remain
+  incomplete. Integrated monochrome cursors approximate inverse pixels as black.
+  `EventAvail` peeks at matching low-level guest queue entries and `GetNextEvent`
+  removes them; both validate up to 4096 entries. With presentation enabled,
+  they also query Leopard's Event Manager for mouse-down/up, key-down/up and
+  auto-key events, translating event timestamps to the 68k tick clock. Null
+  events return Leopard's current mouse location and modifiers, and update
+  the 68k low-memory mouse location when polled. `Button` and `GetKeys` query
+  Leopard's current state; `GetMouse` supports screen-backed color and window
+  manager ports and applies the color PixMap origin. These state queries require
+  presentation. Integrated mouse modifiers use Classic's active-low button bit:
+  clear while pressed, set while released. Integrated `GetKeys` pumps host input
+  without consuming guest key events and returns the Classic byte layout, with
+  keycode `k` in bit `k % 8` of byte `k / 8` (least-significant bit first).
+  Integrated key events translate the host Delete key to Classic backspace
+  (`0x08`) and forward Delete to `0x7f`. Generated activation events take
+  priority over guest and Leopard input; unobserved front-window changes are
+  coalesced approximately. Guest queue entries, including update and activate
+  records, take priority over Leopard events; their message fields are copied unchanged.
+  The register-based OS traps `OSEventAvail` and `GetOSEvent` use the same
+  queue and host input, respectively peeking and consuming, but do not
+  synthesize Window Manager updates or activations.
+  `WaitNextEvent` consumes matching events through the same path, waiting up to
+  the requested tick count or until the mouse leaves its optional global region.
+  During the wait it polls input, presents the screen and services guest VBL
+  callbacks; no-event returns contain the current null event.
+  Event and `Button` Boolean results occupy the first byte of their
+  word-aligned Pascal return slot. `Delay` uses the same cooperative waiting
+  loop to preserve presentation and VBL/audio servicing. Its raw OS trap
+  takes the duration in A0 and returns final ticks in D0; caller glue stores
+  D0 through the C/Pascal `finalTicks` pointer in A1.
+  Other window-event routing, high-level, desk-accessory and alarm processing
+  are missing. `FlushEvents` removes matching low-level guest and presenter
+  input up to the stop mask. It treats guest entries as preceding presenter
+  entries, so their combined ordering is approximate.
+  `SwapMMUMode` exchanges the low-memory mode byte with D0; 24-bit mode masks
+  CPU data addresses, but tagged pointers passed directly to traps and tagged
+  instruction addresses are not fully supported. Sampled `SndNewChannel`
+  channels queue PCM buffer, wait, volume and callback commands; Core Audio
+  mixes independent channel playbacks. `initNoInterp` disables interpolation.
+  Queued direct 68k callbacks run on the 68k thread after earlier audio completes;
+  `SndChannelStatus` reports channel activity and sample times.
+  `SndPlayDoubleBuffer` streams two uncompressed PCM buffers through the shared
+  host mixer and dispatches direct 68k refill callbacks on the emulation thread
+  with the modeled interrupt level raised, restoring the interrupted state afterward.
+  Due refills run before periodic integrated-window synchronization; geometry,
+  periodic presentation and synchronization wait until a doubleback returns, so
+  host window work does not interrupt the refill. Long host operations begun before
+  a refill becomes due can still delay it.
+  `SndDoImmediate` supports quiet, flush, volume and buffer commands.
+  `bufferCmd` plays the full sample once, including headers containing instrument
+  loop points; those points belong to frequency-command playback, not buffer playback.
+  `Gestalt('snd ')` reports stereo mixing, multiple channels and 16-bit output
+  when the host PCM callback is installed, and double-buffer support only when
+  its output callback is installed. Sound tracing reports channel creation,
+  failed commands and decoded PCM frame counts, rates and peaks.
+  Double-buffer tracing reports the first two submissions and the first
+  non-silent buffer, so a silent music driver can be distinguished from
+  one producing source PCM; it does not measure final audible output.
+  Compressed samples, instrument sample loops, most commands and busy non-quiet disposal
+  remain unsupported.
+  It stops on unsupported traps; `--max-insns` can limit execution.
+  It does not call Classix's PPC-oriented APIs.
+  Synthetic tests cover segment calls, traps, bounds, and the launch path.
 - **The translator.** PowerPC code doesn't normally go through the
   interpreter: it is translated to ARM64, a block at a time, the first time
   it runs (`src/cpu/ppc/ppc_jit.cpp`). A block is a straight run of guest
@@ -112,7 +1957,7 @@ Moved from the README on 2026-11-18. The design of each piece, with the reasons;
     hung when its main thread was blocked in a Mach receive.
     `F_PREALLOCATE` translates the guest's 32-bit
     `fstore_t` to the host structure and returns the bytes allocated.
-    EV Nova's registration tool needs it to initialize its preference file.
+    registration tools can use it to initialize preference files.
     Where today's kernel answers differently, cocaine
     answers as Leopard's did: `kevent` reports a failed change with flags
     `EV_ERROR` alone, where this Mac keeps the change's own flags too, and
@@ -200,7 +2045,23 @@ Moved from the README on 2026-11-18. The design of each piece, with the reasons;
   "VirtualDisplay" of its own making; checked CoreGraphics patches for the
   original release and 10.5.6 set its size. Its cocaine copies whatever changes
   there into a small shared file, checking up to 250 times a second, and starts
-  `cocaine --view` on it. cocaine hooks the window server's own
+  `cocaine --view` on it. The original guest executable travels as a host-only
+  option through the session server and window server to the viewer. Before
+  AppKit starts or the icon is loaded, the viewer registers the guest file or
+  enclosing app bundle with Launch Services and then applies its icon, so the Dock name and Show in
+  Finder refer to the guest rather than cocaine. The Classix InterfaceLib
+  reads the host-only path from the launcher's environment (excluded from the
+  guest environment) and passes it to its separate InterfaceLibHead, which loads the shared
+  host identity helper before creating its AppKit application. Guest application
+  icons are read directly from the bundle's `CFBundleIconFile` when available;
+  the icon is reapplied to the Dock tile after AppKit finishes launching.
+  Classic resource-fork icons
+  are decoded; otherwise Finder's icon is used. Before initializing AppKit,
+  the Classix head replaces its in-memory bundle name and display name with
+  the guest identity; the helper's on-disk bundle is unchanged. After loading
+  its menu nib, it names the application menu before launch finalization and
+  saves that menu as the base used by subsequent menu resets.
+  cocaine hooks the window server's own
   `CGXUpdateDisplay` (a private CoreGraphics function, on both CPUs): when
   it returns, the screen holds a whole picture, and what changed is copied
   to the viewer then, on the window server's thread, before the next update
@@ -286,6 +2147,138 @@ Moved from the README on 2026-11-18. The design of each piece, with the reasons;
   pointer and hold it still (`pointer_held` in the display file).
   Command-Option-M also toggles capture manually; the viewer tells the input
   system when capture changes, and releases it when the window loses focus.
+  `COCAINE_INTEGRATED=1` (the launcher's "Integrate windows with macOS"
+  switch for Leopard PowerPC and 32-bit Intel programs) replaces the desktop
+  window with macOS-integrated windows (`src/viewer/integrate.mm`): each
+  guest window is its own native window, and the guest's composed desktop is
+  never shown. The pixels come from the window's own backing store, the
+  memory Leopard's controls were drawn into, published by the program that
+  owns it (`src/kernel/window_bridge.cpp`, hooked into every guest process's
+  CoreGraphics only in this mode). Window flushes end in one of two places:
+  the local `__CGSFlushWindowRegion(connection, record, region)`
+  (`CGSFlushWindow`, `CGSFlushWindowContentRegion`; the hook list lets that
+  one local symbol through, like `VFBSelectMode`) or `CGSDeviceSynchronize`
+  (a window context's `CGContextFlush`: Cocoa's `flushWindow` and OpenGL's
+  `present_surface`), whose device keeps the window record at +0x14.
+  `CGSFlushWindowList` locks each listed window's backing store with
+  `CGSLockWindowBackingStore`. The client window record has the same layout
+  on both CPUs: window id +0x18, display +0x34 (non-zero when the window
+  draws straight to the display, which is not published), float bounds
+  +0x58..+0x64, row bytes +0xa8 and the pixels' address +0xb0, read directly
+  because flush callers may hold the window's lock. A window drawing
+  straight to the display publishes a header only, flagged direct, and the
+  viewer crops its rectangle from the composed display file. After each flush the
+  pixels are copied tightly into `<session>/window-<id>` (a 64-byte
+  `IntegratedSurfaceHeader`, magic "CWIN": a seqlock sequence, size, guest
+  position, big-endian flag for PowerPC's A R G B, owner pid, and once
+  described its frame: `IntegratedWindowFrame` bits, title-bar height and
+  parent window), grown by
+  writing a new file over the name and marking the old one retired.
+  `CGSMoveWindow` updates the position at once and `CGSReleaseWindow`
+  removes the file; the session also removes leftovers at shutdown.
+  The viewer still learns which windows are on screen, their order, levels,
+  opacity and titles from a guest Python helper (`src/viewer/windows_guest.py`,
+  spawned like the clipboard bridge's) watching Leopard's public
+  `CGWindowListCopyWindowInfo` and streaming each changed list. It presents
+  levels 0-999 except the guest menu bar (24) and status bar (25), which the
+  Mac's own menu bar replaces (`integrated_window_presented`, checked by the
+  `integrate-records` test), at the guest level's own number (Leopard's and
+  the Mac's level numbers agree), one guest pixel to one point. The menu
+  bridge's observer describes each of its program's windows after
+  publishing menus: Cocoa through `[NSApp windows]`, `styleMask`, `isSheet`,
+  `parentWindow`/`attachedSheet` and `frame` against
+  `contentRectForFrameRect:` (both struct returns, `objc_msgSend_stret`);
+  Carbon through `GetFrontWindowOfClass`/`GetNextWindowOfClass`,
+  `HIWindowGetCGWindowID`, attributes, class, `GetSheetWindowParent` and the
+  title-bar region against the structure region. The viewer waits up to a
+  quarter second after first pixels for that description. A titled window
+  that is not a sheet becomes a titled native window (an `NSPanel` utility
+  window for utility classes) with the close, minimize and resize controls
+  its bits allow, showing the pixels below the guest title bar; others are
+  borderless and non-opaque with the premultiplied-alpha image, so rounded
+  corners show the Mac desktop, and macOS draws the shadow. Sheets and
+  windows with a known parent are child windows placed where the guest has
+  them relative to it. A new window goes where the guest has it relative to
+  an overlapping window of the same program, wherever the Mac has that one,
+  else at its guest position: the guest display is the main screen's size
+  (`configure_host_display` defaults `COCAINE_DISPLAY` to it in this mode)
+  and lies one to one over it. A native close button sends
+  `{kIntegratedClose, window, 0}` (Cocoa `performClose:`, Carbon a
+  `kEventWindowClose` event); user moves and resizes send `kIntegratedMove`
+  (`setFrameTopLeftPoint:`, `MoveWindowStructure`) and `kIntegratedResize`
+  (`setFrame:display:` keeping the top, `SetWindowBounds`), at most 30 a
+  second, positions clamped inside the guest display below its menu bar, and
+  the native window takes the guest's new size when it is drawn, except in a
+  live resize. During a live resize only moves are sent: the last picture
+  (a sublayer filling the view, nearest-neighbour at 1:1, linear when
+  scaled) is stretched to the window, as the desktop viewer scales the
+  display, and the size is sent when the user lets go. Asking at every step
+  made OpenGL games rebuild their drawable continuously and the picture
+  lagged the frame. Input returns down the ordinary pipe in guest display
+  coordinates worked out from the guest window's own position plus the
+  point within the native window, scaled back to the picture while it is
+  stretched (and the title-bar height when the Mac's replaced it), clamped
+  only to the guest display: a drag past the window's edge must reach the
+  guest, or a window without the Mac's resize control (resized by its own
+  grow box, as GL Golf's game panel is) could only grow by the distance
+  the last redraw allowed, trailing the mouse; movement carries the mouse's deltas too (`more` 1). When a
+  mouse drag makes the guest move its window
+  (its published or listed position changes), the viewer sends the guest a
+  mouse-up where the drag began, which puts the guest's window back, and
+  hands the drag to macOS with `performWindowDragWithEvent:`; guest moves
+  are ignored until the guest window is back (1.5 s at most), then the
+  native window's new place is sent. Moves the guest makes itself
+  (centring a dialog) move the native window as far.
+  Because the native arrangement can differ from the guest's, a click whose
+  guest point another same-or-lower-level guest window covers first sends
+  the owner `{kIntegratedOrderFront, window, 0}` on its menu input socket
+  (Cocoa `orderFront:`, Carbon `SelectWindow`, else `CGSOrderWindow`) and
+  holds input until the list shows the window uncovered (0.35 s at most).
+  Window order follows the guest's front to back without taking other apps'
+  places while inactive; the frontmost ordinary window is made key. Quit (or
+  the viewer's stdout closing) ends the run with the same kind-0 record as
+  closing the desktop viewer window. When a window of level 1000 or more
+  covers the whole guest display (the shield window of `CGDisplayCapture`,
+  `integrated_display_captured`), the viewer hides the guest's windows and
+  shows the composed display aspect-fit in a borderless window over the main
+  screen, with the Dock and menu bar hidden, until it goes. While the
+  display file's `pointer_held` is recent and a guest window is key, the
+  Mac pointer is hidden, held still and dissociated, as in the desktop
+  viewer, and `kViewerCaptureChanged` tells the guest.
+  Standard menus use an in-process bridge (`src/kernel/menu_bridge.cpp`),
+  not guest accessibility: Leopard's AX API can be disabled. An opt-in hook
+  preserves `CFRunLoopGetCurrent` and installs a main-thread observer in the
+  guest's actual common run-loop modes. The observer reads Cocoa's `NSApp`
+  and `NSMenu` tree through guest Objective-C calls, or Carbon's documented
+  `GetMenuBar` handle layout and menu query APIs. Data exports such as
+  `NSApp` and `kCFRunLoopCommonModes` are resolved separately from function
+  exports, so they are never patched as code. Cocoa `update` performs normal
+  item validation. Labels, enabled state, marks, separators, command keys
+  and hierarchical menus are published atomically in session-scoped
+  `menus-<pid>` files with revision numbers and base64 UTF-8 titles. The
+  viewer picks a live active guest's snapshot and constructs native AppKit
+  menus, retaining the launched app's host identity; until a tree exists
+  only the host Quit menu is there. Native tracking does not rebuild open
+  menus.
+  Selections travel through a private session UNIX datagram socket and carry
+  the snapshot revision and item identity; stale requests are rejected.
+  A guest `CFFileDescriptor` run-loop source wakes even an idle app, without
+  a synthetic click or command key. Cocoa uses the guest application's
+  `sendAction:to:from:` responder routing; Carbon uses `ProcessHICommand`
+  with the original MenuRef and item index. Quit therefore follows the
+  guest's normal termination path when mirrored. The session removes menu
+  files and sockets at shutdown. Custom drawing, on-open population and
+  legacy `MenuSelect`-only dispatch remain unsupported.
+  `leopard-menu-ppc` and `leopard-menu-i386` run a real guest Cocoa menu fixture
+  without a host viewer, checking hierarchy, disabled/check state, shortcut,
+  stale selection rejection and socket-driven Quit from an idle run loop.
+  `leopard-menu-carbon-ppc` and `leopard-menu-carbon-i386` exercise the same
+  path through Carbon menus and an installed HICommand event handler.
+  `leopard-window-ppc` and `leopard-window-i386` open a titled red Cocoa
+  window in a real guest and check its published `window-<id>` file: owner,
+  byte order, size including the title bar, position, content pixels and
+  its described frame (titled, closable, resizable, title-bar height), then
+  move and resize it through the request socket.
 - **Games: OpenGL and OpenAL.** Leopard's OpenGL drives graphics cards no
   Apple Silicon Mac has, and run as guest code it finds no renderer at all:
   every call quietly does nothing (Marble Blast crashed several calls

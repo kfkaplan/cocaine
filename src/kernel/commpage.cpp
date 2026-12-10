@@ -11,13 +11,78 @@
 #include <sys/time.h>
 
 #include <ctime>
+#include <cmath>
 #include <mutex>
 
 #include "cpu/ppc/ppc_jit.h"
 #include "kernel/hooks.h"
 #include "kernel/process.h"
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+#include "audio/classic_sound.h"
+#include "audio/classic_sound_file.h"
+#include "kernel/classic68k.h"
+#include "kernel/classic_qd.h"
+#include "kernel/classic_fs.h"
+#endif
 
 namespace {
+
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+class ClassicManagerPlayback final : public ClassicSoundPlayback {
+ public:
+  explicit ClassicManagerPlayback(std::shared_ptr<classic_sound::FilePlayback> playback)
+      : playback_(std::move(playback)) {}
+  bool busy() const override { return playback_->busy(); }
+  void stop() override { playback_->stop(); }
+  void set_gain(float left, float right) override { playback_->set_gain(left, right); }
+  uint32_t current_time() const override { return playback_->current_time(); }
+  uint32_t end_time() const override { return playback_->end_time(); }
+
+ private:
+  std::shared_ptr<classic_sound::FilePlayback> playback_;
+};
+
+class ClassicDoublePlayback final : public ClassicDoubleBufferPlayback {
+ public:
+  ClassicDoublePlayback(std::shared_ptr<classic_sound::DoubleBufferPlayback> playback, double rate)
+      : playback_(std::move(playback)), rate_(rate) {}
+  bool submit(unsigned index, std::span<const uint8_t> bytes, uint32_t channels,
+              uint32_t bits, bool last) override {
+    std::vector<float> samples;
+    if (!classic_sound::decode_pcm(bytes.data(), bytes.size(), channels, bits, samples)) {
+      std::fprintf(stderr, "cocaine: invalid 68k Sound Manager double-buffer PCM samples\n");
+      return false;
+    }
+    const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+    if ((!trace_sound || std::strcmp(trace_sound, "0") != 0) &&
+        (diagnostic_buffers_ < 2 || !reported_signal_)) {
+      float peak = 0;
+      for (float sample : samples) peak = std::max(peak, std::abs(sample));
+      if (diagnostic_buffers_ < 2 || peak > 0) {
+        std::fprintf(stderr, "cocaine: 68k Sound Manager double-buffer PCM buffer=%u "
+                             "frames=%zu channels=%u bits=%u rate=%.2f peak=%.4f\n",
+                     index, samples.size() / channels, channels, bits, rate_, peak);
+        if (diagnostic_buffers_ < 2) ++diagnostic_buffers_;
+        if (peak > 0) reported_signal_ = true;
+      }
+    }
+    return playback_->submit(index, std::move(samples), channels, last);
+  }
+  bool start() override { return classic_sound::start_double_buffer_playback(playback_); }
+  bool take_completed(unsigned& index, bool& last) override {
+    return playback_->take_completed(index, last);
+  }
+  bool busy() const override { return playback_->busy(); }
+  void stop() override { playback_->stop(); }
+  void set_gain(float left, float right) override { playback_->set_gain(left, right); }
+
+ private:
+  std::shared_ptr<classic_sound::DoubleBufferPlayback> playback_;
+  double rate_;
+  unsigned diagnostic_buffers_ = 0;
+  bool reported_signal_ = false;
+};
+#endif
 
 enum HostCallId : u16 {
   kBzero = 1,
@@ -231,6 +296,80 @@ void Process::lock_for_fork(bool take) {
 // Runs one comm page routine natively. Arguments follow each CPU's normal C
 // calling convention unless noted.
 void Process::host_call(Thread& t, u32 id) {
+#ifdef COCAINE_CLASSIX_EXPERIMENT
+  if (id == kClassicRunCall) {
+    ClassicLaunch* launch = opt_.classic_launch;
+    if (arch_ != Arch::PPC || !launch || launch->started || !guest_symbol("NewGWorld")) {
+      std::fprintf(stderr, "cocaine: invalid or uninitialized Classic QuickDraw bootstrap\n");
+      exited_ = true;
+      exit_code_ = 126;
+      return;
+    }
+    launch->started = true;
+    LeopardClassicQuickDraw quickdraw(*this, t);
+    LeopardClassicFileSystem filesystem(*this, t, launch->working_directory, launch->application_path,
+                                        launch->fork);
+    classic_sound::clear_soundbase();
+    unsigned sound_blocks = 0;
+    const ClassicSoundBaseOutput sound_output = [&](std::span<const uint8_t> bytes,
+                                                    uint32_t first, uint8_t volume) {
+      std::vector<float> samples;
+      if (!classic_sound::decode_soundbase(bytes.data(), bytes.size(), first, samples)) {
+        std::fprintf(stderr, "cocaine: invalid 68k SoundBase sample format\n");
+        return false;
+      }
+      classic_sound::set_system_volume(volume);
+      const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+      if ((!trace_sound || std::strcmp(trace_sound, "0") != 0) &&
+          (++sound_blocks <= 8 || sound_blocks % 60 == 0)) {
+        float peak = 0;
+        for (float sample : samples) peak = std::max(peak, std::abs(sample));
+        std::fprintf(stderr, "cocaine: 68k SoundBase block=%u samples=%zu rate=22200 "
+                             "peak=%.4f volume=%u start=0x%03x\n",
+                     sound_blocks, samples.size(), peak, volume, first);
+      }
+      return classic_sound::enqueue_soundbase(samples, 60.0 * 370);
+    };
+    const ClassicSoundManagerOutput manager_output =
+        [](std::span<const uint8_t> bytes, uint32_t channels, uint32_t bits,
+           double rate, float left, float right, bool interpolate) -> std::shared_ptr<ClassicSoundPlayback> {
+      classic_sound::FileSound sound;
+      sound.channels = channels;
+      sound.rate = rate;
+      if (!classic_sound::decode_pcm(bytes.data(), bytes.size(), channels, bits, sound.samples)) {
+        std::fprintf(stderr, "cocaine: invalid 68k Sound Manager PCM samples\n");
+        return {};
+      }
+      const char* trace_sound = std::getenv("COCAINE_CLASSIX_TRACE_SOUND");
+      if (!trace_sound || std::strcmp(trace_sound, "0") != 0) {
+        float peak = 0;
+        for (float sample : sound.samples) peak = std::max(peak, std::abs(sample));
+        std::fprintf(stderr, "cocaine: 68k Sound Manager PCM frames=%zu channels=%u "
+                     "bits=%u rate=%.2f peak=%.4f gain=%.3f/%.3f\n",
+                     sound.samples.size() / channels, channels, bits, rate, peak, left, right);
+      }
+      auto playback = std::make_shared<classic_sound::FilePlayback>(
+          std::move(sound), left, right, interpolate);
+      if (!classic_sound::start_file_playback(playback)) {
+        std::fprintf(stderr, "cocaine: cannot start 68k Sound Manager playback\n");
+        return {};
+      }
+      return std::make_shared<ClassicManagerPlayback>(std::move(playback));
+    };
+    const ClassicDoubleBufferOutput double_output =
+        [](double rate, float left, float right) -> std::shared_ptr<ClassicDoubleBufferPlayback> {
+      auto playback = std::make_shared<classic_sound::DoubleBufferPlayback>(rate, left, right);
+      return std::make_shared<ClassicDoublePlayback>(std::move(playback), rate);
+    };
+    int status = run_classic68k(launch->fork, launch->resources,
+                                launch->max_instructions, launch->trace, &quickdraw, &filesystem,
+                                sound_output, launch->integrated, manager_output, double_output);
+    classic_sound::clear_soundbase();
+    if (!quickdraw.finish()) status = 126;
+    t.ppc.gpr[3] = (u32)status;
+    return;
+  }
+#endif
   if (id >= kHookCallBase) {  // a library function cocaine supplies itself
     run_hook(t, id - kHookCallBase);
     return;

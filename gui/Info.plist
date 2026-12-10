@@ -24,6 +24,8 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Classic applications use your microphone for sound input and recording.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Runs Mac OS X 10.5 PowerPC and Intel apps on Apple Silicon.</string>
 </dict>
