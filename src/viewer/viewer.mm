@@ -26,6 +26,7 @@
 #include "viewer/clipboard.h"
 #include "viewer/host_identity.h"
 #include "viewer/integrate.h"
+#include "../../cmake/ClassicPresentationShared.h"
 #include "session/pacing.h"
 
 enum class ViewerScale { Actual, Integer, Fit };
@@ -67,7 +68,11 @@ static NSSize default_guest_display(NSSize available) {
 bool configure_host_display(std::string& error) {
   ViewerScale mode;
   CGFloat legacyPixels;
-  if (!viewer_scale_options(mode, legacyPixels, error)) return false;
+  const char* classic = getenv("COCAINE_CLASSIC_INTEGRATED");
+  const char* scale = getenv("COCAINE_VIEWER_SCALE");
+  const bool classicMultiplier = classic && strcmp(classic, "1") == 0 && scale &&
+      ((scale[0] >= '1' && scale[0] <= '9' && !scale[1]) || strcmp(scale, "view") == 0);
+  if (!classicMultiplier && !viewer_scale_options(mode, legacyPixels, error)) return false;
   if (getenv("COCAINE_DISPLAY")) return true;
   @autoreleasepool {
     // Integrated windows map the guest display one to one onto the Mac's
@@ -99,21 +104,17 @@ bool configure_host_display(std::string& error) {
 static NSRect viewer_image_rect(uint32_t width, uint32_t height, NSRect bounds,
                                 CGFloat backing, ViewerScale mode, CGFloat legacyPixels = 0) {
   if (!width || !height || bounds.size.width <= 0 || bounds.size.height <= 0) return NSZeroRect;
-  const CGFloat fit = std::min(bounds.size.width / width, bounds.size.height / height);
+  const CGFloat fit = classic_presentation::fit_scale(NSMakeSize(width, height), bounds.size);
   CGFloat scale = fit;
   if (mode == ViewerScale::Actual) scale = std::min(fit, legacyPixels ? legacyPixels / backing : 1);
   if (mode == ViewerScale::Integer && fit * backing >= 1)
     scale = std::floor(fit * backing) / backing;
   const CGFloat w = width * scale, h = height * scale;
-  return NSMakeRect(NSMinX(bounds) + std::floor((bounds.size.width - w) * backing / 2) / backing,
-                    NSMinY(bounds) + std::floor((bounds.size.height - h) * backing / 2) / backing, w, h);
+  return classic_presentation::centered(NSMakeSize(w, h), bounds, backing);
 }
 
 static NSPoint viewer_guest_point(NSPoint point, NSRect image, uint32_t width, uint32_t height) {
-  return NSMakePoint(std::clamp((point.x - NSMinX(image)) * width / image.size.width,
-                                0.0, (double)width - 1),
-                     std::clamp((NSMaxY(image) - point.y) * height / image.size.height,
-                                0.0, (double)height - 1));
+  return classic_presentation::guest_point(point, image, NSMakeSize(width, height));
 }
 
 static NSSize viewer_content_size(uint32_t width, uint32_t height, ViewerScale mode,
@@ -149,6 +150,17 @@ static bool viewer_kept_from_guest(uint32_t kind) {
   return kind == 1 || kind == 3 || (kind >= 5 && kind <= 7) || kind == 10 || kind == 22;
 }
 
+@interface CocaineDisplayWindow : NSWindow
+@end
+
+@implementation CocaineDisplayWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)performClose:(id)sender {
+  if (self.styleMask == NSWindowStyleMaskBorderless) [self close];
+  else [super performClose:sender];
+}
+@end
+
 @interface CocaineDisplayView : NSView {
  @public
   const uint8_t* pixels;
@@ -175,6 +187,10 @@ static bool viewer_kept_from_guest(uint32_t kind) {
   int32_t lastX, lastY;
   uint32_t* pacingControl;
   bool classicCursorHidden;
+  bool classicFullscreen;
+  NSRect classicWindowedFrame;
+  NSWindowStyleMask classicWindowedStyle;
+  NSApplicationPresentationOptions classicPresentationOptions;
   NSCursor* transparentCursor;
   NSCursor* classicCursor;
   uint32_t classicCursorGeneration;
@@ -189,6 +205,7 @@ static bool viewer_kept_from_guest(uint32_t kind) {
 - (void)resignedKey;
 - (void)toggleLowLatency:(NSMenuItem*)item;
 - (void)syncClassicCursor;
+- (void)syncClassicFullscreen;
 @end
 
 @implementation CocaineDisplayView
@@ -196,21 +213,16 @@ static bool viewer_kept_from_guest(uint32_t kind) {
   [super resetCursorRects];
   if (classicCursorHidden) {
     if (!transparentCursor) {
-      NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
-      NSBitmapImageRep* pixels = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nil
-          pixelsWide:16 pixelsHigh:16 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
-          isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
-      if (!pixels.bitmapData) {
+      transparentCursor = classic_presentation::transparent_cursor();
+      if (!transparentCursor) {
         fprintf(stderr, "cocaine: cannot create transparent Classic cursor\n");
         return;
       }
-      memset(pixels.bitmapData, 0, pixels.bytesPerRow * pixels.pixelsHigh);
-      [image addRepresentation:pixels];
-      transparentCursor = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
     }
-    [self addCursorRect:[self imageRect] cursor:transparentCursor];
+    [self addCursorRect:classicFullscreen ? self.bounds : [self imageRect] cursor:transparentCursor];
   } else {
-    [self addCursorRect:[self imageRect] cursor:classicCursor ?: NSCursor.arrowCursor];
+    [self addCursorRect:classicFullscreen ? self.bounds : [self imageRect]
+                cursor:classicCursor ?: NSCursor.arrowCursor];
   }
 }
 - (void)syncClassicCursor {
@@ -251,7 +263,9 @@ static bool viewer_kept_from_guest(uint32_t kind) {
 }
 - (NSRect)imageRect {
   const CGFloat backing = self.window.backingScaleFactor ?: 1;
-  return viewer_image_rect(width, height, self.bounds, backing, scaleMode, legacyPixelScale);
+  return viewer_image_rect(width, height, self.bounds, backing,
+                           classicFullscreen ? ViewerScale::Fit : scaleMode,
+                           classicFullscreen ? 0 : legacyPixelScale);
 }
 - (void)layoutPicture {
   const CGFloat backing = self.window.backingScaleFactor ?: 1;
@@ -279,6 +293,11 @@ static bool viewer_kept_from_guest(uint32_t kind) {
 - (void)sizeToDisplay {
   NSWindow* window = self.window;
   NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+  if (classicFullscreen) {
+    if (screen) [window setFrame:screen.frame display:YES];
+    [self layoutPicture];
+    return;
+  }
   const NSSize size = viewer_content_size(width, height, scaleMode, legacyPixelScale, screen);
   const NSRect old = window.frame;
   NSRect next = [window frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
@@ -289,6 +308,33 @@ static bool viewer_kept_from_guest(uint32_t kind) {
     next.origin.y = std::clamp(next.origin.y, NSMinY(room), std::max(NSMinY(room), NSMaxY(room) - next.size.height));
   }
   [window setFrame:next display:YES];
+  [self layoutPicture];
+}
+- (void)syncClassicFullscreen {
+  const bool want = pacingControl &&
+      (__atomic_load_n(pacingControl, __ATOMIC_ACQUIRE) & kSessionClassicFullscreen);
+  if (want == classicFullscreen) return;
+  NSWindow* window = self.window;
+  if (want) {
+    NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+    if (!screen) {
+      fprintf(stderr, "cocaine: no host screen for Classic fullscreen viewer\n");
+      return;
+    }
+    classicWindowedFrame = window.frame;
+    classicWindowedStyle = window.styleMask;
+    classicPresentationOptions = NSApp.presentationOptions;
+    classicFullscreen = true;
+    window.styleMask = NSWindowStyleMaskBorderless;
+    NSApp.presentationOptions =
+        classic_presentation::fullscreen_options(classicPresentationOptions, true);
+    [window setFrame:screen.frame display:YES];
+  } else {
+    classicFullscreen = false;
+    NSApp.presentationOptions = classicPresentationOptions;
+    window.styleMask = classicWindowedStyle;
+    [window setFrame:classicWindowedFrame display:YES];
+  }
   [self layoutPicture];
 }
 - (void)chooseScale:(NSMenuItem*)item {
@@ -520,6 +566,7 @@ static bool viewer_kept_from_guest(uint32_t kind) {
 - (void)tick:(NSTimer*)timer {
   if (__atomic_load_n(frame, __ATOMIC_ACQUIRE) != shown) [self show];
   [self syncClassicCursor];
+  [self syncClassicFullscreen];
   const uint32_t at = __atomic_load_n(held, __ATOMIC_ACQUIRE);
   const uint32_t now = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
   const bool active = NSApp.isActive && self.window.isKeyWindow;
@@ -577,7 +624,7 @@ int run_viewer(const char* path, const std::string& session,
     const CGFloat w = size.width, h = size.height;
     const NSRect frame = NSMakeRect(room.origin.x + (room.size.width - w) / 2,
                                     room.origin.y + (room.size.height - h) / 2, w, h);
-    NSWindow* window = [[NSWindow alloc]
+    NSWindow* window = [[CocaineDisplayWindow alloc]
         initWithContentRect:frame
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -598,7 +645,7 @@ int run_viewer(const char* path, const std::string& session,
     view->held = &head->pointer_held;
     view->root = head->root;
     view->pacingControl = open_session_pacing(session, true, error);
-    if (!view->pacingControl) fprintf(stderr, "cocaine: low latency menu unavailable: %s\n", error.c_str());
+    if (!view->pacingControl) fprintf(stderr, "cocaine: viewer session control unavailable: %s\n", error.c_str());
     view.layer = [CALayer layer];  // a layer of the view's own, which AppKit then leaves alone
     view.wantsLayer = YES;
     view.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
@@ -642,6 +689,11 @@ int run_viewer(const char* path, const std::string& session,
                                                   usingBlock:^(NSNotification* note) {
                                                     [view sizeToDisplay];
                                                   }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                      object:NSApp queue:nil
+                                                  usingBlock:^(NSNotification* note) {
+                                                    if (view->classicFullscreen) [view sizeToDisplay];
+                                                  }];
     [view show];
     window.acceptsMouseMovedEvents = YES;
     [window makeFirstResponder:view];
@@ -667,6 +719,8 @@ int run_viewer(const char* path, const std::string& session,
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification
                                                       object:NSApp queue:nil
                                                   usingBlock:^(NSNotification* note) {
+                                                    if (view->classicFullscreen)
+                                                      NSApp.presentationOptions = view->classicPresentationOptions;
                                                     stop_clipboard_bridge();
                                                     cocaine_host_identity_dispose(identity);
                                                   }];

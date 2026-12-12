@@ -1,5 +1,6 @@
 #include "classic-runtime-support.h"
 #include "classic-runtime-tests.h"
+#include <ctime>
 
 int main() {
   if (monochrome_bitmap_test() != 0 || dialog_backend_test() != 0 ||
@@ -512,6 +513,45 @@ int main() {
     0xafff                         // fail: unsupported trap
   });
   const Bytes second = words({8, 1, 0x722a, 0x4e75});
+  {
+    struct FullscreenQuickDraw final : TextQuickDraw {
+      std::vector<bool> states;
+      bool set_fullscreen(bool value) override { states.push_back(value); return true; }
+    } quickdraw;
+    Bytes code = words({0, 1, 0x486d, 0xffc0, 0xa86e, 0xa8fe, 0xa912,
+                         0x42a7, 0x3f3c, 100, 0x2f3c, 0, 0,
+                         0x2f3c, 0xffff, 0xffff, 0xa9bd,
+                         0x201f, 0x6602, 0xafff, 0x23c0, 0x00e8, 0x0020});
+    auto emit = [&](std::initializer_list<unsigned> list) {
+      const Bytes bytes = words(list);
+      code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    auto wait = [&] {
+      emit({0x558f, 0x3f3c, 0, 0x2f3c, 0, 0x4900,
+            0x2f3c, 0, 3, 0x2f3c, 0, 0, 0xa860, 0x101f});
+    };
+    auto place = [&](unsigned h, unsigned v, unsigned width, unsigned height) {
+      emit({0x2f39, 0x00e8, 0x0020, 0x3f3c, h, 0x3f3c, v, 0x1f3c, 1, 0xa91b,
+            0x2f39, 0x00e8, 0x0020, 0x3f3c, width, 0x3f3c, height, 0x1f3c, 1, 0xa91d});
+      wait();
+    };
+    place(0, 0, 640, 480);
+    place(52, 36, 536, 408);
+    place(0, 0, 640, 480);
+    emit({0x2f39, 0x00e8, 0x0020, 0xa916});
+    wait();
+    emit({0xa9f4});
+    Bytes wind(27);
+    w16(wind, 0, 40); w16(wind, 2, 50); w16(wind, 4, 140); w16(wind, 6, 200);
+    wind[10] = wind[12] = 1;
+    const int result = run(zero, code, second, 1000000, {{0x57494e44, 100, wind}},
+                           nullptr, {}, nullptr, {}, &quickdraw);
+    if (result || quickdraw.states != std::vector<bool>{true, false, true, false}) {
+      std::fprintf(stderr, "68k desktop fullscreen transitions failed: result %d, states %zu\n",
+                   result, quickdraw.states.size());
+      return 1;
+    }
+  }
   for (bool indirect : {false, true}) {
     Bytes code = words({0,1,0x486d,0xffc0,0xa86e,0xa8fe,0xa912,0xa930,0xa9cc,
                         0x42a7,0xa97b,0x3f3c,0x1357});
@@ -646,6 +686,16 @@ int main() {
       closing_presentation.synchronizations != 1 ||
       closing_presentation.close_checks < 2 ||
       closing_presentation.idle_callback_installed) return 46;
+  struct PollingPresentation : CloseIntegratedPresentation {
+    bool take_close_request(bool& requested) override { requested = false; return true; }
+  } polling_presentation;
+  const Bytes polling_code = words({0, 1, 0x558f, 0x3f3c, 0,
+      0x2f3c, 0, 0x4900, 0x2f3c, 0, 3, 0x2f3c, 0, 0, 0xa860, 0x101f, 0xa9f4});
+  if (run(zero, polling_code, second, 500, {}, nullptr, {}, &polling_presentation) != 0 ||
+      polling_presentation.synchronizations < 2) {
+    std::fprintf(stderr, "integrated presentation stopped polling without QuickDraw\n");
+    return 46;
+  }
 
   Bytes idle_vbl_code(58);
   w16(idle_vbl_code, 0, 0); w16(idle_vbl_code, 2, 1);
@@ -667,7 +717,7 @@ int main() {
             bytes[0] == 1 && bytes[1] == 2 && bytes[2] == 3 && bytes[3] == 4;
         return true;
       };
-  if (run(zero, idle_vbl_code, second, 1000, {}, nullptr, idle_sound_output,
+  if (run(zero, idle_vbl_code, second, 10000, {}, nullptr, idle_sound_output,
           &idle_vbl_presentation) != 0 ||
       !idle_vbl_presentation.idle_serviced ||
       idle_vbl_presentation.close_checks < 20 ||
@@ -716,6 +766,37 @@ int main() {
   });
   if (run(zero, long_running, second, ~uint64_t{0}) != 0) return 47;
   if (run(zero, long_running, second, 1000000) != 126) return 48;
+  struct BatchedPresentation : CloseIntegratedPresentation {
+    bool take_close_request(bool& requested) override {
+      ++close_checks;
+      requested = false;
+      return true;
+    }
+  } batched_presentation;
+  const Bytes batch_boundary = words({
+      0, 1, 0x203c, 0, 1024, 0x5380, 0x66fc, 0xa9f4});
+  if (run(zero, batch_boundary, second, 2053, {}, nullptr, {},
+          &batched_presentation) != 0 ||
+      batched_presentation.close_checks < 2 || batched_presentation.close_checks > 100 ||
+      run(zero, batch_boundary, second, 2052) != 126) {
+    std::fprintf(stderr, "68k instruction batching lost its instruction limit or host polling bound\n");
+    return 48;
+  }
+  const Bytes clock_poll = words({
+      0, 1, 0x46fc, 0x2000, 0x598f, 0xa975, 0x221f,
+      0x598f, 0xa975, 0x201f, 0x9081,
+      0x0c80, 0, 30, 0x65f0, 0xa9f4});
+  const auto clock_start = std::chrono::steady_clock::now();
+  const auto cpu_start = std::clock();
+  if (run(zero, clock_poll, second, ~uint64_t{0}) != 0) return 48;
+  const auto clock_elapsed = std::chrono::steady_clock::now() - clock_start;
+  const double cpu_seconds = double(std::clock() - cpu_start) / CLOCKS_PER_SEC;
+  if (clock_elapsed < std::chrono::milliseconds(400) ||
+      cpu_seconds > std::chrono::duration<double>(clock_elapsed).count() * 0.5) {
+    std::fprintf(stderr, "68k clock polling failed to preserve time or yield CPU (%.3f CPU seconds)\n",
+                 cpu_seconds);
+    return 48;
+  }
   const Bytes handle_copy = words({
     0, 1, 0x7004, 0xa122, 0x2448, 0x2250,
     0x22bc, 0x1234, 0x5678, 0xa9e1, 0x4a80, 0x6702, 0xafff,
@@ -3011,7 +3092,7 @@ int main() {
   emit(0xa801); emit(0x301f); emit(0x4a40); require_equal();
   emit(0xa9f4);
   finish_checks();
-  if (run(zero, resource_test, second, 2000, {}, nullptr, {}, nullptr, manager_output) != 0 ||
+  if (run(zero, resource_test, second, 40000, {}, nullptr, {}, nullptr, manager_output) != 0 ||
       played_buffers != 2 ||
       played_samples != std::vector<uint8_t>({0x80, 0xff}) ||
       played_channels != 1 || played_bits != 8 || played_rate != 11128.0 || interpolated)

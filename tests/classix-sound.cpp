@@ -84,7 +84,8 @@ int main() {
                   starved.take_completed(completed_index, completed_last) &&
                   completed_index == 0,
               "an underrun outputs silence and reports the exhausted buffer");
-  ok &= check(starved.take_diagnostics().underrun_frames == 2 &&
+  const auto starvation = starved.take_diagnostics();
+  ok &= check(starvation.underrun_frames == 2 && starvation.underrun_edge_peak == 0.25f &&
                   starved.take_diagnostics().underrun_frames == 0,
               "underrun diagnostics count missing output frames once");
   ok &= starved.submit(1, {0.75f}, 1, false);
@@ -92,6 +93,8 @@ int main() {
   starved.mix(double_output.data(), 1);
   ok &= check(double_output == std::vector<float>({0.75f, 0.75f}),
               "double-buffer playback resumes after a refill");
+  ok &= check(starved.take_diagnostics().underrun_edge_peak == 0.75f,
+              "underrun diagnostics also measure the transition out of silence");
   starved.stop();
   ok &= check(!starved.busy() && !starved.take_completed(completed_index, completed_last),
               "stopping discards pending callbacks");
@@ -99,14 +102,23 @@ int main() {
   classic_sound::DoubleBufferPlayback measured(22050, 1, 1);
   ok &= measured.submit(0, {0.0f, 1.0f}, 1, false);
   ok &= measured.submit(1, {-1.0f, 0.0f}, 1, true);
-  double_output.assign(8, 0);
-  measured.mix(double_output.data(), 4);
+  double_output.assign(12, 0);
+  measured.mix(double_output.data(), 6);
   const auto measurement = measured.take_diagnostics();
   ok &= check(measurement.boundary_frames == 2 &&
                   measurement.boundary_correction_peak == 1.0f &&
                   measurement.source_step_peak == 1.0f &&
                   measurement.large_source_steps == 2,
               "diagnostics measure source steps and cross-buffer interpolation correction");
+
+  classic_sound::DoubleBufferPlayback tail(22050, 1, 1);
+  ok &= tail.submit(0, {0, 0, 1}, 1, true);
+  double_output.assign(16, 0);
+  tail.mix(double_output.data(), 8);
+  ok &= check(double_output == std::vector<float>({0, 0, 0, 0, 0, 0, 0, 0,
+                                                   0, 0, 0.5f, 0.5f, 1, 1, 1, 1}) &&
+                  !tail.busy(),
+              "the last buffer drains the streaming interpolation history");
 
   const std::vector<float> stereo_stream = {
       0.0f, 0.2f, 0.2f, 0.4f, 0.4f, 0.6f, 0.6f, 0.8f,
@@ -124,6 +136,64 @@ int main() {
                            [](float a, float b) { return std::abs(a - b) < 0.00001f; }),
                 "double-buffer resampling is independent of buffer and render boundaries");
   }
+
+  for (double rate : {22254.55, 48000.0, 96000.0, 192000.0}) {
+    for (size_t gap : {size_t(0), size_t(7)}) {
+      classic_sound::DoubleBufferPlayback whole(rate, 1, 1), refilled(rate, 1, 1);
+      std::vector<float> signal(100);
+      for (size_t i = 0; i < signal.size(); ++i) signal[i] = i / 100.0f;
+      ok &= whole.submit(0, signal, 1, true);
+      ok &= refilled.submit(0, {signal.begin(), signal.begin() + 10}, 1, false);
+      const size_t first_frames = static_cast<size_t>(std::ceil(10 * 44100.0 / rate));
+      std::vector<float> expected(first_frames * 2), actual(first_frames * 2);
+      whole.mix(expected.data(), first_frames);
+      refilled.mix(actual.data(), first_frames);
+      ok &= check(actual == expected,
+                  "a future refill cannot change samples already sent to the device");
+      ok &= check(refilled.take_completed(completed_index, completed_last) &&
+                      completed_index == 0 && !completed_last,
+                  "a refill can arrive between render callbacks without an underrun");
+      std::vector<float> missing(gap * 2, 0.125f);
+      if (gap) refilled.mix(missing.data(), gap);
+      ok &= check(std::all_of(missing.begin(), missing.end(),
+                              [](float value) { return value == 0.125f; }),
+                  "a delayed refill leaves other mixer sources untouched");
+      ok &= refilled.submit(1, {signal.begin() + 10, signal.end()}, 1, true);
+      expected.assign(40, 0);
+      actual.assign(40, 0);
+      whole.mix(expected.data(), 20);
+      refilled.mix(actual.data(), 20);
+      ok &= check(actual == expected && refilled.take_diagnostics().underrun_frames == gap,
+                  "just-in-time and delayed refills preserve the source resampling phase");
+    }
+  }
+
+  classic_sound::DoubleBufferPlayback skipped(192000, 1, 1), continuous(192000, 1, 1);
+  ok &= continuous.submit(0, {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f}, 1, true);
+  ok &= skipped.submit(0, {0.0f}, 1, false);
+  ok &= skipped.submit(1, {0.1f}, 1, false);
+  double_output.assign(2, 0);
+  skipped.mix(double_output.data(), 1);
+  ok &= skipped.take_completed(completed_index, completed_last);
+  ok &= skipped.take_completed(completed_index, completed_last);
+  ok &= skipped.submit(0, {0.2f}, 1, false);
+  ok &= skipped.submit(1, {0.3f}, 1, false);
+  double_output.assign(2, 0);
+  skipped.mix(double_output.data(), 1);
+  ok &= check(double_output == std::vector<float>({0, 0}) &&
+                  skipped.take_completed(completed_index, completed_last) &&
+                  completed_index == 0 &&
+                  skipped.take_completed(completed_index, completed_last) &&
+                  completed_index == 1,
+              "high-rate overshoot safely consumes short refills without reading past them");
+  ok &= skipped.submit(0, {0.4f, 0.5f}, 1, true);
+  double_output.assign(2, 0);
+  skipped.mix(double_output.data(), 1);
+  std::vector<float> continuous_output(4, 0);
+  continuous.mix(continuous_output.data(), 2);
+  ok &= check(double_output[0] == continuous_output[2] &&
+                  double_output[1] == continuous_output[3] && !skipped.busy(),
+              "high-rate playback retains its source position across skipped refills");
 
   classic_sound::SoundBaseResampler resampler;
   std::vector<float> converted;

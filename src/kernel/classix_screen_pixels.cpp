@@ -18,11 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace {
-using InterfaceLib::Globals;
-using Response = std::tuple<uint32_t, InterfaceLib::Point, InterfaceLib::Rect>;
-
-struct State {
+struct ClassixScreenPixelsChange {
   ClassixIndexedScreen screen;
   std::array<uint32_t, 256> colors{};
   uint32_t base = 0;
@@ -30,6 +26,11 @@ struct State {
   bool direct = false;
   bool active = false;
 };
+
+namespace {
+using InterfaceLib::Globals;
+using Response = std::tuple<uint32_t, InterfaceLib::Point, InterfaceLib::Rect>;
+using State = ClassixScreenPixelsChange;
 
 std::mutex statesMutex;
 std::unordered_map<Globals*, State> states;
@@ -266,6 +267,38 @@ void publish(Globals* globals, State& state, bool force) {
                                        current[i].key, dirty);
   }
 }
+}
+
+void ClassixScreenPixelsChangeDeleter::operator()(ClassixScreenPixelsChange* change) const {
+  delete change;
+}
+
+ClassixPreparedScreenPixels classix_prepare_screen_pixels_change(
+    Globals* globals, uint32_t base, int width, int height) {
+  if (width <= 0 || height <= 0 || !globals->allocator.IsGuestMemoryAccessible(
+          base, static_cast<size_t>(width) * static_cast<size_t>(height)))
+    throw std::invalid_argument("invalid replacement indexed screen pixels");
+  ClassixPreparedScreenPixels replacement(new State);
+  replacement->screen.reset(width, height, globals->allocator.ToPointer<uint8_t>(base));
+  replacement->base = base;
+  replacement->width = width;
+  replacement->height = height;
+  replacement->active = true;
+  std::lock_guard<std::mutex> lock(statesMutex);
+  const auto found = states.find(globals);
+  if (found == states.end() || !found->second.active)
+    throw std::runtime_error("indexed screen pixels are not initialized");
+  replacement->colors = found->second.colors;
+  replacement->direct = found->second.direct;
+  return replacement;
+}
+
+void classix_commit_screen_pixels_change(Globals* globals, ClassixPreparedScreenPixels change) {
+  std::lock_guard<std::mutex> lock(statesMutex);
+  auto found = states.find(globals);
+  if (found == states.end() || !change)
+    throw std::logic_error("indexed screen replacement was not prepared");
+  found->second = std::move(*change);
 }
 
 void classix_track_screen_pixels(Globals* globals, uint32_t pixMapAddress) {

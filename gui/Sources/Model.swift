@@ -4,6 +4,59 @@
 import AppKit
 import Foundation
 
+struct ClassicAppSettings: Equatable {
+  static let resolutions = ["640x480", "800x600", "1024x768", "1152x864", "1280x720",
+    "1280x800", "1280x960", "1280x1024", "1360x768", "1440x900", "1600x1200",
+    "1680x1050", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3840x2160"]
+  static let interpolations = [
+    (value: "nearest", title: "Nearest Neighbor"),
+    (value: "bilinear", title: "Bilinear"),
+    (value: "catmull-rom", title: "Bicubic (Catmull-Rom)"),
+    (value: "mitchell", title: "Mitchell-Netravali"),
+    (value: "bspline", title: "Cubic B-Spline"),
+    (value: "lanczos", title: "Lanczos")]
+
+  var guestResolution = ""
+  var viewResolution = ""
+  var scale = "1"
+  var interpolation = "nearest"
+
+  init() {}
+
+  init?(dictionary: [String: Any]) {
+    for key in ["guestResolution", "viewResolution", "scale", "interpolation"]
+      where dictionary[key] != nil && !(dictionary[key] is String) { return nil }
+    guestResolution = dictionary["guestResolution"] as? String ?? ""
+    viewResolution = dictionary["viewResolution"] as? String ?? ""
+    scale = dictionary["scale"] as? String ?? "1"
+    interpolation = dictionary["interpolation"] as? String ?? "nearest"
+    guard (guestResolution.isEmpty || Self.resolutions.contains(guestResolution)),
+          (viewResolution.isEmpty || Self.resolutions.contains(viewResolution)),
+          (1...9).map({ String($0) }).contains(scale) || ["fit", "integer", "view"].contains(scale),
+          scale != "view" || !viewResolution.isEmpty,
+          Self.interpolations.contains(where: { $0.value == interpolation }) else { return nil }
+  }
+
+  var dictionary: [String: String] {
+    ["guestResolution": guestResolution, "viewResolution": viewResolution,
+     "scale": scale, "interpolation": interpolation]
+  }
+
+  func environment(inherited: [String: String], integrated: Bool) -> [String: String] {
+    var result: [String: String] = [:]
+    if !guestResolution.isEmpty && inherited["COCAINE_DISPLAY"] == nil {
+      result["COCAINE_DISPLAY"] = guestResolution
+    }
+    if integrated {
+      for (key, value) in [("COCAINE_VIEWER_SCALE", scale),
+                          ("COCAINE_CLASSIC_VIEW_SIZE", viewResolution),
+                          ("COCAINE_CLASSIC_INTERPOLATION", interpolation)]
+        where inherited[key] == nil && !value.isEmpty { result[key] = value }
+    }
+    return result
+  }
+}
+
 /// Which half of a universal program to run.
 enum RunMode: String, CaseIterable, Identifiable {
   case auto, powerpc, intel
@@ -161,13 +214,24 @@ final class AppModel: ObservableObject {
 
   // Running programs.
   @Published var target: URL? {
-    didSet { updateTargetArchitectures() }
+    didSet {
+      updateTargetArchitectures()
+      loadClassicSettings()
+    }
   }
   @Published private(set) var targetArchitectures: Architectures = []
   @Published var mode: RunMode = .auto
   @Published var integratedClassic68k: Bool {
     didSet { UserDefaults.standard.set(integratedClassic68k, forKey: "integratedClassic68k") }
   }
+  @Published var classicSettings = ClassicAppSettings() {
+    didSet {
+      if !loadingClassicSettings, let target {
+        Self.saveClassicSettings(classicSettings, for: target)
+      }
+    }
+  }
+  private var loadingClassicSettings = false
   @Published var integratedOSX: Bool {
     didSet { UserDefaults.standard.set(integratedOSX, forKey: "integratedOSX") }
   }
@@ -188,6 +252,7 @@ final class AppModel: ObservableObject {
       target = URL(fileURLWithPath: last)
     }
     refresh()
+    loadClassicSettings()
   }
 
   var isBuilt: Bool { binaryExists }
@@ -411,6 +476,66 @@ final class AppModel: ObservableObject {
     return "800x600"
   }
 
+  static func classicDisplayForRun(_ target: URL, inherited: [String: String],
+                                  defaults: UserDefaults = .standard) -> String? {
+    guard inherited["COCAINE_DISPLAY"] == nil else { return nil }
+    let display = classicSettingsForApp(target, defaults: defaults).guestResolution
+    return display.isEmpty ? nil : display
+  }
+
+  static func rememberClassicDisplay(_ display: String, for target: URL,
+                                    defaults: UserDefaults = .standard) {
+    var settings = classicSettingsForApp(target, defaults: defaults)
+    settings.guestResolution = display
+    saveClassicSettings(settings, for: target, defaults: defaults)
+  }
+
+  static func classicSettingsForApp(_ target: URL, defaults: UserDefaults = .standard) -> ClassicAppSettings {
+    if !defaults.synchronize() { NSLog("cocaine: cannot refresh saved Classic app settings") }
+    let key = target.standardizedFileURL.resolvingSymlinksInPath().path
+    if let saved = defaults.dictionary(forKey: "classicAppSettings")?[key] {
+      if let dictionary = saved as? [String: Any], let settings = ClassicAppSettings(dictionary: dictionary) {
+        return settings
+      }
+      NSLog("cocaine: invalid saved Classic app settings; using defaults")
+      return ClassicAppSettings()
+    }
+    var legacy: [String: Any] = [:]
+    legacy["guestResolution"] = defaults.dictionary(forKey: "classicDisplayResolutions")?[key]
+    let scale = defaults.string(forKey: "classicPixelScale") ?? "1"
+    legacy["scale"] = scale == "actual" ? "1" : scale
+    if let settings = ClassicAppSettings(dictionary: legacy) { return settings }
+    NSLog("cocaine: invalid legacy Classic app settings; using defaults")
+    return ClassicAppSettings()
+  }
+
+  static func saveClassicSettings(_ settings: ClassicAppSettings, for target: URL,
+                                 defaults: UserDefaults = .standard) {
+    if !defaults.synchronize() { NSLog("cocaine: cannot refresh saved Classic app settings") }
+    let key = target.standardizedFileURL.resolvingSymlinksInPath().path
+    var apps = defaults.dictionary(forKey: "classicAppSettings") ?? [:]
+    apps[key] = settings.dictionary
+    defaults.set(apps, forKey: "classicAppSettings")
+    var displays = defaults.dictionary(forKey: "classicDisplayResolutions") ?? [:]
+    displays[key] = settings.guestResolution.isEmpty ? nil : settings.guestResolution
+    defaults.set(displays, forKey: "classicDisplayResolutions")
+    if !defaults.synchronize() { NSLog("cocaine: cannot save Classic app settings") }
+  }
+
+  private func loadClassicSettings() {
+    loadingClassicSettings = true
+    classicSettings = target.map { Self.classicSettingsForApp($0) } ?? ClassicAppSettings()
+    loadingClassicSettings = false
+  }
+
+  func setClassicViewResolution(_ resolution: String) {
+    var settings = classicSettings
+    settings.viewResolution = resolution
+    if !resolution.isEmpty { settings.scale = "view" }
+    else if settings.scale == "view" { settings.scale = "1" }
+    classicSettings = settings
+  }
+
   static func viewerDoubleForRun(_ target: URL, inherited: [String: String]) -> String? {
     guard inherited["COCAINE_VIEWER_DOUBLE"] == nil, isGhostReconDemo(target) else { return nil }
     return "1"
@@ -445,6 +570,8 @@ final class AppModel: ObservableObject {
       environment["COCAINE_CLASSIC_QD_BRIDGE"] = "1"
       environment["COCAINE_CLASSIC_PRESENT"] = "1"
       environment["COCAINE_CLASSIC_INTEGRATED"] = integratedClassic68k ? "1" : "0"
+      environment.merge(classicSettings.environment(inherited: Shell.environment,
+                                                    integrated: integratedClassic68k)) { _, configured in configured }
       if integratedClassic68k {
         runLog.add("Using experimental macOS-integrated windows and menus...")
       }
@@ -482,10 +609,25 @@ final class AppModel: ObservableObject {
       environment["COCAINE_GL_LEGACY_TEXTURE_FILTER"] = legacyFilter
       runLog.add("Using legacy texture filtering for Halo...")
     }
-    let command = RunningCommand(executablePath, args, environment: environment)
-    runCommand = command
     let log = runLog
-    let status = await command.run { log.add($0) }
+    var command: RunningCommand
+    var status: Int32
+    while true {
+      command = RunningCommand(executablePath, args, environment: environment)
+      runCommand = command
+      status = await command.run { log.add($0) }
+      if isClassic68k, self.target == target { loadClassicSettings() }
+      guard isClassic68k, !stopPressed, status == 75,
+            command.terminationReason == .exit,
+            let display = command.classicRestartDisplay else { break }
+      Self.rememberClassicDisplay(display, for: target)
+      let settings = Self.classicSettingsForApp(target)
+      environment.merge(settings.environment(inherited: Shell.environment,
+                                             integrated: integratedClassic68k)) { _, configured in configured }
+      if self.target == target { loadClassicSettings() }
+      environment["COCAINE_DISPLAY"] = display
+      runLog.add("Restarting with a \(display) guest display...")
+    }
     runLog.add("")
     let result = stopPressed ? "Stopped..." :
       status == 0 ? "Complete..." :

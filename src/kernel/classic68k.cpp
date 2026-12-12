@@ -438,6 +438,7 @@ struct Runtime {
   std::vector<u8> integrated_drag_table;
   bool integrated_drag_visible = false;
   bool integrated_drag_dirty = false;
+  bool viewer_fullscreen = false;
   bool integrated_mouse_down = false;
   std::vector<std::pair<u32, int16_t>> window_procedures;
   std::vector<u8> app_window_title;
@@ -6743,6 +6744,22 @@ struct Runtime {
     return retained == retained_windows.end() ? nullptr : &retained->bounds;
   }
 
+  bool synchronize_viewer_fullscreen() {
+    if (integrated || !quickdraw) return true;
+    const auto covers = [&](u32 address, const std::array<int16_t, 4>& bounds) {
+      return address && classic_window_covers_display(
+          bounds, memory[address + 110] != 0, (int16_t)r16(address + 108) == 2,
+          (uint16_t)screen_width, (uint16_t)screen_height);
+    };
+    bool fullscreen = covers(app_window, app_window_bounds);
+    for (const auto& window : retained_windows)
+      fullscreen |= covers(window.address, window.bounds);
+    if (fullscreen == viewer_fullscreen) return true;
+    if (!quickdraw->set_fullscreen(fullscreen)) return false;
+    viewer_fullscreen = fullscreen;
+    return true;
+  }
+
   bool synchronize_integrated() {
     if (!integrated) return true;
     std::vector<ClassicIntegratedWindow> windows;
@@ -12950,6 +12967,10 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
   bool vbl_running = false;
   bool waiting_for_event = false;
   bool delaying = false;
+  bool polling_ticks = false;
+  u32 tick_poll_sp = 0;
+  std::chrono::steady_clock::time_point tick_poll_deadline;
+  std::unordered_map<u32, std::pair<u32, std::chrono::steady_clock::time_point>> tick_polls;
   std::chrono::steady_clock::time_point delay_deadline;
   u32 wait_sp = 0, wait_dest = 0, wait_mouse_region = 0;
   u16 wait_mask = 0;
@@ -13424,7 +13445,7 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       bool sound_error = false;
       for (auto& channel : runtime.sound_channels) {
         if (channel.double_playback) {
-          if ((i & 255) != 0 && !waiting_for_event && !delaying &&
+          if ((i & 255) != 0 && !waiting_for_event && !delaying && !polling_ticks &&
               !runtime.te_click_tracking && !runtime.region_drag)
             continue;
           unsigned index;
@@ -13513,12 +13534,13 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       presentation_failed = true;
       break;
     }
-    if (integrated && !(sound_callback_running && double_callback_channel) &&
+    if ((integrated || quickdraw) && !(sound_callback_running && double_callback_channel) &&
         (i == 0 || (i & 1023) == 0 || waiting_for_event || delaying ||
          runtime.te_click_tracking || runtime.region_drag)) {
       const auto now = std::chrono::steady_clock::now();
       if (now >= runtime.next_integrated_sync) {
-        if (!runtime.synchronize_integrated()) {
+        if (!(integrated ? runtime.synchronize_integrated()
+                         : runtime.synchronize_viewer_fullscreen())) {
           presentation_failed = true;
           break;
         }
@@ -13526,7 +13548,8 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       }
     }
     if (!vbl_running && (m68k_get_reg(nullptr, M68K_REG_SR) & 0x0700) == 0) {
-      if (runtime.vbl.pending().empty() && ((i & 2047) == 0 || waiting_for_event || delaying ||
+      if (runtime.vbl.pending().empty() && ((i & 2047) == 0 || waiting_for_event ||
+                                         delaying || polling_ticks ||
                                          runtime.te_click_tracking || runtime.region_drag) &&
           std::chrono::steady_clock::now() >= runtime.next_vbl) {
         if (!runtime.vbl.sync_queue()) break;
@@ -13634,7 +13657,8 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         continue;
       }
     }
-    if ((waiting_for_event || delaying) && !vbl_running && !sound_callback_running) {
+    if ((waiting_for_event || delaying || polling_ticks) && !vbl_running &&
+        !sound_callback_running && !file_completion_running) {
       bool found = false, mouse_left = false;
       if (waiting_for_event &&
           !runtime.wait_event(wait_sp, wait_mask, wait_dest, wait_mouse_region, found, mouse_left))
@@ -13645,14 +13669,20 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         break;
       }
       const auto now = std::chrono::steady_clock::now();
-      const auto deadline = delaying ? delay_deadline : wait_deadline;
+      const auto deadline = delaying ? delay_deadline :
+                            polling_ticks ? tick_poll_deadline : wait_deadline;
       if (found || mouse_left || now >= deadline) {
-        if (delaying) {
+        if (delaying || polling_ticks) {
           const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(
               now - runtime.started).count() * 60 / 1000;
           runtime.w32(0x16a, (u32)ticks);
-          m68k_set_reg(M68K_REG_D0, (u32)ticks);
-          delaying = false;
+          if (polling_ticks) {
+            runtime.w32(tick_poll_sp, (u32)ticks);
+            polling_ticks = false;
+          } else {
+            m68k_set_reg(M68K_REG_D0, (u32)ticks);
+            delaying = false;
+          }
         } else {
           runtime.write_boolean(wait_sp + 14, found);
           waiting_for_event = false;
@@ -15732,8 +15762,22 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           std::fprintf(stderr, "cocaine: invalid 68k TickCount stack\n");
           break;
         }
-        const auto elapsed = std::chrono::steady_clock::now() - runtime.started;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = now - runtime.started;
         const u32 ticks = (u32)(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() * 60 / 1000);
+        if (!vbl_running && !sound_callback_running && !file_completion_running &&
+            (m68k_get_reg(nullptr, M68K_REG_SR) & 0x0700) == 0) {
+          // Clock-poll waits use the scheduler so audio and VBL callbacks still run.
+          auto& [previous_ticks, next_poll] = tick_polls[pc];
+          if (previous_ticks == ticks && now < next_poll) {
+            polling_ticks = true;
+            tick_poll_sp = sp;
+            tick_poll_deadline = next_poll;
+          } else {
+            next_poll = now + std::chrono::milliseconds(1);
+          }
+          previous_ticks = ticks;
+        }
         runtime.w32(0x16a, ticks);
         runtime.w32(sp, ticks);
         m68k_set_reg(M68K_REG_PC, trap_return);
@@ -17675,7 +17719,17 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         m68k_set_reg(M68K_REG_SP, sp - 4);
       }
     } else {
-      m68k_execute(1);
+      const u64 batch_end = i + (trace ? 1 : std::min<u64>(256 - (i & 255), limit - i));
+      for (;;) {
+        m68k_execute(1);
+        if (runtime.fault || i + 1 == batch_end) break;
+        const u32 next_pc = m68k_get_reg(nullptr, M68K_REG_PC);
+        // Low-memory stubs include callback returns handled by the outer loop.
+        if ((next_pc & 1) || next_pc < kHandleStart || !runtime.valid(next_pc, 2) ||
+            (runtime.r16(next_pc) & 0xf000) == 0xa000)
+          break;
+        ++i;
+      }
       if (runtime.fault) {
         std::fprintf(stderr, "cocaine: 68k memory access outside the address space at 0x%08x\n",
                      runtime.fault_address);
@@ -17683,7 +17737,7 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       }
     }
     if (runtime.color_initialized && !(sound_callback_running && double_callback_channel) &&
-        (i & 2047) == 0 &&
+        ((i + 1) & 2047) == 0 &&
         !quickdraw->present(std::span<const u8>(runtime.memory.data() + runtime.color_pixels,
                                                runtime.screen_width * runtime.screen_height),
                             runtime.color_table_snapshot)) {

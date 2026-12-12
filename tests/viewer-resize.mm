@@ -5,8 +5,53 @@
 #include <cstdio>
 #include <vector>
 
+@interface CursorProbeView : CocaineDisplayView
+@property(nonatomic) NSRect recordedCursorRect;
+@end
+@implementation CursorProbeView
+- (void)addCursorRect:(NSRect)rect cursor:(NSCursor*)cursor {
+  self.recordedCursorRect = rect;
+}
+@end
+
 int main() {
   @autoreleasepool {
+    {
+      classic_presentation::Fit fit;
+      const NSRect desktop = NSMakeRect(-10, 25, 640, 480);
+      const NSRect screen = NSMakeRect(-200, 30, 1440, 900);
+      if (!classic_presentation::fullscreen_fit(desktop, screen, 20, 24, false, fit) ||
+          std::abs(fit.scale - 876.0 / 460.0) > 0.000001 ||
+          std::abs(NSMidX(fit.desktop) - NSMidX(screen)) > 0.000001 ||
+          std::abs(NSMinX(desktop) * fit.scale + fit.offset.x - NSMinX(fit.desktop)) > 0.000001 ||
+          std::abs(NSMinY(desktop) * fit.scale + fit.offset.y - NSMinY(fit.desktop)) > 0.000001 ||
+          classic_presentation::fullscreen_fit(desktop, screen, 480, 24, false, fit) ||
+          classic_presentation::fullscreen_fit(desktop, screen, 0, -1, false, fit)) {
+        fprintf(stderr, "shared fullscreen geometry is invalid\n");
+        return 1;
+      }
+      const NSRect guest = NSMakeRect(-5, 13, 200, 80);
+      const NSRect roundtrip = classic_presentation::unpresent_rect(
+          classic_presentation::present_rect(guest, fit.scale, fit.offset),
+          fit.scale, fit.offset);
+      if (std::abs(NSMinX(roundtrip) - NSMinX(guest)) > 0.000001 ||
+          std::abs(NSMinY(roundtrip) - NSMinY(guest)) > 0.000001 ||
+          std::abs(NSWidth(roundtrip) - NSWidth(guest)) > 0.000001 ||
+          std::abs(NSHeight(roundtrip) - NSHeight(guest)) > 0.000001) {
+        fprintf(stderr, "shared presentation transform did not round-trip\n");
+        return 1;
+      }
+      const auto saved = NSApplicationPresentationAutoHideMenuBar |
+          NSApplicationPresentationAutoHideDock | NSApplicationPresentationDisableProcessSwitching;
+      const auto shown = classic_presentation::fullscreen_options(saved, false);
+      const auto hidden = classic_presentation::fullscreen_options(saved, true);
+      if (shown != (NSApplicationPresentationHideDock |
+                    NSApplicationPresentationDisableProcessSwitching) ||
+          hidden != (shown | NSApplicationPresentationHideMenuBar)) {
+        fprintf(stderr, "shared fullscreen presentation options are invalid\n");
+        return 1;
+      }
+    }
     const struct { NSSize room, expected; } displays[] = {
         {{1920, 1080}, {1920, 1080}}, {{1472, 922}, {1440, 900}},
         {{1280, 800}, {1280, 800}}, {{1000, 750}, {800, 600}}, {{400, 300}, {640, 480}}};
@@ -44,6 +89,22 @@ int main() {
         return 1;
       }
     }
+    CursorProbeView* cursorProbe = [[CursorProbeView alloc] initWithFrame:NSMakeRect(0, 0, 1000, 800)];
+    cursorProbe->width = 640;
+    cursorProbe->height = 480;
+    cursorProbe->scaleMode = ViewerScale::Fit;
+    for (bool hidden : {false, true}) {
+      cursorProbe->classicCursorHidden = hidden;
+      cursorProbe->classicFullscreen = false;
+      [cursorProbe resetCursorRects];
+      if (!NSEqualRects(cursorProbe.recordedCursorRect, [cursorProbe imageRect])) return 1;
+      cursorProbe->classicFullscreen = true;
+      [cursorProbe resetCursorRects];
+      if (!NSEqualRects(cursorProbe.recordedCursorRect, cursorProbe.bounds)) {
+        fprintf(stderr, "fullscreen cursor did not cover viewer letterboxing\n");
+        return 1;
+      }
+    }
     std::string error;
     ViewerScale selected;
     CGFloat legacyPixels;
@@ -78,6 +139,20 @@ int main() {
       fprintf(stderr, "explicit display override was not preserved: %s\n", error.c_str());
       return 1;
     }
+    if (setenv("COCAINE_CLASSIC_INTEGRATED", "1", 1) != 0) return 1;
+    for (const char* scale : {"1", "5", "9", "view"}) {
+      if (setenv("COCAINE_VIEWER_SCALE", scale, 1) != 0 ||
+          !configure_host_display(error) || strcmp(getenv("COCAINE_DISPLAY"), "800x600") != 0)
+        return 1;
+    }
+    for (const char* scale : {"0", "10", "bad"}) {
+      if (setenv("COCAINE_VIEWER_SCALE", scale, 1) != 0 ||
+          configure_host_display(error)) return 1;
+    }
+    if (unsetenv("COCAINE_CLASSIC_INTEGRATED") != 0 ||
+        setenv("COCAINE_VIEWER_SCALE", "5", 1) != 0 || configure_host_display(error) ||
+        setenv("COCAINE_VIEWER_SCALE", "view", 1) != 0 || configure_host_display(error) ||
+        unsetenv("COCAINE_VIEWER_SCALE") != 0) return 1;
     [NSApplication sharedApplication];
     NSScreen* screen = NSScreen.mainScreen;
     if (!screen) {
@@ -85,7 +160,7 @@ int main() {
       return 77;
     }
     const NSRect room = screen.visibleFrame;
-    NSWindow* window = [[NSWindow alloc]
+    NSWindow* window = [[CocaineDisplayWindow alloc]
         initWithContentRect:NSMakeRect(NSMidX(room) - 200, NSMidY(room) - 150, 400, 300)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
                     backing:NSBackingStoreBuffered
@@ -229,6 +304,47 @@ int main() {
         return 1;
       }
     }
+    [view chooseScale:menu.itemArray[1]];
+    view->legacyPixelScale = 2;
+    [view sizeToDisplay];
+    [window makeKeyAndOrderFront:nil];
+    const bool wasKey = window.isKeyWindow;
+    const NSRect windowed = window.frame;
+    const auto windowedStyle = window.styleMask;
+    const auto presentation = NSApp.presentationOptions;
+    const auto selectedScale = view->scaleMode;
+    __atomic_fetch_or(writer, kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    const NSRect screenFrame = window.screen.frame;
+    const NSRect fullscreenImage = [view imageRect];
+    const NSRect expectedImage = viewer_image_rect(640, 480, view.bounds,
+                                                   window.backingScaleFactor, ViewerScale::Fit);
+    if (!view->classicFullscreen || window.styleMask != NSWindowStyleMaskBorderless ||
+        !window.canBecomeKeyWindow || (wasKey && !window.isKeyWindow) ||
+        !NSEqualRects(window.frame, screenFrame) || !NSEqualRects(fullscreenImage, expectedImage) ||
+        !(NSApp.presentationOptions & NSApplicationPresentationHideMenuBar) ||
+        !(NSApp.presentationOptions & NSApplicationPresentationHideDock) ||
+        !NSEqualPoints(viewer_guest_point(NSMakePoint(NSMidX(fullscreenImage), NSMidY(fullscreenImage)),
+                                         fullscreenImage, 640, 480), NSMakePoint(320, 240))) {
+      fprintf(stderr, "Classic desktop viewer did not enter fitted fullscreen\n");
+      return 1;
+    }
+    [window setFrame:NSInsetRect(screenFrame, 10, 10) display:YES];
+    [view sizeToDisplay];
+    if (!NSEqualRects(window.frame, screenFrame) || view->scaleMode != selectedScale) {
+      fprintf(stderr, "Classic desktop viewer did not refit after a screen change\n");
+      return 1;
+    }
+    __atomic_fetch_and(writer, ~kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    if (view->classicFullscreen || window.styleMask != windowedStyle ||
+        !NSEqualRects(window.frame, windowed) || NSApp.presentationOptions != presentation ||
+        view->scaleMode != selectedScale || view->legacyPixelScale != 2 ||
+        !(__atomic_load_n(reader, __ATOMIC_ACQUIRE) & kSessionLowLatency)) {
+      fprintf(stderr, "Classic desktop viewer did not restore windowed presentation\n");
+      return 1;
+    }
+    [view chooseScale:menu.itemArray.lastObject];
     __atomic_fetch_or(writer, kSessionClassicCursorHidden, __ATOMIC_RELEASE);
     [view syncClassicCursor];
     [view resetCursorRects];
@@ -293,8 +409,28 @@ int main() {
       [view send:kind event:event];
     };
     int32_t record[6];
+    __atomic_fetch_or(writer, kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    const NSRect fitted = [view imageRect];
+    const NSPoint center = NSMakePoint(NSMidX(fitted), NSMidY(fitted));
+    send(NSEventTypeLeftMouseDown, 1, center);
+    bool fullscreenInputOK = read(input[0], record, sizeof record) == sizeof record &&
+                             record[0] == 1 && record[1] == 320 && record[2] == 240;
+    if (NSMinX(fitted) >= 1 || NSMinY(fitted) >= 1) {
+      const NSPoint border = NSMinX(fitted) >= 1
+          ? NSMakePoint(0, NSMidY(fitted)) : NSMakePoint(NSMidX(fitted), 0);
+      send(NSEventTypeLeftMouseDown, 1, border);
+      fullscreenInputOK = fullscreenInputOK &&
+          read(input[0], record, sizeof record) == -1 && errno == EAGAIN;
+    }
+    send(NSEventTypeLeftMouseUp, 2, center);
+    fullscreenInputOK = fullscreenInputOK &&
+        read(input[0], record, sizeof record) == sizeof record && record[0] == 2;
+    __atomic_fetch_and(writer, ~kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    [view layoutSubtreeIfNeeded];
     send(NSEventTypeLeftMouseDown, 1, NSMakePoint(500, 400));
-    bool inputOK = read(input[0], record, sizeof record) == sizeof record &&
+    bool inputOK = fullscreenInputOK && read(input[0], record, sizeof record) == sizeof record &&
                    record[0] == 1 && record[1] == 320 && record[2] == 240;
     send(NSEventTypeLeftMouseDown, 1, NSMakePoint(500, 5));
     inputOK = inputOK && read(input[0], record, sizeof record) == -1 && errno == EAGAIN;
@@ -405,6 +541,17 @@ int main() {
     }
     if (!pickerOK) {
       fprintf(stderr, "viewer mishandled input, or the helper's flag, while the file picker was up\n");
+      return 1;
+    }
+    window.releasedWhenClosed = NO;
+    __atomic_fetch_or(writer, kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    [window performClose:nil];
+    const bool closed = !window.isVisible;
+    __atomic_fetch_and(writer, ~kSessionClassicFullscreen, __ATOMIC_RELEASE);
+    [view syncClassicFullscreen];
+    if (!closed || NSApp.presentationOptions != presentation) {
+      fprintf(stderr, "Classic fullscreen viewer could not close cleanly\n");
       return 1;
     }
   }

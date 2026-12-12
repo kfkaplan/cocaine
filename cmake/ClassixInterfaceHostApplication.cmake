@@ -4,6 +4,10 @@
   if(NOT classix_head_application_text MATCHES "#include \"ClassixDesktop.h\"")
     classix_prepend_once(classix_head_application_text "${classix_head_application_text}" "#include \"ClassixDesktop.h\"\n")
   endif()
+  string(REPLACE
+    "screenBounds = ClassixDesktopBounds();\n\t\t\t[windowDelegate updateDockPresentation];"
+    "screenBounds = ClassixDesktopBoundsStorage();\n\t\t\t[windowDelegate updateDockPresentation];"
+    classix_head_application_text "${classix_head_application_text}")
   classix_replace( "screenBounds = NSScreen.mainScreen.frame;"
     "screenBounds = ClassixDesktopBounds();"
     classix_head_application_text "${classix_head_application_text}")
@@ -17,7 +21,7 @@
   classix_replace(
     [=[trace != nullptr && *trace != '\0')]=]
     [=[trace != nullptr && *trace != '\0' && *trace != '0')]=]
-    classix_head_application_text "${classix_head_application_text}" 2)
+    classix_head_application_text "${classix_head_application_text}" ALL)
   classix_replace(
     "trace != nullptr && *trace != '\\0' &&\n"
     "trace != nullptr && *trace != '\\0' && *trace != '0' &&\n"

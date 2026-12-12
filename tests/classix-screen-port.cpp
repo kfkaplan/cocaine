@@ -107,6 +107,85 @@ int main()
 		ports.SurfaceOfGrafPort(*other) != ports.SurfaceOfGrafPort(screen) ||
 		changed[2] != 0 || CGContextGetClipBoundingBox(otherContext).size.width != 8)
 		return 7;
+	auto* color = static_cast<Common::Allocator&>(allocator)
+		.Allocate<InterfaceLib::UGrafPort>("color screen test port");
+	ports.InitializeScreenColorGrafPort(*color, bounds);
+	auto* guestMap = static_cast<Common::Allocator&>(allocator)
+		.Allocate<InterfaceLib::PixMap>("guest screen port PixMap");
+	auto* guestMapHandle = static_cast<Common::Allocator&>(allocator)
+		.Allocate<Common::UInt32>("guest screen port PixMap handle");
+	std::memset(guestMap, 0, sizeof(*guestMap));
+	guestMap->bounds = bounds;
+	guestMap->rowBytes = static_cast<int16_t>(0x8000 | 8 * 4);
+	guestMap->pixelSize = 32;
+	guestMapHandle->Set(allocator.ToIntPtr(guestMap));
+	color->color.portPixMap = allocator.ToIntPtr(guestMapHandle);
+	ports.SetClipRects(*gray, {CGRectMake(-100, -100, 200, 200)},
+	                   {CGRectMake(0, 0, 8, 6)});
+	ports.SetCurrentPort(*gray);
+	const IOSurfaceID oldSurface = ports.SurfaceOfGrafPort(screen);
+	InterfaceLib::Rect larger{};
+	larger.right = 12;
+	larger.bottom = 10;
+	ports.BeginDirtyBatch(*gray);
+	rejected = false;
+	try {
+		ports.ResizeScreenGrafPorts(larger);
+	} catch (const std::logic_error&) {
+		rejected = true;
+	}
+	ports.EndDirtyBatch(*gray);
+	if (!rejected || ports.SurfaceOfGrafPort(screen) != oldSurface ||
+	    ports.SurfaceOfGrafPort(*gray) != oldSurface ||
+	    CGBitmapContextGetWidth(ports.ContextOfGrafPort(screen)) != 8)
+		return 18;
+	bool published = false;
+	if (ports.ResizeScreenGrafPorts(larger, [](void* context, IOSurfaceID surface) {
+			*static_cast<bool*>(context) = surface != 0;
+			return false;
+		}, &published) ||
+	    !published || ports.SurfaceOfGrafPort(screen) != oldSurface ||
+	    ports.SurfaceOfGrafPort(*other) != oldSurface ||
+	    guestMap->bounds.right.Get() != 8 ||
+	    static_cast<uint16_t>(guestMap->rowBytes.Get()) != (0x8000 | 8 * 4) ||
+	    CGBitmapContextGetWidth(ports.ContextOfGrafPort(screen)) != 8)
+		return 20;
+	if (!ports.ResizeScreenGrafPorts(larger)) return 21;
+	screenContext = ports.ContextOfGrafPort(screen);
+	grayContext = ports.ContextOfGrafPort(*gray);
+	otherContext = ports.ContextOfGrafPort(*other);
+	const auto* resized = static_cast<const uint8_t*>(CGBitmapContextGetData(screenContext));
+	const size_t resizedStride = CGBitmapContextGetBytesPerRow(screenContext);
+	if (ports.SurfaceOfGrafPort(screen) == oldSurface ||
+	    ports.SurfaceOfGrafPort(screen) != ports.SurfaceOfGrafPort(*gray) ||
+	    ports.SurfaceOfGrafPort(screen) != ports.SurfaceOfGrafPort(*other) ||
+	    ports.SurfaceOfGrafPort(screen) != ports.SurfaceOfGrafPort(*color) ||
+	    CGBitmapContextGetWidth(screenContext) != 12 || CGBitmapContextGetHeight(grayContext) != 10 ||
+	    CGContextGetClipBoundingBox(grayContext).size.width != 12 ||
+	    CGContextGetClipBoundingBox(grayContext).size.height != 10 ||
+	    CGBitmapContextGetData(screenContext) != CGBitmapContextGetData(otherContext) ||
+	    gray->gray.portBits.bounds.right.Get() != 12 || gray->gray.portBits.bounds.bottom.Get() != 10 ||
+	    &ports.GetCurrentPort() != gray ||
+	    resized[(6 - 1 - 2) * resizedStride + 3 * 4 + 2] != 0)
+		return 16;
+	const auto* colorMapHandle = allocator.ToPointer<Common::UInt32>(color->color.portPixMap.Get());
+	const auto* colorMap = allocator.ToPointer<InterfaceLib::PixMap>(colorMapHandle->Get());
+	if (colorMap->bounds.right.Get() != 12 || colorMap->bounds.bottom.Get() != 10 ||
+	    static_cast<uint16_t>(colorMap->rowBytes.Get()) != (0x8000 | 12 * 4))
+		return 19;
+	InterfaceLib::Rect smaller{};
+	smaller.right = 5;
+	smaller.bottom = 4;
+	ports.ResizeScreenGrafPorts(smaller);
+	if (CGBitmapContextGetWidth(ports.ContextOfGrafPort(*other)) != 5 ||
+	    CGBitmapContextGetHeight(ports.ContextOfGrafPort(screen)) != 4 ||
+	    ports.SurfaceOfGrafPort(screen) != ports.SurfaceOfGrafPort(*gray) ||
+	    &ports.GetCurrentPort() != gray)
+		return 17;
+	ports.DestroyGrafPort(*color);
+	allocator.Deallocate(guestMapHandle);
+	allocator.Deallocate(guestMap);
+	allocator.Deallocate(color);
 	ports.DestroyGrafPort(*other);
 	allocator.Deallocate(other);
 	ports.DestroyGrafPort(*gray);

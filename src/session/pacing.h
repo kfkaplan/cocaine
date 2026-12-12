@@ -7,6 +7,7 @@
 
 constexpr uint32_t kSessionLowLatency = 1u;
 constexpr uint32_t kSessionClassicCursorHidden = 2u;
+constexpr uint32_t kSessionClassicFullscreen = 4u;
 constexpr size_t kSessionPacingWords = 3 + 256;
 constexpr size_t kSessionPacingSize = kSessionPacingWords * sizeof(uint32_t);
 

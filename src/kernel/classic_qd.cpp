@@ -365,6 +365,7 @@ bool LeopardClassicQuickDraw::present(std::span<const uint8_t> screen,
   const auto now = std::chrono::steady_clock::now();
   if (!force && last_present_.time_since_epoch().count() &&
       now - last_present_ < std::chrono::milliseconds(50)) return true;
+  last_present_ = now;
   if (presented_screen_.size() == screen.size() &&
       std::equal(screen.begin(), screen.end(), presented_screen_.begin()) &&
       std::equal(color_table.begin(), color_table.end(), presented_table_.begin())) return true;
@@ -405,7 +406,6 @@ bool LeopardClassicQuickDraw::present(std::span<const uint8_t> screen,
       !call(process_.guest_symbol("CGDataProviderRelease"), {provider}, ignored)) return false;
   presented_screen_.assign(screen.begin(), screen.end());
   presented_table_.assign(color_table.begin(), color_table.end());
-  last_present_ = now;
   return true;
 }
 
@@ -727,7 +727,7 @@ bool LeopardClassicQuickDraw::init_cursor_control() {
     std::string error;
     cursor_control_ = open_session_pacing(process_.session_name(), true, error);
     if (!cursor_control_) {
-      std::fprintf(stderr, "cocaine: Classic cursor control unavailable: %s\n", error.c_str());
+      std::fprintf(stderr, "cocaine: Classic viewer control unavailable: %s\n", error.c_str());
       return false;
     }
   }
@@ -740,6 +740,14 @@ bool LeopardClassicQuickDraw::cursor_visible(bool visible) {
   if (!init_cursor_control()) return false;
   if (visible) __atomic_fetch_and(cursor_control_, ~kSessionClassicCursorHidden, __ATOMIC_RELEASE);
   else __atomic_fetch_or(cursor_control_, kSessionClassicCursorHidden, __ATOMIC_RELEASE);
+  return true;
+}
+
+bool LeopardClassicQuickDraw::set_fullscreen(bool fullscreen) {
+  if (!presentation_enabled_ || (!fullscreen && !cursor_control_)) return true;
+  if (!init_cursor_control()) return false;
+  if (fullscreen) __atomic_fetch_or(cursor_control_, kSessionClassicFullscreen, __ATOMIC_RELEASE);
+  else __atomic_fetch_and(cursor_control_, ~kSessionClassicFullscreen, __ATOMIC_RELEASE);
   return true;
 }
 
@@ -1872,7 +1880,8 @@ bool LeopardClassicQuickDraw::finish() {
 
 LeopardClassicQuickDraw::~LeopardClassicQuickDraw() {
   if (cursor_control_) {
-    __atomic_fetch_and(cursor_control_, ~kSessionClassicCursorHidden, __ATOMIC_RELEASE);
+    __atomic_fetch_and(cursor_control_, ~(kSessionClassicCursorHidden | kSessionClassicFullscreen),
+                       __ATOMIC_RELEASE);
     publish_session_cursor(cursor_control_, {});
     munmap(cursor_control_, kSessionPacingSize);
   }

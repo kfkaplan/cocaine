@@ -17,6 +17,8 @@ environment variables, none of which change anything unless set:
 | `COCAINE_NOTE_INPUT=1` | for three seconds after each click or key, log every message the window server sends and receives, with times |
 | `COCAINE_VIEWER_SNAPSHOT=file.png` | have the viewer save what its window shows, twelve seconds in |
 | `COCAINE_VIEWER_SCALE=actual` | viewer sizing: `actual` is one guest pixel per Mac logical point, `integer` uses the largest whole physical-pixel scale fitting the window, `fit` scales proportionally. Also in the View menu (Command-1/2/3). Takes precedence over `COCAINE_VIEWER_DOUBLE` |
+| `COCAINE_CLASSIC_VIEW_SIZE=1280x960` | integrated Classic view-only size from the supported resolution list; `COCAINE_VIEWER_SCALE=view` activates it, without changing guest resolution. Integrated Classic also accepts numbered scales `1`-`9` |
+| `COCAINE_CLASSIC_INTERPOLATION=lanczos` | integrated Classic sampling: `nearest` (default), `bilinear`, `catmull-rom`, `mitchell`, `bspline` or `lanczos`; also in the game menu and per-app launcher settings |
 | `COCAINE_VIEWER_DOUBLE=0` | legacy override: one physical screen pixel per guest pixel, or two with `1`, fitting down if necessary. Only applies when explicitly set; game-specific defaults are retained. The View menu clears this override for that viewer |
 | `COCAINE_INTEGRATED=1` | macOS-integrated windows and standard Cocoa/Carbon menus for Leopard programs: each guest window's own backing store is published by `src/kernel/window_bridge.cpp` as `<session>/window-<id>` and shown in a native window (`src/viewer/integrate.mm`; `windows_guest.py` lists the windows); `src/kernel/menu_bridge.cpp` reads menus inside the guest and dispatches native selections on its main run loop. The guest display defaults to the Mac's main screen size in this mode. The launcher's "Integrate windows with macOS" switch sets it |
 | `COCAINE_PICK_ANSWER=file` | answer the file picker's requests from `file` instead of showing this Mac's open or save panel. The file is read afresh for each request, so a test can rewrite it between panels: an optional first line `delay N` (seconds, may be a fraction), then one absolute host path a line; no paths means cancel, a missing file is an error. The answer goes through the same checks as a real pick (`src/viewer/picker.mm`): one the real panel could not give (a file where only folders are allowed, several where one is, a type the panel would grey out) or a place the guest can't reach is an error, which the guest sees as cancel |
@@ -36,7 +38,7 @@ environment variables, none of which change anything unless set:
 | `COCAINE_CLASSIX_MATH=1` | in an opt-in Classix build, route PPC `libSystem` `ceil` through Classix MathLib |
 | `COCAINE_CLASSIC_68K=1` | in an opt-in Classix build, run the experimental 68k CODE loader; `--max-insns` optionally bounds execution |
 | `COCAINE_CLASSIC_QD_BRIDGE=1` | with `COCAINE_CLASSIC_68K=1` and a Leopard sysroot, enable the partial in-process PowerPC QuickDraw and default-volume bridges; the separate PowerPC bootstrap has a 500-million-instruction limit |
-| `COCAINE_CLASSIC_PRESENT=1` | with the 68k QuickDraw bridge, present its session-sized 8-bit screen through Leopard's window server and enable limited mouse and keyboard input; uses the normal display size and viewer scaling modes, but full window management is not supported |
+| `COCAINE_CLASSIC_PRESENT=1` | with the 68k QuickDraw bridge, present its session-sized 8-bit screen through Leopard's window server and enable limited mouse and keyboard input; integrated startup overrides this to `0` to avoid rendering an unseen duplicate desktop; uses the normal display size and viewer scaling modes, but full window management is not supported |
 | `COCAINE_CLASSIC_INTEGRATED=1` | opt-in native macOS windows and menus for the standalone 68k QuickDraw bridge instead of the whole-desktop viewer; the launcher's 68k integration switch explicitly sets this to `1` or `0` and defaults to off. Leopard runs still use the desktop viewer |
 | `COCAINE_CLASSIC_LOCAL_SCRAP=1` | opt into process-local 68k Scrap Manager data instead of sharing the integrated host clipboard |
 | `COCAINE_CLASSIX_TRACE_CALLS=file` | in an opt-in Classix build, append each native PPC callback's symbol name, input registers and up to 8 saved LRs from the stack back chain (`bt=`), followed by its `r3` result when it returns; `FillRect` records port, bounds, pattern, colors, surface size and dirty region, while `DrawPicture` records the PICT, port, rect, context/image dimensions, destination, transform and clip |
@@ -44,7 +46,7 @@ environment variables, none of which change anything unless set:
 | `COCAINE_CLASSIX_TRACE_DRAWING=1` | in an opt-in Classix build, print `DrawPicture`, `CopyBits`, `FillRect` and `EraseRect` details, screen-port opens and closes, `InvalRect` calls, up to 64 QuickDraw random reseeds, bounded local/global coordinate conversions and TextEdit geometry, full-port clears, large `CopyBits` source-pixel hashes, bounded palette-animation calls and recolored-pixel counts, `BeginUpdate`/`EndUpdate` window, caller and dirty-rectangle details, port transitions, non-null `GetNextEvent` results (event kind, message, caller, and mask), the first null result, up to eight PPC VBL install and removal results and 16 callback dispatches, the first PPC callback with procInfo `0x9802`'s target, TOC, and 32 instruction words, and native callback names to standard error; the Run tab's QuickDraw trace toggle enables it for PEF runs and it is off by default, while an inherited nonzero value still enables it; interpreter trace settings are cached for the process lifetime |
 | `COCAINE_CLASSIX_TRACE_IMPORTS=1` | in an opt-in Classix build, log symbols resolved from native libraries |
 | `COCAINE_CLASSIX_TRACE_SOUND=0` | in an opt-in Classix build, suppress routine InterfaceLib, Sound Manager, MixedMode 68k and PPC callbacks (including PPC target/resolved-address lines, the first 256 unique PCs and code words in the first selector-0x00, selector-0x07, selector-0x0d, and selector-0x0f callbacks and scheduled-task callback, selector-21 VBL instruction traces, the last 12 instructions for the first eight nonzero scheduled VBL returns or when a callback hits an unsupported trap, Mixed Mode descriptor, or unmapped-memory fault, with register/stack context for unsupported descriptor dispatch, and MDRV work-area, state, and 16-byte data-target summaries for the first eight callbacks then every 60th callback; reads and writes across the 0xC04-byte MDRV data allocation are logged up to 128 each), sound-resource (`snd `, MIDI, instrument, driver, effect, and song), and Gestalt traces; VIA reads and writes, including zero-value offset-0 accesses, are logged for the first 64 accesses each; non-silence SoundBase writes for the first 32 writes, and peaks for the first eight VBL blocks then once per second; errors remain visible |
-| `COCAINE_CLASSIC_SOUND_TIMING=1` | log monotonic timestamps for SoundBase underruns and the first overrun, and Classix native calls taking at least 30 ms; native call duration can include guest callbacks and VBL servicing |
+| `COCAINE_CLASSIC_SOUND_TIMING=1` | log monotonic timestamps for SoundBase underruns and the first overrun, double-buffer underruns, `underrun_edge_peak` (signal amplitude at transitions into/out of underrun silence), host render timing (68k reports every 64 completions and when stopped), and Classix native calls taking at least 30 ms; native call duration can include guest callbacks and VBL servicing |
 | `COCAINE_JIT_BARRIERS=1` | Intel translator: put a memory barrier after every guest instruction (an experiment in memory ordering; slow) |
 | `COCAINE_JIT_STATS=1` | on exit, say how much was translated and which instructions were left to the interpreter (AltiVec ones too: opcode 4 with the low 6 bits for the three-source forms, else the low 11); a number of seconds instead also reports then, for programs that don't end |
 | `COCAINE_FAULT_MEM=r6:160,@2eebd0:16` | when a PowerPC guest crashes, also print memory at those registers or addresses (the crash report always names the library each caller is in) |
@@ -74,6 +76,29 @@ The QuickDraw trace also records bounded Classix dialog creation, user-item
 installation and drawing, modal update-filter results, and distinct TextBox
 rectangles, foreground and background colors, and background-color changes.
 It does not record TextBox contents.
+
+For Classic timing investigations, reproduce the launcher's environment, not
+just the chosen runtime binary: it sets `COCAINE_CLASSIC_PRESENT=1` alongside
+the selected integration mode. Match the application's guest resolution,
+view scale and interpolation too. Omitting presentation or using different
+display settings can hide the actual rendering cost; integrated mode must
+suppress the desktop render path as well as its viewer. The focused
+`classic-integrated-presentation` and `classic-integrated-event-polling`
+tests cover exclusive presentation and coalesced native event pumping while
+retaining queued keyboard delivery. `classic-integrated-interpolation`
+checks actual GPU pixels for filter differences, orientation, linear-light
+blending, source color profiles, alpha and Retina sizing. It also bounds
+rendering-context creation and requires native frame delivery without CGImage
+readback. A new
+context per draw or a synchronous enlarged-image readback can cause audio
+gaps even when nearest-neighbor replay has no underruns. Profile with the
+Zero underruns also do not prove continuous resampling: a future buffer that
+arrives just before the next render callback must not change any sample already
+played. `classix-sound` compares the complete rendered prefix as well as output
+after refills. `classic-runtime` checks that an interrupt-enabled clock-poll
+loop preserves elapsed ticks without burning a full CPU core. Profile with the
+actual settings, then measure unprofiled playback too: sampling itself can
+disturb short audio deadlines.
 
 When ModalDialog finds a non-dialog front window, its error includes the guest
 caller, current port and up to 32 window addresses, kinds and visibility states.

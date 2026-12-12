@@ -63,11 +63,17 @@ int main()
 			};
 			const auto full = render(CGRectMake(0, 0, 16, 4));
 			const auto partial = render(CGRectMake(0.5, 0.5, 11, 2.5));
+			view = [[CXIOSurfaceView alloc]
+				initWithFrame:NSMakeRect(0, 0, 24, 6) surface:stripes
+				surfaceBounds:CGRectMake(0, 0, 24, 6)];
+			[view setBoundsSize:NSMakeSize(16, 4)];
+			const auto scaledFrame = render(CGRectMake(0, 0, 16, 4));
 			for (int y = 2; y < 6; ++y) {
 				for (int x = 2; x < 22; ++x) {
 					const auto expected = (x / 2 + y / 2) % 2 ? 0 : 255;
 					if (full[(y * 32 + x) * 4 + 1] != expected ||
-						partial[(y * 32 + x) * 4 + 1] != expected) {
+						partial[(y * 32 + x) * 4 + 1] != expected ||
+						scaledFrame[(y * 32 + x) * 4 + 1] != expected) {
 						std::fprintf(stderr, "screen redraw distorted pixel %d,%d\n", x, y);
 						return 9;
 					}
@@ -96,6 +102,48 @@ int main()
 		if (pixels[(5 * 12 + 5) * 4] != 0x22 ||
 			pixels[(5 * 12 + 3) * 4] != 0x11)
 			return 3;
+		ClassixSetPresentationOffset(NSMakePoint(7, -3));
+		[front setFrame:NSOffsetRect(front.frame, 7, -3) display:NO];
+		[back setFrame:NSOffsetRect(back.frame, 7, -3) display:NO];
+		std::memset(pixels, 0, 12 * 12 * 4);
+		if (!ClassixCompositeSurface(windows, screen, desktop, CGRectMake(0, 0, 12, 12), false) ||
+		    pixels[(5 * 12 + 5) * 4] != 0x22 || pixels[(5 * 12 + 3) * 4] != 0x11)
+			return 10;
+		auto* changed = pixels + (6 * 12 + 5) * 4;
+		changed[0] = 0x77;
+		changed[1] = 0x88;
+		changed[2] = 0x99;
+		changed[3] = 0xaa;
+		if (!ClassixCompositeSurface(windows, screen, desktop, CGRectMake(5, 5, 1, 1), true))
+			return 11;
+		const auto* translatedFront = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(frontSurface));
+		const auto* translatedBack = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(backSurface));
+		if (std::memcmp(translatedFront + (2 * 4 + 1) * 4, changed, 4) != 0 ||
+		    translatedBack[(2 * 6 + 3) * 4] != 0x11)
+			return 12;
+		[front setFrame:NSOffsetRect(front.frame, -7, 3) display:NO];
+		[back setFrame:NSOffsetRect(back.frame, -7, 3) display:NO];
+		ClassixSetPresentationOffset(NSZeroPoint);
+		const NSRect frontFrame = front.frame, backFrame = back.frame;
+		for (CGFloat scale : {1.5, 0.5}) {
+			ClassixSetPresentationScale(scale);
+			ClassixSetPresentationOffset(NSMakePoint(7, -3));
+			[front setFrame:ClassixPresentRect(frontFrame) display:NO];
+			[back setFrame:ClassixPresentRect(backFrame) display:NO];
+			std::memset(pixels, 0, 12 * 12 * 4);
+			if (!ClassixCompositeSurface(windows, screen, desktop, CGRectMake(0, 0, 12, 12), false) ||
+			    pixels[(5 * 12 + 5) * 4] != 0x22 || pixels[(5 * 12 + 3) * 4] != 0x11)
+				return 13;
+			changed[0] = 0x55;
+			if (!ClassixCompositeSurface(windows, screen, desktop, CGRectMake(5, 5, 1, 1), true) ||
+			    translatedFront[(2 * 4 + 1) * 4] != 0x55 ||
+			    translatedBack[(2 * 6 + 3) * 4] != 0x11)
+				return 14;
+		}
+		[front setFrame:frontFrame display:NO];
+		[back setFrame:backFrame display:NO];
+		ClassixSetPresentationScale(1);
+		ClassixSetPresentationOffset(NSZeroPoint);
 		auto* frontData = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(frontSurface));
 		std::memset(frontData, 0x33, 4 * 4 * 4);
 		const CGRect dirty = ClassixScreenDirtyForWindow(

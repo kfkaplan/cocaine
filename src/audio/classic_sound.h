@@ -23,6 +23,7 @@ class DoubleBufferPlayback {
     size_t large_source_steps = 0;
     float boundary_correction_peak = 0;
     float source_step_peak = 0;
+    float underrun_edge_peak = 0;
   };
   DoubleBufferPlayback(double rate, float left, float right);
   bool submit(unsigned index, std::vector<float> samples, uint32_t channels, bool last);
@@ -41,6 +42,7 @@ class DoubleBufferPlayback {
     bool completed = false;
     bool last = false;
   };
+  void advance_buffers() noexcept;
   mutable std::mutex mutex_;
   std::array<Buffer, 2> buffers_;
   std::array<unsigned, 2> completed_{};
@@ -49,6 +51,10 @@ class DoubleBufferPlayback {
   float left_, right_;
   unsigned current_ = 0;
   Diagnostics diagnostics_;
+  std::array<float, 2> last_frame_{};
+  std::array<float, 2> previous_source_frame_{};
+  bool has_previous_source_frame_ = false;
+  bool underrunning_ = false;
   bool measure_ = false;
   bool stopped_ = false;
 };

@@ -42,6 +42,15 @@ with tempfile.TemporaryDirectory(prefix=".classic-window-", dir=os.getcwd()) as 
                               env={**env, "COCAINE_JIT": jit, **overrides}, capture_output=True,
                               text=True, timeout=90)
 
+    if sys.argv[2:] == ["--integrated-presentation"]:
+        for integrated in ("0", "1"):
+            result = run([*setup, 0xa9f4], COCAINE_CLASSIC_INTEGRATED=integrated,
+                         COCAINE_CLASSIC_PRESENT="1")
+            assert result.returncode == 0, result.stderr
+            desktop_presented = "Classic display presentation and input" in result.stderr
+            assert desktop_presented == (integrated == "0"), result.stderr
+        sys.exit(0)
+
     words = setup[:]
     failures = []
 

@@ -102,7 +102,7 @@ set_source_files_properties(
 set_source_files_properties(src/viewer/viewer.mm src/viewer/integrate.mm src/viewer/picker.mm
   src/viewer/clipboard.mm src/viewer/host_identity.mm
   src/kernel/classic_integrated.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_link_libraries(cocaine PRIVATE "-framework CoreFoundation" "-framework IOKit" "-framework Cocoa" "-framework UniformTypeIdentifiers" "-framework QuartzCore" "-framework CoreGraphics" "-framework ImageIO" "-framework OpenGL" "-framework OpenAL" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
+target_link_libraries(cocaine PRIVATE "-framework MetalKit" "-framework Metal" "-framework CoreFoundation" "-framework IOKit" "-framework Cocoa" "-framework CoreImage" "-framework UniformTypeIdentifiers" "-framework QuartzCore" "-framework CoreGraphics" "-framework ImageIO" "-framework OpenGL" "-framework OpenAL" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
 
 option(COCAINE_CLASSIX_EXPERIMENT "Build the experimental Classix bridge and 68k runtime" OFF)
 if(COCAINE_CLASSIX_EXPERIMENT)
@@ -248,10 +248,16 @@ if(COCAINE_CLASSIX_EXPERIMENT)
     src/macho/classic.cpp)
   target_include_directories(classic-integrated-native-test PRIVATE src)
   target_compile_options(classic-integrated-native-test PRIVATE -fobjc-arc)
-  target_link_libraries(classic-integrated-native-test PRIVATE musashi classic-sound-input "-framework Cocoa"
-    "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation" "-framework CoreServices")
+  target_link_libraries(classic-integrated-native-test PRIVATE musashi classic-sound-input "-framework MetalKit" "-framework Metal" "-framework QuartzCore" "-framework Cocoa"
+    "-framework CoreText" "-framework CoreGraphics" "-framework CoreImage" "-framework CoreFoundation" "-framework CoreServices")
   add_test(NAME classic-integrated-native COMMAND classic-integrated-native-test)
   set_tests_properties(classic-integrated-native PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME classic-integrated-event-polling
+    COMMAND classic-integrated-native-test --event-polling)
+  set_tests_properties(classic-integrated-event-polling PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME classic-integrated-interpolation
+    COMMAND classic-integrated-native-test --interpolation)
+  set_tests_properties(classic-integrated-interpolation PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME classic-integrated-menu-identity
     COMMAND classic-integrated-native-test --menu-identity)
   set_tests_properties(classic-integrated-menu-identity PROPERTIES SKIP_RETURN_CODE 77)
@@ -259,11 +265,18 @@ if(COCAINE_CLASSIX_EXPERIMENT)
     COMMAND classic-integrated-native-test --standard-file-background)
   set_tests_properties(classic-integrated-standard-file-background PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 20)
+  add_test(NAME classic-integrated-fullscreen
+    COMMAND classic-integrated-native-test --fullscreen)
+  set_tests_properties(classic-integrated-fullscreen PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME classic-launch
     COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/classic-launch.py $<TARGET_FILE:cocaine>)
   add_test(NAME classic-window
     COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/classic-window.py $<TARGET_FILE:cocaine>)
   set_tests_properties(classic-window PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME classic-integrated-presentation
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/classic-window.py $<TARGET_FILE:cocaine>
+      --integrated-presentation)
+  set_tests_properties(classic-integrated-presentation PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME classic-monochrome-quickdraw
     COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/classic-monochrome.py $<TARGET_FILE:cocaine>)
   set_tests_properties(classic-monochrome-quickdraw PROPERTIES SKIP_RETURN_CODE 77)
@@ -389,6 +402,7 @@ if(COCAINE_CLASSIX_EXPERIMENT)
   add_test(NAME classix-textbox COMMAND classix-textbox-test
     "$<TARGET_FILE:classix-interfacelib>")
   include("${CMAKE_SOURCE_DIR}/cmake/ClassixWindowList.cmake")
+  include("${CMAKE_SOURCE_DIR}/cmake/ClassixPresentation.cmake")
   add_executable(classix-window-invalidation-test tests/classix-window-invalidation.cpp)
   target_include_directories(classix-window-invalidation-test PRIVATE src)
   add_test(NAME classix-window-invalidation COMMAND classix-window-invalidation-test)
@@ -506,6 +520,16 @@ if(COCAINE_CLASSIX_EXPERIMENT)
   add_test(NAME classix-dialog COMMAND classix-resource-lookup-test
     "${classix_interface_bundle}/Contents/MacOS/ClassixInterfaceLib")
   set_tests_properties(classix-dialog PROPERTIES ENVIRONMENT "COCAINE_TEST_DIALOG_UI=1")
+  add_executable(classix-display-test tests/classix-display.cpp
+    src/kernel/classix_allocator.cpp src/mem/guest_memory.cpp
+    ${classix_compat_dir}/InterfaceLib/GrafPortManager.cpp src/kernel/classix_pict.cpp)
+  target_include_directories(classix-display-test PRIVATE ${classix_compat_dir}/InterfaceLib)
+  target_compile_options(classix-display-test PRIVATE -fexceptions -frtti)
+  target_link_libraries(classix-display-test PRIVATE classix-pef
+    "-framework CoreGraphics" "-framework CoreText" "-framework CoreFoundation" "-framework IOSurface")
+  add_dependencies(classix-display-test classix-interfacelib-bundle)
+  add_test(NAME classix-display COMMAND classix-display-test
+    "${classix_interface_bundle}/Contents/MacOS/ClassixInterfaceLib")
   add_executable(classix-dialog-text-test tests/classix-dialog-text.mm)
   target_link_libraries(classix-dialog-text-test PRIVATE "-framework Cocoa")
   add_test(NAME classix-dialog-text COMMAND classix-dialog-text-test)

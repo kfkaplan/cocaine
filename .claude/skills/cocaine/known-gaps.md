@@ -22,6 +22,10 @@ compatibility.
 
 ### Classix PPC
 
+- Classix PPC display-mode switching supports common resolutions and the
+  original desktop size only at 8-bit indexed depth; other modes and depths
+  are rejected. Screen-port drawing without a covering window cannot trigger fullscreen:
+  the screen compositor only publishes into visible managed windows.
 - The opt-in Classix CFM path is incomplete, not a Mac OS 9 runtime.
   PPC toolbox
   trap-address lookup recognizes only
@@ -253,6 +257,8 @@ compatibility.
 
 ### Standalone 68k
 
+- Automatic screen-fitted presentation requires integrated windows; the
+  separate desktop viewer does not switch modes based on Classic windows.
 - Classic 68k SANE support covers core Pack4 arithmetic and conversions, not
   the complete numerics package. Decimal-to-binary conversion supports single
   and double destinations only; binary-to-decimal, scaling, next-after and
@@ -311,6 +317,8 @@ compatibility.
   PCM, double-buffer refill callbacks and a limited command queue; default output
   volume affects sampled channels but not SoundBase. Other synthesizers,
   compressed samples, many commands and complete sound-hardware emulation are missing.
+  Double-buffer refills still share the emulation/native-event thread, so host
+  stalls can cause occasional short underruns despite continuous resampling.
   68k microphone input uses the host default device after macOS authorization,
   with PCM recording, metering, completion callbacks and pause/resume/stop.
   Only mono/stereo 8/16-bit PCM at 11.025, 22.05 and 44.1 kHz is modeled;

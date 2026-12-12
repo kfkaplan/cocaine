@@ -12,6 +12,7 @@
 
 #include "macho/classic.h"
 #include "audio/classic_sound_input.h"
+#include "../../cmake/ClassicPresentationGeometry.h"
 
 class ClassicIntegratedPresentation;
 
@@ -72,6 +73,13 @@ struct ClassicIntegratedWindow {
   bool resizable = true;
   bool dialog = false;
 };
+
+inline bool classic_window_covers_display(const std::array<int16_t, 4>& bounds,
+                                          bool visible, bool dialog,
+                                          uint16_t width, uint16_t height) {
+  return visible && !dialog && classic_presentation::covers_display(
+      bounds[1], bounds[0], bounds[3], bounds[2], 0, 0, width, height);
+}
 
 struct ClassicIntegratedGeometryRequest {
   uint32_t guest_id = 0;
@@ -181,6 +189,7 @@ class ClassicIntegratedPresentation {
     return false;
   }
   virtual bool take_close_request(bool& requested) = 0;
+  virtual std::array<uint16_t, 2> restart_resolution() const { return {}; }
   virtual void set_idle_callback(std::function<void()> callback) = 0;
   virtual bool set_standard_file_background(bool) { return true; }
   virtual bool finish_window_transition() { return true; }
@@ -293,6 +302,7 @@ class ClassicFileSystem {
 class ClassicQuickDraw {
  public:
   virtual ~ClassicQuickDraw() = default;
+  virtual bool set_fullscreen(bool fullscreen) = 0;
   virtual bool alert_sound() { return false; }
   virtual std::array<uint16_t, 2> screen_size() const { return {640, 480}; }
   virtual bool initialize(std::vector<uint8_t>& color_table, std::vector<uint8_t>& pixels) = 0;

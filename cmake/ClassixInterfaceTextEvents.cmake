@@ -1428,7 +1428,10 @@ namespace {
     string(FIND "${classix_events_text}"
       "void InterfaceLib_${classix_pixel_event}(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tclassix_publish_window_pixels(globals);"
       classix_pixel_event_marker)
-    if(classix_pixel_event_marker EQUAL -1)
+    string(FIND "${classix_events_text}"
+      "void InterfaceLib_${classix_pixel_event}(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tclassix_sync_menu_visibility(globals);\n\tclassix_publish_window_pixels(globals);"
+      classix_pixel_event_with_menu_marker)
+    if(classix_pixel_event_marker EQUAL -1 AND classix_pixel_event_with_menu_marker EQUAL -1)
       classix_replace(
         "void InterfaceLib_${classix_pixel_event}(InterfaceLib::Globals* globals, MachineState* state)\n{"
         "void InterfaceLib_${classix_pixel_event}(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tclassix_publish_window_pixels(globals);"
@@ -1438,4 +1441,16 @@ namespace {
   if(NOT classix_events_text MATCHES "classix_publish_window_pixels\\(globals\\)")
     message(FATAL_ERROR "Could not connect Classix event-loop screen pixel publication")
   endif()
+  string(REPLACE "#include \"kernel/classix_menu_visibility.h\"\n" "" classix_events_text "${classix_events_text}")
+  classix_replace("#include \"InterfaceLib.h\""
+    "#include \"InterfaceLib.h\"\n#include \"kernel/classix_menu_visibility.h\""
+    classix_events_text "${classix_events_text}")
+  foreach(classix_menu_event IN ITEMS Button EventAvail GetNextEvent WaitNextEvent SystemTask)
+    if(NOT classix_events_text MATCHES "void InterfaceLib_${classix_menu_event}\\(InterfaceLib::Globals\\* globals, MachineState\\* state\\)\n\\{\n\tclassix_sync_menu_visibility")
+      classix_replace(
+        "void InterfaceLib_${classix_menu_event}(InterfaceLib::Globals* globals, MachineState* state)\n{"
+        "void InterfaceLib_${classix_menu_event}(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tclassix_sync_menu_visibility(globals);"
+        classix_events_text "${classix_events_text}")
+    endif()
+  endforeach()
   file(WRITE ${classix_events_cpp} "${classix_events_text}")

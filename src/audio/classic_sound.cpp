@@ -208,48 +208,73 @@ bool DoubleBufferPlayback::submit(unsigned index, std::vector<float> samples,
   return true;
 }
 
+void DoubleBufferPlayback::advance_buffers() noexcept {
+  while (!stopped_) {
+    Buffer& consumed = buffers_[current_];
+    if (!consumed.ready) break;
+    const size_t available = consumed.samples.size() / consumed.channels;
+    // Drain the filter history before reporting the final completion.
+    const size_t tail = consumed.last && rate_ != kOutputRate ? 1 : 0;
+    if (position_ < available + tail) break;
+    position_ -= available;
+    for (size_t channel = 0; channel < previous_source_frame_.size(); ++channel)
+      previous_source_frame_[channel] =
+          consumed.samples[(available - 1) * consumed.channels +
+                           (consumed.channels == 1 ? 0 : channel)];
+    has_previous_source_frame_ = true;
+    consumed.ready = false;
+    consumed.completed = true;
+    completed_[(completed_head_ + completed_count_++) % completed_.size()] = current_;
+    if (consumed.last) stopped_ = true;
+    else current_ ^= 1;
+  }
+}
+
 void DoubleBufferPlayback::mix(float* stereo, size_t frames) noexcept {
   std::lock_guard lock(mutex_);
+  // A high-rate step may span a buffer that was not ready in the last callback.
+  advance_buffers();
   for (size_t frame = 0; frame < frames && !stopped_; ++frame) {
     Buffer& buffer = buffers_[current_];
     if (!buffer.ready) {
+      if (measure_ && !underrunning_)
+        for (float sample : last_frame_)
+          diagnostics_.underrun_edge_peak = std::max(diagnostics_.underrun_edge_peak,
+                                                      std::abs(sample));
+      underrunning_ = true;
       diagnostics_.underrun_frames += frames - frame;
       break;
     }
     const size_t count = buffer.samples.size() / buffer.channels;
     const size_t first = static_cast<size_t>(position_);
-    const size_t next = std::min(first + 1, count - 1);
     const float fraction = static_cast<float>(position_ - first);
-    const Buffer& following = buffers_[current_ ^ 1];
-    const bool crosses_boundary = first + 1 == count && following.ready && !buffer.last;
+    const bool crosses_boundary = first == 0 && has_previous_source_frame_ &&
+                                  rate_ != kOutputRate;
     if (measure_ && crosses_boundary) ++diagnostics_.boundary_frames;
     for (size_t channel = 0; channel < 2; ++channel) {
       const size_t c = buffer.channels == 1 ? 0 : channel;
-      const float a = buffer.samples[first * buffer.channels + c];
-      const float b = crosses_boundary ? following.samples[following.channels == 1 ? 0 : channel]
-                                       : buffer.samples[next * buffer.channels + c];
+      const float b = buffer.samples[std::min(first, count - 1) * buffer.channels + c];
+      // Streaming interpolation must not depend on a future refill.
+      float a = b;
+      if (rate_ != kOutputRate && first < count) {
+        if (first) a = buffer.samples[(first - 1) * buffer.channels + c];
+        else if (has_previous_source_frame_) a = previous_source_frame_[channel];
+      }
       if (measure_ && crosses_boundary)
         diagnostics_.boundary_correction_peak =
             std::max(diagnostics_.boundary_correction_peak, std::abs((b - a) * fraction));
-      stereo[frame * 2 + channel] += (a + (b - a) * fraction) *
-                                      (channel ? right_ : left_);
-    }
-    position_ += rate_ / kOutputRate;
-    while (!stopped_) {
-      Buffer& consumed = buffers_[current_];
-      if (!consumed.ready) {
-        position_ = 0;
-        break;
+      const float sample = (a + (b - a) * fraction) * (channel ? right_ : left_);
+      stereo[frame * 2 + channel] += sample;
+      if (measure_) {
+        if (underrunning_)
+          diagnostics_.underrun_edge_peak =
+              std::max(diagnostics_.underrun_edge_peak, std::abs(sample));
+        last_frame_[channel] = sample;
       }
-      const size_t available = consumed.samples.size() / consumed.channels;
-      if (position_ < available) break;
-      position_ -= available;
-      consumed.ready = false;
-      consumed.completed = true;
-      completed_[(completed_head_ + completed_count_++) % completed_.size()] = current_;
-      if (consumed.last) stopped_ = true;
-      else current_ ^= 1;
     }
+    underrunning_ = false;
+    position_ += rate_ / kOutputRate;
+    advance_buffers();
   }
 }
 
@@ -542,11 +567,12 @@ void report_double_buffer_timing(const std::shared_ptr<DoubleBufferPlayback>& pl
       std::chrono::steady_clock::now().time_since_epoch()).count();
   std::fprintf(stderr,
                "Classic Sound timing: t=%lld ms double-buffer underrun_frames=%zu "
-               "output_frames=%zu clipped_samples=%zu peak=%.4f "
+               "underrun_edge_peak=%.4f output_frames=%zu clipped_samples=%zu peak=%.4f "
                "boundary_frames=%zu boundary_correction_peak=%.4f source_step_peak=%.4f "
                "source_large_steps=%zu render_callbacks=%zu sample_gaps=%zu "
                "slow_callbacks=%zu max_lock_us=%lld max_render_us=%lld\n",
-               static_cast<long long>(timestamp), diagnostics.underrun_frames, g_output.timing_frames,
+               static_cast<long long>(timestamp), diagnostics.underrun_frames,
+               diagnostics.underrun_edge_peak, g_output.timing_frames,
                g_output.timing_clipped_samples,
                g_output.timing_peak, diagnostics.boundary_frames, diagnostics.boundary_correction_peak,
                diagnostics.source_step_peak, diagnostics.large_source_steps,

@@ -554,6 +554,36 @@ The [known gaps](known-gaps.md) describe limitations, and the
   visible windows to the Classic window list, front to back, on
   `NSApplicationDidBecomeActiveNotification` and at each mouse-down, and
   keys the frontmost listed window.
+  Classix's native host windows start with a host-sized guest desktop. When a
+  visible non-dialog window's content covers it, `ClassixWindowPresentation`
+  transforms all listed windows together into a centered, aspect-preserving
+  screen fit, with black backing and bars. It follows guest menu visibility and
+  restores the original placement on exit. Host/guest point conversion and
+  screen-port compositing undo the transform; IOSurfaces and guest regions are
+  unchanged. Window views keep guest-sized bounds, and saved guest geometry
+  avoids accumulating AppKit frame rounding across transitions. A host display
+  change updates the fit without changing guest coordinates. Menu changes during fullscreen are reconciled
+  with the saved windowed Dock settings, and deactivation restores the host
+  presentation even when the guest hid its menu before entering fullscreen.
+  Fullscreen black backing and letterbox areas consume mouse clicks without
+  becoming key or forwarding them to the guest, so clicks cannot activate
+  windows behind the game; they disappear when presentation is suspended.
+  If the app starts inactive, screen takeover waits until it becomes active.
+  PPC menu-height writes made directly to low memory are synchronized to the
+  host when the guest next polls events; accessor calls update it immediately.
+  Invalid display geometry logs a diagnostic and disables this presentation.
+  `cmake/ClassicPresentationGeometry.h` shares display-cover detection, and
+  `cmake/ClassicPresentationShared.h` supplies fullscreen fitting, centering,
+  coordinate transforms and menu/Dock option policy to Classix, the integrated
+  68k frontend and the desktop viewer. Each frontend retains its own window
+  lifecycle and guest display handling; Classix copies the shared headers into
+  its generated head.
+  DisplayLib enumerates common resolutions and the original desktop size;
+  Display Manager mode changes resize the indexed guest screen and host
+  surfaces without changing the Mac's display mode. Only 8-bit indexed modes
+  are supported. Direct screen-port drawing alone does not trigger fullscreen
+  and is composited into existing windows rather than presented as its own desktop.
+  AppKit frame constraints are bypassed during transitions.
   PPC QuickDraw `SetOrigin` shifts port and pixel bounds and the visible
   region, preserves the pen and clip coordinates, and translates drawing and
   dirty rectangles for the port's surface.
@@ -766,7 +796,16 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Darwin's `setjmp` saves the signal mask with two system calls, which made
   guest code about 3.5 times slower, including visible delays in frame
   republishing and picture decoding. `classic-m68k` checks single steps
-  make no system calls. Integrated windows convert their 256 palette colours
+  make no system calls. Ordinary instructions run in batches of at most 256
+  between scheduler and native-window checks; A-line traps, low-memory callback
+  returns, faults, tracing and the exact instruction limit end a batch.
+  Audio/VBL safe points remain on the emulation thread.
+  Repeated foreground `TickCount` calls at the same guest address with an
+  unchanged tick yield for at most a millisecond instead of saturating a core.
+  These waits run through the scheduler, servicing sound completions and
+  advancing VBL deadlines even when the instruction counter is not advancing.
+  Interrupt callbacks and interrupt-masked code never take this cooperative wait.
+  Integrated windows convert their 256 palette colours
   once per republish, not per pixel, since fades republish every frame.
   It builds an A5 world and jump table from `CODE` 0. `CurStackBase` points
   to the bottom of the below-A5 globals, as expected by application startup
@@ -1484,7 +1523,9 @@ The [known gaps](known-gaps.md) describe limitations, and the
   viewer applies the same Actual Size, Integer Scale and Fit policies and mouse
   mapping as it does for ordinary Leopard apps. It polls
   68k pixel memory and the palette, converts changed frames to RGB and flushes
-  them through the guest window server. Mouse and keyboard events are forwarded
+  them through the guest window server. Unchanged-screen checks also respect
+  the 50 ms presentation interval rather than rescanning the entire screen at
+  every emulation safe point. Mouse and keyboard events are forwarded
   through Leopard's Event Manager. Custom cursor shapes, full window
   compositing and window-event routing remain incomplete. General
   drawing and font rendering remain incomplete.
@@ -1492,7 +1533,75 @@ The [known gaps](known-gaps.md) describe limitations, and the
   in `src/kernel/classic_integrated.mm`. The runtime publishes window and menu
   snapshots, indexed screen pixels and the palette through
   `ClassicIntegratedPresentation`; Leopard still performs bridged QuickDraw
-  drawing. The host process uses the guest's Launch Services display name and
+  drawing. Repeated guest mouse, keyboard and event queries share a native
+  event-loop pump at most once per millisecond; queued guest events remain
+  immediately available. Window synchronization forces a pump so native
+  geometry, focus and drawing transitions are processed before it returns.
+  The game's application menu contains Resolution and Integer
+  Scaling (1x-5x) submenus and a separate Fit option. Resolution offers guest
+  display sizes (with restart confirmation) or view-only sizes, which
+  proportionally scale the guest desktop without changing its resolution.
+  Numbered scales select exact Mac points per guest pixel, even when the
+  scaled guest desktop exceeds the host screen; Fit scales that desktop
+  to the available screen area. Switching presentation sizes updates native
+  window frames and resize limits without changing guest bounds or mouse
+  coordinates. An Interpolation submenu chooses Nearest Neighbor (the default),
+  Bilinear, Bicubic (Catmull-Rom), Mitchell-Netravali, Cubic B-Spline or Lanczos.
+  Event-driven MTKViews render the current frame directly into their Metal
+  drawable using a shared Core Image context, initialized before guest audio
+  starts. Display-synchronized presentation is disabled so drawable recycling
+  does not hold the emulation thread behind a refresh and miss sound refills;
+  the two-drawable limit stays unchanged. MetalKit handles native redraw and
+  backing-scale changes without
+  running a separate continuous render loop.
+  Commands are submitted without waiting for GPU completion or reading the
+  enlarged image back to CPU memory. There is no background previous-frame
+  renderer or extra frame queue. Lazy NSCIImageRep context creation and even
+  persistent-context CGImage readback can stall the emulation thread long
+  enough to starve short sound-buffer refills; the software-renderer option
+  does not reliably eliminate Metal waits on current macOS.
+  Unlike AppKit's unspecified quality levels, the named smooth filters use
+  explicit Core Image sampling: linear sampling for bilinear,
+  `CIBicubicScaleTransform` with B/C values 0/0.5 (Catmull-Rom), 1/3 and 1/3
+  (Mitchell-Netravali), or 1/0 (B-Spline), and `CILanczosScaleTransform`.
+  Core Image preserves source color profiles and interpolates in linear light.
+  The filtered representation is sized for the drawing context's physical
+  pixels; its Core Image graph is cached by source image, output size and
+  algorithm. Live presentation stays on the GPU without a second AppKit
+  interpolation pass. Premultiplied alpha is preserved for transparent drag
+  overlays.
+  The choice redraws existing guest windows and drag overlays immediately;
+  new windows inherit it and menu rebuilds preserve the checkmark. Drawing
+  saves and restores the graphics state so interpolation does not affect
+  native controls. A confirmed guest resolution change ends the current run;
+  the Classic bridge emits `COCAINE_CLASSIC_RESTART=WIDTHxHEIGHT` and returns
+  status 75 to Leopard Python before its exit syscall terminates the host.
+  Handling this after `Process::run` is too late: guest exit calls `_exit`
+  directly. The GUI launcher validates the request and starts a fresh process
+  with `COCAINE_DISPLAY` set, keeping its run and stop controls active. It
+  saves the selected resolution per app and reuses it on later launches unless
+  an explicit `COCAINE_DISPLAY` is inherited. This
+  allows the old session and its daemons to terminate normally. Direct
+  command-line launches print the requested display for a manual relaunch.
+  The launcher's Run tab preconfigures guest resolution, view-only size,
+  numbered scaling or Fit, and all six interpolation algorithms. These use
+  compact menu-style pickers in one stack, with a separate Fit button beside
+  scaling to avoid long inline option lists. `ClassicAppSettings`
+  in `gui/Sources/Model.swift` saves four strings (`guestResolution`,
+  `viewResolution`, `scale`, `interpolation`) under `classicAppSettings` in
+  the `io.github.cocaine.launcher` preferences domain, keyed by the selected
+  app's standardized, symlink-resolved path. Native menu actions update the
+  same profile and synchronize before guest exit; the GUI reloads it after
+  each run, including resolution restarts. Different apps keep separate
+  profiles. Old `classicDisplayResolutions` and global `classicPixelScale`
+  values migrate on first save; the old resolution dictionary remains updated.
+  Automatic guest resolution clears the saved override. Guest resolution also
+  applies to the Classic desktop viewer; the other controls require integrated
+  windows. The GUI supplies `COCAINE_DISPLAY`, `COCAINE_VIEWER_SCALE`,
+  `COCAINE_CLASSIC_VIEW_SIZE` and `COCAINE_CLASSIC_INTERPOLATION` at launch,
+  preserving explicitly inherited environment values. `view` scaling requires
+  a supported view size; invalid startup options fail before presentation.
+  The host process uses the guest's Launch Services display name and
   Dock icon, restoring both on teardown. Before `NSApplication` initializes,
   the presenter registers the original guest file or app bundle as
   `LSBundlePath`, so the Dock's Show in Finder selects the guest. The process
@@ -1523,6 +1632,8 @@ The [known gaps](known-gaps.md) describe limitations, and the
   no-grow documents and dialog styles do not acquire a host resize handle.
   Each window retains its own displayed content and refreshes
   only guest-visible pixels, preserving contents behind overlapping windows.
+  Uninvalidated content is compared and copied by row rather than pixel by
+  pixel, keeping periodic window snapshots from consuming audio refill time.
   Resizing preserves the overlapping backing area, and invalid framebuffer
   regions do not overwrite retained content before guest repainting.
   `MoveWindow` copies existing visible mono/indexed pixels overlap-safely,
@@ -1543,6 +1654,26 @@ The [known gaps](known-gaps.md) describe limitations, and the
   looks up its saved entry again after repainting rather than retaining an
   invalidated iterator.
   The guest desktop and menu strip are not presented as another host window.
+  Integrated startup disables both the desktop viewer and the Leopard desktop
+  presentation path, even when `COCAINE_CLASSIC_PRESENT=1` is inherited.
+  Otherwise the unseen desktop still converts and publishes framebuffer images
+  alongside the native windows, competing with guest execution and sound refills.
+  A visible non-dialog window covering the guest display switches integrated
+  68k presentation to a screen-fitted mode. A black, noninteractive host window
+  covers the remaining screen; all guest windows use the same aspect-preserving
+  transform, and the covering window has no host title bar. The live menu-bar
+  height determines whether the host menu bar remains visible. The Dock is
+  hidden during this presentation. On exit, hiding or minimizing the covering
+  window, normal windowed geometry, saved scale and host presentation options
+  return. Host geometry callbacks are suppressed during presentation changes
+  so they do not move or resize guest windows. Changes in the host screen area
+  also recompute the presentation without changing guest geometry.
+  In the separate desktop viewer, the 68k runtime publishes the same
+  display-coverage state through session control. The viewer temporarily
+  becomes borderless and fits the composed guest framebuffer to the host
+  screen, with black bars as needed. Its guest menu bar stays in that
+  framebuffer; host presentation options, window frame, style and the selected
+  windowed scale return when the covering window goes away.
   Rows of a window lying under the guest menu bar (the live `MBarHeight`,
   low memory `0xBAA`) are published as the window's `hidden_top` and left out
   of its native frame and image, so a full-screen window shows no blank band;
@@ -1787,8 +1918,11 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Cursor initialization copies the arrow into low memory and resets the cursor
   level. `HideCursor` and `ShowCursor` maintain the nested visibility level and
   signal the viewer through the session control word, or update the native
-  integrated windows' cursor rectangles. The transparent cursor applies only
-  over guest content. The low-latency pacing bit is independent.
+  integrated windows' cursor rectangles. Windowed presentation applies the
+  cursor over guest content; fullscreen also applies it over black margins.
+  The native backdrop tracks cursor entry even though it cannot become key,
+  and updates a stationary cursor when guest visibility or shape changes. The
+  low-latency pacing bit is independent.
   Unsupported text and sound callbacks stop explicitly; general dialogs remain
   incomplete. Integrated monochrome cursors approximate inverse pixels as black.
   `EventAvail` peeks at matching low-level guest queue entries and `GetNextEvent`
@@ -1834,6 +1968,15 @@ The [known gaps](known-gaps.md) describe limitations, and the
   `SndPlayDoubleBuffer` streams two uncompressed PCM buffers through the shared
   host mixer and dispatches direct 68k refill callbacks on the emulation thread
   with the modeled interrupt level raised, restoring the interrupted state afterward.
+  The shared double-buffer mixer retains its fractional source position when a
+  refill is unavailable, including between render callbacks with no missed output.
+  Late refills do not restart the resampling phase or lose high-rate overshoot.
+  Streaming interpolation uses the preceding source frame, not a future buffer
+  that may not have arrived yet. Otherwise a just-in-time refill can change an
+  already-played boundary sample without incrementing the underrun counter.
+  The filter has one source frame of history (about 45 microseconds at 22 kHz),
+  drained at the final buffer; exact 44.1 kHz playback remains a direct pass-through.
+  This does not queue additional sound buffers or smooth over missing audio.
   Due refills run before periodic integrated-window synchronization; geometry,
   periodic presentation and synchronization wait until a doubleback returns, so
   host window work does not interrupt the refill. Long host operations begun before
@@ -1848,6 +1991,10 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Double-buffer tracing reports the first two submissions and the first
   non-silent buffer, so a silent music driver can be distinguished from
   one producing source PCM; it does not measure final audible output.
+  `COCAINE_CLASSIC_SOUND_TIMING` also reports 68k double-buffer underruns and
+  host render timing every 64 completions and when playback stops.
+  `underrun_edge_peak` measures transitions into and out of underrun silence,
+  distinguishing silent startup starvation from non-silent dropouts.
   Compressed samples, instrument sample loops, most commands and busy non-quiet disposal
   remain unsupported.
   It stops on unsupported traps; `--max-insns` can limit execution.

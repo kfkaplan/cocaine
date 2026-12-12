@@ -6,6 +6,7 @@
 
 extern "C" CGRect classix_desktop_bounds();
 extern "C" double classix_desktop_menu_height();
+extern "C" void classix_desktop_set_size(int width, int height);
 
 inline CGRect ClassixFitInitialTitledWindow(CGRect content, double screenHeight,
                                            double menuHeight)
@@ -61,9 +62,9 @@ inline double ClassixHostMenuHeight()
 	return height;
 }
 
-inline NSRect ClassixDesktopBounds()
+inline NSRect& ClassixDesktopBoundsStorage()
 {
-	static const NSRect desktop = [] {
+	static NSRect desktop = [] {
 		NSScreen* screen = NSScreen.screens.firstObject;
 		if (!screen)
 			[NSException raise:NSInternalInconsistencyException
@@ -72,5 +73,20 @@ inline NSRect ClassixDesktopBounds()
 		return ClassixDesktopBounds(screen.frame, ClassixHostMenuHeight());
 	}();
 	return desktop;
+}
+
+inline NSRect ClassixDesktopBounds()
+{
+	return ClassixDesktopBoundsStorage();
+}
+
+inline void ClassixSetDesktopSize(int width, int height)
+{
+	if (width < 1 || width > 0x3fff || height < 1 || height > 0x7fff)
+		[NSException raise:NSInvalidArgumentException
+			format:@"Classix: desktop dimensions cannot be represented by QuickDraw"];
+	NSRect& desktop = ClassixDesktopBoundsStorage();
+	desktop.origin.y += NSHeight(desktop) - height;
+	desktop.size = NSMakeSize(width, height);
 }
 #endif

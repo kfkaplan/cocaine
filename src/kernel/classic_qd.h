@@ -41,6 +41,7 @@ class LeopardClassicQuickDraw final : public ClassicQuickDraw {
   bool cursor_visible(bool visible) override;
   bool set_cursor(std::span<const uint8_t> cursor) override;
   bool set_color_cursor(std::span<const uint8_t> rgba, int16_t h, int16_t v) override;
+  bool set_fullscreen(bool fullscreen) override;
   bool input_event(uint16_t mask, bool consume, ClassicInputEvent& event, bool& found) override;
   bool key_state(std::array<uint8_t, 16>& keys, bool& available) override;
   bool select_surface(uint16_t width, uint16_t height, uint16_t row_bytes,

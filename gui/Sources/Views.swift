@@ -334,10 +334,49 @@ struct RunView: View {
             Text(note).font(.caption).foregroundStyle(.orange)
           }
           if model.targetArchitectures.contains(.classic68k) {
-            Toggle("Integrate windows and menus with macOS", isOn: $model.integratedClassic68k)
-              .disabled(model.running)
-            Text("Experimental - turn off to use the desktop viewer.")
-              .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+              Toggle("Integrate windows and menus with macOS", isOn: $model.integratedClassic68k)
+                .help("Experimental - turn off to use the desktop viewer.")
+              Picker("Guest resolution", selection: $model.classicSettings.guestResolution) {
+                Text("Automatic").tag("")
+                ForEach(ClassicAppSettings.resolutions, id: \.self) { Text($0).tag($0) }
+              }
+              if model.integratedClassic68k {
+                Picker("View size only", selection: Binding(
+                  get: { model.classicSettings.viewResolution },
+                  set: { model.setClassicViewResolution($0) })) {
+                  Text("Original").tag("")
+                  ForEach(ClassicAppSettings.resolutions, id: \.self) { Text($0).tag($0) }
+                }
+                .help("Scales the view without changing the guest resolution.")
+                HStack {
+                  Picker("Scaling", selection: $model.classicSettings.scale) {
+                    ForEach(1...5, id: \.self) { Text("\($0)x").tag("\($0)") }
+                    Text("Fit").tag("fit")
+                    if !model.classicSettings.viewResolution.isEmpty {
+                      Text("View Size Only").tag("view")
+                    }
+                    if model.classicSettings.scale == "integer" {
+                      Text("Automatic Integer").tag("integer")
+                    } else if let scale = Int(model.classicSettings.scale), scale > 5 {
+                      Text("\(scale)x").tag("\(scale)")
+                    }
+                  }
+                  Button("Fit") { model.classicSettings.scale = "fit" }
+                    .help("Fit the guest desktop to the available screen.")
+                }
+                Picker("Interpolation", selection: $model.classicSettings.interpolation) {
+                  ForEach(ClassicAppSettings.interpolations, id: \.value) {
+                    Text($0.title).tag($0.value)
+                  }
+                }
+              }
+              Text("Saved automatically for this app.")
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .disabled(model.running)
           } else if !model.targetArchitectures.intersection([.powerpc, .intel]).isEmpty &&
                       model.targetArchitectures.intersection([.classicPEF]).isEmpty {
             Toggle("Integrate windows with macOS", isOn: $model.integratedOSX)
@@ -353,6 +392,7 @@ struct RunView: View {
       }
       .formStyle(.grouped)
       .frame(maxHeight: model.targetArchitectures.isEmpty ? 220 :
+        model.targetArchitectures.contains(.classic68k) ? (model.integratedClassic68k ? 340 : 260) :
         model.targetArchitectures.contains(.classicPEF) ? 320 : 280)
 
       HStack {

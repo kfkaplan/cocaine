@@ -54,6 +54,29 @@ Actual Size (one guest pixel per Mac point), Integer Scale (whole screen pixels)
 and Fit modes, also on Command-1, Command-2 and Command-3. Resizing the window
 doesn't change the guest resolution; unused space is black. Closing it ends the run.
 
+Integrated Classic 68k apps put Resolution, Integer Scaling (1x–5x), Fit and
+Interpolation in the menu named after the game. Resolution offers Guest Display (restarts
+the game through the Cocaine launcher, losing unsaved progress) or View Size
+Only (changes presentation without changing the guest display). Fit scales
+the entire guest desktop to the available screen; numbered scales stay exact.
+When a 68k app covers its guest display, integrated mode and the desktop viewer
+temporarily fit it to the Mac screen, following the app's menu-bar visibility;
+windowed scaling returns when the app uncovers the display. Classix PowerPC
+uses its own automatic aspect-fitted presentation with black bars for
+display-covering windows; it restores normal placement when they uncover it.
+Classix supports Display Manager switches among common resolutions at 8-bit
+indexed depth; other depths are unsupported. Direct-to-screen drawing alone
+does not trigger fullscreen.
+The launcher's Run tab also offers compact dropdowns for guest resolution,
+view size, 1x–5x scaling and interpolation, plus a Fit button before launching.
+Settings save automatically
+for each app; in-game changes are saved too and appear in the launcher when
+the run ends. Automatic guest resolution restores the default display size.
+Interpolation offers Nearest Neighbor (the default, sharp pixels), Bilinear,
+Bicubic (Catmull-Rom), Mitchell-Netravali, Cubic B-Spline and Lanczos.
+Changes redraw open windows immediately without changing the guest resolution
+or restarting the game. Catmull-Rom and Lanczos are sharper; B-Spline is softer.
+
 ## The cocaine app
 
 [Cocaine.app](https://github.com/sawyerthemiller/cocaine/releases) does the
@@ -454,7 +477,9 @@ A few settings, as environment variables:
 |---|---|
 | `COCAINE_DISPLAY=1280x1024` | the guest's screen size (a conventional resolution fitting your Mac's available logical desktop by default; 1280 x 800 without a screen) |
 | `COCAINE_UI_SCALE=2` | opt into Leopard's unfinished enlarged drawing (1 by default; higher values can break old apps) |
-| `COCAINE_VIEWER_SCALE=fit` | viewer sizing - `actual` (default), `integer` or `fit`; doesn't change guest coordinates |
+| `COCAINE_VIEWER_SCALE=fit` | viewer sizing - `actual` (default), `integer` or `fit`; integrated Classic 68k windows also take `1`-`9` (exact Mac points per guest pixel) or `view` with `COCAINE_CLASSIC_VIEW_SIZE`; Fit scales the entire guest desktop to the screen; doesn't change guest coordinates |
+| `COCAINE_CLASSIC_VIEW_SIZE=1280x960` | integrated Classic view-only size; use with `COCAINE_VIEWER_SCALE=view`; doesn't change the guest display |
+| `COCAINE_CLASSIC_INTERPOLATION=lanczos` | integrated Classic interpolation - `nearest` (default), `bilinear`, `catmull-rom`, `mitchell`, `bspline` or `lanczos` |
 | `COCAINE_INTEGRATED=1` | experimental - show each guest window as its own Mac window instead of the desktop viewer (the launcher's Integrate switch) |
 | `COCAINE_GL_FPS=0` | lift the 120 frames a second cap on games; this may use much more CPU and power |
 | `COCAINE_GL_LOW_LATENCY=1` | enable View > Low Latency at startup; the usual timing remains the default |

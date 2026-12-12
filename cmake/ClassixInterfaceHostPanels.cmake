@@ -49,14 +49,17 @@
      NOT classix_head_application_text MATCHES "if \\(classixColorPickerActive\\)")
     message(FATAL_ERROR "Could not connect Classix ColorPicker dialog")
   endif()
-  classix_replace( "screenBounds.size.height - v - NSMaxY(content)"
-    "NSMaxY(screenBounds) - v - NSMaxY(content)"
-    classix_head_application_text "${classix_head_application_text}")
-  string(REGEX REPLACE "frame\\.origin\\.x \\+= [^\n]*NSMinX\\(content\\);"
-    "frame.origin.x += NSMinX(screenBounds) + h - NSMinX(content);"
-    classix_head_application_text "${classix_head_application_text}")
+  if(NOT classix_head_application_text MATCHES "const NSPoint target = ClassixPresentPoint")
+    classix_replace( "screenBounds.size.height - v - NSMaxY(content)"
+      "NSMaxY(screenBounds) - v - NSMaxY(content)"
+      classix_head_application_text "${classix_head_application_text}")
+    string(REGEX REPLACE "frame\\.origin\\.x \\+= [^\n]*NSMinX\\(content\\);"
+      "frame.origin.x += NSMinX(screenBounds) + h - NSMinX(content);"
+      classix_head_application_text "${classix_head_application_text}")
+  endif()
   if(NOT classix_head_application_text MATCHES
-      "frame\\.origin\\.x \\+= NSMinX\\(screenBounds\\) \\+ h - NSMinX\\(content\\);")
+      "frame\\.origin\\.x \\+= NSMinX\\(screenBounds\\) \\+ h - NSMinX\\(content\\);" AND
+     NOT classix_head_application_text MATCHES "const NSPoint target = ClassixPresentPoint")
     message(FATAL_ERROR "Could not normalize Classix window content geometry")
   endif()
   if(NOT classix_head_application_text MATCHES "\\[control setEnabled:enabled\\]")
@@ -332,10 +335,12 @@
     "CGFloat x = point.h;\n\tCGFloat y = screenBounds.size.height - point.v;"
     "CGFloat x = NSMinX(screenBounds) + point.h;\n\tCGFloat y = NSMaxY(screenBounds) - point.v;"
     classix_head_application_text "${classix_head_application_text}")
-  classix_replace(
-    "outPoint.h = static_cast<int16_t>(pt.x);\n\toutPoint.v = static_cast<int16_t>(screenBounds.size.height - pt.y);"
-    "outPoint.h = static_cast<int16_t>(pt.x - NSMinX(screenBounds));\n\toutPoint.v = static_cast<int16_t>(NSMaxY(screenBounds) - pt.y);"
-    classix_head_application_text "${classix_head_application_text}")
+  if(NOT classix_head_application_text MATCHES "ClassixSnapGuestCoordinate\\(")
+    classix_replace(
+      "outPoint.h = static_cast<int16_t>(pt.x);\n\toutPoint.v = static_cast<int16_t>(screenBounds.size.height - pt.y);"
+      "outPoint.h = static_cast<int16_t>(pt.x - NSMinX(screenBounds));\n\toutPoint.v = static_cast<int16_t>(NSMaxY(screenBounds) - pt.y);"
+      classix_head_application_text "${classix_head_application_text}")
+  endif()
   file(WRITE "${classix_head_application}" "${classix_head_application_text}")
   file(READ "${classix_head_window_delegate_header}" classix_menu_delegate_header)
   if(NOT classix_menu_delegate_header MATCHES "classixMenuBarHidden")
@@ -345,6 +350,7 @@
   endif()
   file(WRITE "${classix_head_window_delegate_header}" "${classix_menu_delegate_header}")
   file(READ "${classix_head_window_delegate}" classix_head_window_delegate_text)
+  if(NOT classix_head_window_delegate_text MATCHES "classixMenuBarHidden, shouldHideDock")
   classix_replace(
     [=[	NSApplicationPresentationOptions options = NSApp.presentationOptions;
 	if (shouldHideDock)
@@ -364,6 +370,7 @@
     "options |= shouldHideDock ? NSApplicationPresentationHideDock : NSApplicationPresentationAutoHideDock;"
     "options |= NSApplicationPresentationHideDock;"
     classix_head_window_delegate_text "${classix_head_window_delegate_text}")
+  endif()
   if(NOT classix_head_window_delegate_text MATCHES "self.classixMenuBarHidden")
     message(FATAL_ERROR "Could not apply Classix menu bar presentation")
   endif()

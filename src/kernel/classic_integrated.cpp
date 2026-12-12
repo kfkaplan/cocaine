@@ -18,11 +18,23 @@ bool classic_integrated_update_backing(
       backing_pixels.size() != (size_t)width * height) return false;
   for (const auto& rect : visible_content) {
     const int top = std::max<int>(rect.top, bounds[0]);
-    const int left = std::max<int>(rect.left, bounds[1]);
+    const int left = std::max<int>({rect.left, bounds[1], 0});
     const int bottom = std::min<int>(rect.bottom, bounds[2]);
-    const int right = std::min<int>(rect.right, bounds[3]);
+    const int right = std::min<int>({rect.right, bounds[3], screen_width});
+    if (left >= right) continue;
     for (int y = std::max(0, top); y < std::min<int>(screen_height, bottom); ++y) {
-      for (int x = std::max(0, left); x < std::min<int>(screen_width, right); ++x) {
+      if (invalid_content.empty()) {
+        const auto source = screen_pixels.subspan((size_t)y * screen_width + left, right - left);
+        const auto destination =
+            backing_pixels.subspan((size_t)(y - bounds[0]) * width + left - bounds[1],
+                                    source.size());
+        if (!std::equal(source.begin(), source.end(), destination.begin())) {
+          std::copy(source.begin(), source.end(), destination.begin());
+          changed = true;
+        }
+        continue;
+      }
+      for (int x = left; x < right; ++x) {
         if (std::any_of(invalid_content.begin(), invalid_content.end(),
                 [x, y](const ClassicIntegratedRect& invalid) {
                   return y >= invalid.top && y < invalid.bottom &&

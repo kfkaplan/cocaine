@@ -86,13 +86,15 @@ foreach(classix_list_source CXILApplication.mm CXILWindowDelegate.mm)
 		if (window != behind)
 			ClassixOrderWindowBehind(window, behind);
 	}]=])
-    classix_replace( "${classix_send_behind_old}"
-      [=[	classixOrderGuard.clear();
+    if(NOT classix_list_text MATCHES "ClassixInsertListedWindow\\(windowDelegate, window, behindKey\\)")
+      classix_replace( "${classix_send_behind_old}"
+        [=[	classixOrderGuard.clear();
 	if (behindKey != 0)
 		NSAssert([windowDelegate windowForKey:behindKey] != nil,
 			@"SendBehind got an unknown behind-window key");
 	ClassixInsertListedWindow(windowDelegate, window, behindKey);]=]
-      classix_list_text "${classix_list_text}")
+        classix_list_text "${classix_list_text}")
+    endif()
     classix_replace(
       "\tif (classixColorPickerActive) return;"
       "\tif ([notification.name isEqualToString:NSApplicationDidBecomeActiveNotification])\n\t\tClassixRestoreListedOrder(windowDelegate);\n\tif (classixColorPickerActive) return;"

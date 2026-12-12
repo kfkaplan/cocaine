@@ -1,9 +1,8 @@
 #pragma once
 
 // CFM libraries that classic applications import but this runtime has no
-// device behind: QuickTime (no movie can be opened) and the Display Manager
-// (no extra display modes). Each export answers as the real library does on a
-// Mac without that capability, so the application can carry on without it.
+// device behind, such as QuickTime (no movie can be opened). Each export
+// answers as a Mac without that capability would.
 
 #include <string>
 

@@ -1,4 +1,8 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreImage/CoreImage.h>
+#import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
+#import <QuartzCore/CATransaction.h>
 #import <objc/runtime.h>
 
 #include "kernel/classic68k.h"
@@ -17,6 +21,10 @@
 #include <unistd.h>
 
 bool classic_native_file_dialog(ClassicFileDialog& dialog);
+
+@interface NSView (ClassicTextureRenderingTest)
+- (BOOL)renderToTexture:(id<MTLTexture>)texture commandBuffer:(id<MTLCommandBuffer>)buffer;
+@end
 
 namespace {
 using Bytes = std::vector<uint8_t>;
@@ -96,6 +104,288 @@ NSWindow* titled_window(NSString* title) {
 NSView* guest_content_view(NSWindow* window) {
   NSView* view = window.contentView;
   return [view respondsToSelector:@selector(image)] ? view : view.subviews.firstObject;
+}
+
+NSRect simulated_fullscreen_screen_frame;
+NSRect fullscreen_screen_frame(id, SEL) { return simulated_fullscreen_screen_frame; }
+NSPoint simulated_backdrop_mouse(id, SEL) { return NSMakePoint(10, 10); }
+NSInteger simulated_backdrop_window;
+NSInteger fullscreen_backdrop_hit(id, SEL, NSPoint, NSInteger) { return simulated_backdrop_window; }
+BOOL fullscreen_backdrop_active(id, SEL) { return YES; }
+
+bool test_fullscreen(ClassicIntegratedPresentation& presenter) {
+  const auto original_options = NSApp.presentationOptions;
+  ClassicIntegratedWindow guest;
+  guest.guest_id = 0xf125;
+  guest.title = {'F', 'u', 'l', 'l'};
+  guest.bounds = {40, 40, 440, 600};
+  guest.visible = true;
+  guest.titled = true;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) return false;
+  NSWindow* window = titled_window(@"Full");
+  if (!window || !(window.styleMask & NSWindowStyleMaskTitled) ||
+      NSApp.presentationOptions != original_options) {
+    std::fprintf(stderr, "fullscreen: initial window or presentation options changed\n");
+    return false;
+  }
+  const NSRect normal_frame = window.frame;
+  if (!presenter.cursor_visible(false)) return false;
+  guest.bounds = {0, 0, 480, 640};
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) return false;
+  NSScreen* screen = NSScreen.mainScreen;
+  const NSRect frame = screen.frame;
+  const double scale = std::min(NSWidth(frame) / 640, NSHeight(frame) / 480);
+  NSWindow* background = nil;
+  for (NSWindow* candidate in NSApp.windows)
+    if ([candidate.identifier isEqualToString:@"cocaine-classic-fullscreen-background"])
+      background = candidate;
+  const auto background_is_behind = [&] {
+    if (!NSApp.isActive) return !background.isVisible;
+    NSArray<NSNumber*>* order = [NSWindow windowNumbersWithOptions:0];
+    const NSUInteger window_index = [order indexOfObject:@(window.windowNumber)];
+    const NSUInteger background_index = [order indexOfObject:@(background.windowNumber)];
+    return window_index != NSNotFound && background_index != NSNotFound &&
+        window_index < background_index;
+  };
+  if ((window.styleMask & NSWindowStyleMaskTitled) ||
+      !(NSApp.presentationOptions & NSApplicationPresentationHideDock) ||
+      !(NSApp.presentationOptions & NSApplicationPresentationHideMenuBar) ||
+      !background || !NSEqualRects(background.frame, frame) ||
+      background.ignoresMouseEvents || background.canBecomeKeyWindow ||
+      !background_is_behind() ||
+      std::abs(NSWidth(window.frame) - 640 * scale) > 1 ||
+      std::abs(NSHeight(window.frame) - 480 * scale) > 1 ||
+      std::abs(NSMidX(window.frame) - NSMidX(frame)) > 1 ||
+      std::abs(NSMidY(window.frame) - NSMidY(frame)) > 1) {
+    std::fprintf(stderr, "fullscreen: frame %s, screen %s, style %lu, options %lu, "
+                        "active %d, background visible %d, behind %d\n",
+                 NSStringFromRect(window.frame).UTF8String, NSStringFromRect(frame).UTF8String,
+                 (unsigned long)window.styleMask, (unsigned long)NSApp.presentationOptions,
+                 NSApp.isActive, background.isVisible, background_is_behind());
+    return false;
+  }
+  NSView* backdrop = background.contentView;
+  NSCursor* hidden_cursor = [backdrop valueForKey:@"guestCursor"];
+  NSBitmapImageRep* hidden_image =
+      (NSBitmapImageRep*)hidden_cursor.image.representations.firstObject;
+  if (!hidden_cursor || hidden_cursor != [window.contentView valueForKey:@"guestCursor"] ||
+      ![hidden_image isKindOfClass:NSBitmapImageRep.class] || !hidden_image.bitmapData) {
+    std::fprintf(stderr, "fullscreen: hidden cursor was not applied to the backdrop\n");
+    return false;
+  }
+  for (NSInteger i = 0; i < hidden_image.bytesPerRow * hidden_image.pixelsHigh; ++i)
+    if (hidden_image.bitmapData[i] != 0) return false;
+  [backdrop updateTrackingAreas];
+  bool tracks_cursor = false;
+  for (NSTrackingArea* area in backdrop.trackingAreas)
+    tracks_cursor |= (area.options & (NSTrackingActiveInActiveApp | NSTrackingCursorUpdate |
+                                      NSTrackingMouseEnteredAndExited)) ==
+        (NSTrackingActiveInActiveApp | NSTrackingCursorUpdate | NSTrackingMouseEnteredAndExited);
+  [backdrop cursorUpdate:nil];
+  if (!tracks_cursor || NSCursor.currentCursor != hidden_cursor ||
+      !presenter.cursor_visible(true) ||
+      [backdrop valueForKey:@"guestCursor"] != [window.contentView valueForKey:@"guestCursor"] ||
+      [backdrop valueForKey:@"guestCursor"] == hidden_cursor) {
+    std::fprintf(stderr, "fullscreen: backdrop did not track guest cursor visibility\n");
+    return false;
+  }
+  Method mouse_location = class_getClassMethod(NSEvent.class, @selector(mouseLocation));
+  Method hit_test = class_getClassMethod(NSWindow.class,
+      @selector(windowNumberAtPoint:belowWindowWithWindowNumber:));
+  Method active = class_getInstanceMethod(NSApp.class, @selector(isActive));
+  Method visible = class_getInstanceMethod(background.class, @selector(isVisible));
+  if (!mouse_location || !hit_test || !active || !visible) return false;
+  simulated_backdrop_window = background.windowNumber;
+  const IMP old_mouse = method_setImplementation(mouse_location, (IMP)simulated_backdrop_mouse);
+  const IMP old_hit = method_setImplementation(hit_test, (IMP)fullscreen_backdrop_hit);
+  const IMP old_active = method_setImplementation(active, (IMP)fullscreen_backdrop_active);
+  const IMP old_visible = method_setImplementation(visible, (IMP)fullscreen_backdrop_active);
+  const bool hide_succeeded = presenter.cursor_visible(false);
+  const bool hidden_immediately = NSCursor.currentCursor == hidden_cursor;
+  const bool show_succeeded = presenter.cursor_visible(true);
+  const bool shown_immediately = NSCursor.currentCursor == [backdrop valueForKey:@"guestCursor"] &&
+      NSCursor.currentCursor != hidden_cursor;
+  method_setImplementation(visible, old_visible);
+  method_setImplementation(active, old_active);
+  method_setImplementation(hit_test, old_hit);
+  method_setImplementation(mouse_location, old_mouse);
+  if (!hide_succeeded || !hidden_immediately || !show_succeeded || !shown_immediately) {
+    std::fprintf(stderr, "fullscreen: stationary backdrop cursor did not update\n");
+    return false;
+  }
+  std::array<uint8_t, 68> custom_cursor{};
+  custom_cursor[0] = 0x80;
+  custom_cursor[32] = 0x80;
+  if (!presenter.cursor_visible(false) || !presenter.set_cursor(custom_cursor) ||
+      [backdrop valueForKey:@"guestCursor"] != hidden_cursor ||
+      !presenter.cursor_visible(true) ||
+      [backdrop valueForKey:@"guestCursor"] != [window.contentView valueForKey:@"guestCursor"] ||
+      [backdrop valueForKey:@"guestCursor"] == NSCursor.arrowCursor ||
+      !presenter.set_cursor({}) ||
+      [backdrop valueForKey:@"guestCursor"] != NSCursor.arrowCursor) {
+    std::fprintf(stderr, "fullscreen: backdrop lost the guest cursor shape\n");
+    return false;
+  }
+  ClassicInputEvent backdrop_event;
+  bool backdrop_found = false;
+  constexpr uint32_t mouse_mask = (1u << 1) | (1u << 2);
+  for (int i = 0; i < 10; ++i) {
+    if (!presenter.input_event(mouse_mask, true, backdrop_event, backdrop_found)) return false;
+    if (!backdrop_found) break;
+    if (i == 9) return false;
+  }
+  NSWindow* key_before_backdrop = NSApp.keyWindow;
+  for (NSEventType type : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp,
+                           NSEventTypeRightMouseDown, NSEventTypeRightMouseUp,
+                           NSEventTypeOtherMouseDown, NSEventTypeOtherMouseUp}) {
+    NSEvent* click = [NSEvent mouseEventWithType:type location:NSMakePoint(1, 1)
+        modifierFlags:0 timestamp:0 windowNumber:background.windowNumber context:nil
+        eventNumber:1 clickCount:1 pressure:1];
+    if (click.window != background) return false;
+    [NSApp sendEvent:click];
+  }
+  if (!presenter.input_event(mouse_mask, true, backdrop_event, backdrop_found) || backdrop_found ||
+      NSApp.keyWindow != key_before_backdrop || !background_is_behind()) {
+    std::fprintf(stderr, "fullscreen: backdrop click changed focus or reached the guest\n");
+    return false;
+  }
+  Method screen_frame_method = class_getInstanceMethod(screen.class, @selector(frame));
+  if (!screen_frame_method) return false;
+  simulated_fullscreen_screen_frame = NSIntegralRect(
+      NSInsetRect(frame, NSWidth(frame) / 10, NSHeight(frame) / 10));
+  const IMP original_screen_frame = method_setImplementation(screen_frame_method,
+                                                               (IMP)fullscreen_screen_frame);
+  const bool resized = presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {});
+  const NSRect resized_frame = window.frame;
+  const NSRect resized_background = background.frame;
+  method_setImplementation(screen_frame_method, original_screen_frame);
+  const double resized_scale = std::min(NSWidth(simulated_fullscreen_screen_frame) / 640,
+                                        NSHeight(simulated_fullscreen_screen_frame) / 480);
+  if (!resized || !NSEqualRects(resized_background, simulated_fullscreen_screen_frame) ||
+      std::abs(NSWidth(resized_frame) - 640 * resized_scale) > 1 ||
+      std::abs(NSHeight(resized_frame) - 480 * resized_scale) > 1 ||
+      std::abs(NSMidX(resized_frame) - NSMidX(simulated_fullscreen_screen_frame)) > 1 ||
+      std::abs(NSMidY(resized_frame) - NSMidY(simulated_fullscreen_screen_frame)) > 1 ||
+      !presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) {
+    std::fprintf(stderr, "fullscreen: host screen change did not refit the guest\n");
+    return false;
+  }
+  ClassicIntegratedGeometryRequest geometry;
+  bool geometry_found = false;
+  if (!presenter.take_geometry_request(geometry, geometry_found) || geometry_found) {
+    std::fprintf(stderr, "fullscreen: unexpected geometry request for %x\n", geometry.guest_id);
+    return false;
+  }
+  ClassicIntegratedWindow panel;
+  panel.guest_id = 0xf126;
+  panel.title = {'P', 'a', 'n', 'e', 'l'};
+  panel.bounds = {100, 120, 200, 320};
+  panel.visible = true;
+  const std::array layered{panel, guest};
+  if (!presenter.synchronize(640, 480, layered, {}, {}, {})) return false;
+  NSWindow* panel_window = titled_window(@"Panel");
+  NSView* panel_view = guest_content_view(panel_window);
+  NSArray<NSNumber*>* layered_order = [NSWindow windowNumbersWithOptions:0];
+  if (!panel_view ||
+      std::abs(NSWidth(panel_view.bounds) - 200 * scale) > 1 ||
+      std::abs(NSHeight(panel_view.bounds) - 100 * scale) > 1 ||
+      [layered_order indexOfObject:@(panel_window.windowNumber)] >=
+          [layered_order indexOfObject:@(window.windowNumber)] ||
+      !background_is_behind()) {
+    std::fprintf(stderr, "fullscreen: layered window geometry or order changed\n");
+    return false;
+  }
+  NSEvent* panel_down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+      location:[panel_view convertPoint:NSMakePoint(NSWidth(panel_view.bounds) / 2,
+                                                     NSHeight(panel_view.bounds) / 2) toView:nil]
+      modifierFlags:0 timestamp:0 windowNumber:panel_window.windowNumber context:nil
+      eventNumber:1 clickCount:1 pressure:1];
+  [panel_view mouseDown:panel_down];
+  ClassicInputEvent panel_event;
+  bool panel_found = false;
+  if (!presenter.input_event(1u << 1, true, panel_event, panel_found) || !panel_found ||
+      std::abs(panel_event.h - 220) > 1 || std::abs(panel_event.v - 150) > 1) {
+    std::fprintf(stderr, "fullscreen: layered mouse mapped to %d,%d\n",
+                 panel_event.h, panel_event.v);
+    return false;
+  }
+  NSEvent* panel_up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+      location:panel_down.locationInWindow modifierFlags:0 timestamp:0
+      windowNumber:panel_window.windowNumber context:nil eventNumber:2 clickCount:1 pressure:0];
+  [panel_view mouseUp:panel_up];
+  if (!presenter.input_event(1u << 2, true, panel_event, panel_found) || !panel_found ||
+      !presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) {
+    std::fprintf(stderr, "fullscreen: panel mouse-up or synchronization failed\n");
+    return false;
+  }
+  guest.hidden_top = 20;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {}) ||
+      (NSApp.presentationOptions & NSApplicationPresentationHideMenuBar) ||
+      !(NSApp.presentationOptions & NSApplicationPresentationHideDock)) {
+    std::fprintf(stderr, "fullscreen: visible menu options %lu\n",
+                 (unsigned long)NSApp.presentationOptions);
+    return false;
+  }
+  NSView* view = window.contentView;
+  NSEvent* down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+      location:[view convertPoint:NSMakePoint(NSWidth(view.bounds) / 4,
+                                               NSHeight(view.bounds) / 2) toView:nil]
+      modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
+      eventNumber:1 clickCount:1 pressure:1];
+  [view mouseDown:down];
+  ClassicInputEvent event;
+  bool found = false;
+  if (!presenter.input_event(1u << 1, true, event, found) || !found ||
+      std::abs(event.h - 160) > 1 || std::abs(event.v - 250) > 1) {
+    std::fprintf(stderr, "fullscreen: mouse mapped to %d,%d\n", event.h, event.v);
+    return false;
+  }
+  guest.bounds = {40, 40, 440, 600};
+  guest.hidden_top = 0;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {}) ||
+      !(window.styleMask & NSWindowStyleMaskTitled) ||
+      NSApp.presentationOptions != original_options ||
+      background.isVisible ||
+      std::abs(NSMinX(window.frame) - NSMinX(normal_frame)) > 1 ||
+      std::abs(NSMinY(window.frame) - NSMinY(normal_frame)) > 1 ||
+      std::abs(NSWidth(window.frame) - NSWidth(normal_frame)) > 1 ||
+      std::abs(NSHeight(window.frame) - NSHeight(normal_frame)) > 1) {
+    std::fprintf(stderr, "fullscreen: restored frame %s expected %s, style %lu, options %lu\n",
+                 NSStringFromRect(window.frame).UTF8String, NSStringFromRect(normal_frame).UTF8String,
+                 (unsigned long)window.styleMask, (unsigned long)NSApp.presentationOptions);
+    return false;
+  }
+  guest.bounds = {0, 0, 480, 640};
+  guest.dialog = true;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {}) ||
+      NSApp.presentationOptions != original_options) {
+    std::fprintf(stderr, "fullscreen: dialog entered fullscreen\n");
+    return false;
+  }
+  guest.dialog = false;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {}) ||
+      !background_is_behind()) {
+    std::fprintf(stderr, "fullscreen: second entry failed\n");
+    return false;
+  }
+  guest.visible = false;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {}) ||
+      background.isVisible || NSApp.presentationOptions != original_options) {
+    std::fprintf(stderr, "fullscreen: hiding window did not restore presentation\n");
+    return false;
+  }
+  guest.visible = true;
+  const bool shown = presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {});
+  if (!shown || !background_is_behind()) {
+    std::fprintf(stderr, "fullscreen: showing window failed: sync %d, active %d, "
+                         "window %ld visible %d, background %ld visible %d, order %s, app order %s\n",
+                 shown, NSApp.isActive, (long)window.windowNumber, window.isVisible,
+                 (long)background.windowNumber, background.isVisible,
+                 [NSWindow windowNumbersWithOptions:0].description.UTF8String,
+                 NSApp.orderedWindows.description.UTF8String);
+    return false;
+  }
+  return true;
 }
 
 bool test_standard_file_background(ClassicIntegratedPresentation& presenter) {
@@ -214,7 +504,12 @@ bool test_dialog_frame(ClassicIntegratedPresentation& presenter) {
   [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:image];
   NSColor* border = [[image colorAtX:0 y:image.pixelsHigh / 2]
       colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
-  NSColor* background = [[image colorAtX:image.pixelsWide / 2 y:image.pixelsHigh / 2]
+  NSImage* content_image = [view valueForKey:@"image"];
+  NSBitmapImageRep* content_bitmap = nil;
+  for (NSImageRep* rep in content_image.representations)
+    if ([rep isKindOfClass:NSBitmapImageRep.class]) content_bitmap = (NSBitmapImageRep*)rep;
+  NSColor* background = [[content_bitmap colorAtX:content_bitmap.pixelsWide / 2
+                                                y:content_bitmap.pixelsHigh / 2]
       colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
   if (!border || !background ||
       border.redComponent > 0.01 || border.greenComponent > 0.01 || border.blueComponent > 0.01 ||
@@ -317,8 +612,14 @@ bool test_keyboard_input(ClassicIntegratedPresentation& presenter) {
       else
         [NSApplication.sharedApplication postEvent:input atStart:NO];
       std::array<uint8_t, 16> keys{};
-      if (!presenter.key_state(keys)) return false;
       const bool down = type == NSEventTypeKeyDown;
+      std::array<uint8_t, 16> expected_keys{};
+      if (down) expected_keys[mapping.first / 8] = uint8_t(1u << (mapping.first % 8));
+      for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        if (!presenter.key_state(keys)) return false;
+        if (keys == expected_keys) break;
+        usleep(1000);
+      }
       for (size_t byte = 0; byte < keys.size(); ++byte) {
         const uint8_t expected = down && byte == mapping.first / 8
             ? uint8_t(1u << (mapping.first % 8)) : 0;
@@ -342,6 +643,34 @@ bool test_keyboard_input(ClassicIntegratedPresentation& presenter) {
   return presenter.synchronize(640, 480, {}, {}, {}, {});
 }
 
+bool test_event_polling(ClassicIntegratedPresentation& presenter) {
+  __block unsigned entries = 0;
+  CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
+      kCFAllocatorDefault, kCFRunLoopEntry, true, 0,
+      ^(CFRunLoopObserverRef, CFRunLoopActivity) { ++entries; });
+  if (!observer) {
+    std::fprintf(stderr, "cannot observe native Classic event polling\n");
+    return false;
+  }
+  CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopDefaultMode);
+  bool success = true;
+  for (unsigned i = 0; i < 1000; ++i) {
+    ClassicInputEvent event;
+    bool found = false;
+    if (!presenter.input_event(0, false, event, found) || !event.available) {
+      success = false;
+      break;
+    }
+  }
+  CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, kCFRunLoopDefaultMode);
+  CFRelease(observer);
+  if (!success || entries >= 100) {
+    std::fprintf(stderr, "Classic input polling reentered the native run loop %u times\n", entries);
+    return false;
+  }
+  return true;
+}
+
 bool test_toolbar_focus(ClassicIntegratedPresentation& presenter) {
   ClassicIntegratedWindow document;
   document.guest_id = 0xf200;
@@ -350,7 +679,11 @@ bool test_toolbar_focus(ClassicIntegratedPresentation& presenter) {
   document.visible = true;
   if (!presenter.synchronize(640, 480, std::span(&document, 1), {}, {}, {})) return false;
   NSWindow* owner = titled_window(@"Workspace");
-  if (!owner || !owner.isKeyWindow || !owner.isMainWindow) return false;
+  if (!owner || !owner.isKeyWindow || !owner.isMainWindow) {
+    std::fprintf(stderr, "toolbar document focus: window=%d key=%d main=%d active=%d\n",
+                 owner != nil, owner.isKeyWindow, owner.isMainWindow, NSApp.isActive);
+    return false;
+  }
   ClassicIntegratedWindow toolbar;
   toolbar.guest_id = 0xf201;
   toolbar.title = {'T', 'o', 'o', 'l', 's'};
@@ -571,6 +904,7 @@ int run_native_menu_guest(ClassicIntegratedPresentation& integrated) {
 
 class TestQuickDraw : public ClassicQuickDraw {
  public:
+  bool set_fullscreen(bool) override { return true; }
   bool alert_sound() override { ++alert_sounds_; return alert_sound_available_; }
   unsigned alert_sounds() const { return alert_sounds_; }
   void set_alert_sound_available(bool available) { alert_sound_available_ = available; }
@@ -2408,18 +2742,19 @@ bool test_dialog_updates() {
   return true;
 }
 
-bool test_dialog_controls(const char* executable) {
+bool test_dialog_controls(const char* executable, ClassicIntegratedPresentation* existing = nullptr) {
   for (const auto test_case : {DialogCase::ResourceRadio, DialogCase::ResourcePopup,
                                DialogCase::BadControl, DialogCase::BadControlProcedure}) {
     std::string error;
-    auto host = test_case == DialogCase::ResourcePopup
+    auto host = test_case == DialogCase::ResourcePopup && !existing
         ? create_classic_integrated_presentation(executable, -1, {}, error) : nullptr;
-    if (test_case == DialogCase::ResourcePopup && !host) {
+    if (test_case == DialogCase::ResourcePopup && !host && !existing) {
       std::fprintf(stderr, "resource popup presenter initialization failed: %s\n", error.c_str());
       return false;
     }
     TestQuickDraw quickdraw;
-    DialogRuntimeBridge bridge(host.get());
+    DialogRuntimeBridge bridge(host ? host.get() :
+        (test_case == DialogCase::ResourcePopup ? existing : nullptr));
     bridge.popup = test_case == DialogCase::ResourcePopup;
     const int result = run_resource_dialog(bridge, quickdraw, false, test_case);
     const bool invalid = test_case == DialogCase::BadControl ||
@@ -3202,9 +3537,494 @@ int run_native_exposure_guest(NativeExposureRuntimeBridge& bridge,
 }
 }
 
+struct ClassicPreferenceGuard {
+  NSUserDefaults* defaults = [[NSUserDefaults alloc] initWithSuiteName:@"io.github.cocaine.launcher"];
+  NSString* key;
+  id app;
+  id display;
+  explicit ClassicPreferenceGuard(const char* path) {
+    if (![defaults synchronize]) std::fprintf(stderr, "could not refresh Classic test preferences\n");
+    key = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]].URLByStandardizingPath
+        .URLByResolvingSymlinksInPath.path;
+    app = [defaults dictionaryForKey:@"classicAppSettings"][key];
+    display = [defaults dictionaryForKey:@"classicDisplayResolutions"][key];
+  }
+  ~ClassicPreferenceGuard() {
+    if (![defaults synchronize]) std::fprintf(stderr, "could not refresh Classic test preferences\n");
+    for (NSString* name in @[@"classicAppSettings", @"classicDisplayResolutions"]) {
+      NSMutableDictionary* values = [[defaults dictionaryForKey:name] mutableCopy]
+          ?: [NSMutableDictionary dictionary];
+      id previous = [name isEqualToString:@"classicAppSettings"] ? app : display;
+      if (previous) values[key] = previous;
+      else [values removeObjectForKey:key];
+      [defaults setObject:values forKey:name];
+    }
+    if (![defaults synchronize]) std::fprintf(stderr, "could not restore Classic test preferences\n");
+  }
+};
+
+static bool test_app_settings(ClassicIntegratedPresentation& presenter, const char* path) {
+  ClassicPreferenceGuard preferences(path);
+  const std::string other_path = std::string(path) + "-other";
+  ClassicPreferenceGuard other(other_path.c_str());
+  NSMutableDictionary* apps = [[preferences.defaults dictionaryForKey:@"classicAppSettings"] mutableCopy]
+      ?: [NSMutableDictionary dictionary];
+  NSDictionary* settings = @{@"guestResolution": @"800x600", @"viewResolution": @"800x600",
+                             @"scale": @"view", @"interpolation": @"lanczos"};
+  apps[preferences.key] = settings;
+  apps[other.key] = settings;
+  [preferences.defaults setObject:apps forKey:@"classicAppSettings"];
+  if (![preferences.defaults synchronize]) return false;
+  ClassicIntegratedWindow guest;
+  guest.guest_id = 0xf160;
+  guest.title = {'S', 'e', 't', 't', 'i', 'n', 'g', 's'};
+  guest.bounds = {100, 100, 200, 200};
+  guest.visible = true;
+  guest.titled = false;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) return false;
+  NSWindow* window = titled_window(@"Settings");
+  NSMenu* application = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+  NSMenu* interpolation = [application itemWithTitle:@"Interpolation"].submenu;
+  NSMenu* resolution = [application itemWithTitle:@"Resolution"].submenu;
+  NSMenu* view_sizes = [resolution itemWithTitle:@"View Size Only"].submenu;
+  if (!window || std::abs(NSWidth(window.contentView.bounds) - 125) > 0.01 ||
+      [interpolation itemWithTitle:@"Lanczos"].state != NSControlStateValueOn ||
+      [view_sizes itemWithTitle:@"800x600"].state != NSControlStateValueOn) return false;
+  for (NSMenuItem* choice in @[[interpolation itemWithTitle:@"Bilinear"],
+                               [[application itemWithTitle:@"Integer Scaling"].submenu itemWithTag:3],
+                               [view_sizes itemWithTitle:@"1024x768"]]) {
+    if (![NSApplication.sharedApplication sendAction:choice.action to:choice.target from:choice])
+      return false;
+  }
+  NSUserDefaults* reopened = [[NSUserDefaults alloc] initWithSuiteName:@"io.github.cocaine.launcher"];
+  if (![reopened synchronize]) return false;
+  NSDictionary* saved = [reopened dictionaryForKey:@"classicAppSettings"][preferences.key];
+  return [saved[@"guestResolution"] isEqual:@"800x600"] &&
+         [saved[@"viewResolution"] isEqual:@"1024x768"] &&
+         [saved[@"scale"] isEqual:@"view"] && [saved[@"interpolation"] isEqual:@"bilinear"] &&
+         [[reopened dictionaryForKey:@"classicAppSettings"][other.key] isEqual:settings];
+}
+
+static bool test_interpolation(ClassicIntegratedPresentation& presenter) {
+  ClassicIntegratedWindow guest;
+  guest.guest_id = 0xf150;
+  guest.title = {'I', 'n', 't', 'e', 'r', 'p', 'o', 'l', 'a', 't', 'i', 'o', 'n'};
+  guest.bounds = {100, 100, 164, 164};
+  guest.visible = true;
+  guest.titled = false;
+  if (!presenter.synchronize(640, 480, std::span(&guest, 1), {}, {}, {})) return false;
+  NSWindow* native = titled_window(@"Interpolation");
+  if (!native) return false;
+  NSMenu* application_menu = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+  NSMenu* scales = [application_menu itemWithTitle:@"Integer Scaling"].submenu;
+  NSMenuItem* actual = [scales itemWithTag:1];
+  if (!actual || ![NSApplication.sharedApplication sendAction:actual.action to:actual.target from:actual])
+    return false;
+  NSMenu* interpolation = [application_menu itemWithTitle:@"Interpolation"].submenu;
+  if (!interpolation) return false;
+  NSBitmapImageRep* source = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:nullptr pixelsWide:2 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:4
+      hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:8 bitsPerPixel:32];
+  if (!source.bitmapData) return false;
+  for (int pixel = 0; pixel < 4; ++pixel) {
+    const uint8_t value = pixel == 1 || pixel == 2 ? 255 : 0;
+    std::fill_n(source.bitmapData + pixel * 4, 3, value);
+    source.bitmapData[pixel * 4 + 3] = 255;
+  }
+  NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(2, 2)];
+  [image addRepresentation:source];
+  std::vector<uint8_t> rendered_pixels;
+  std::vector<std::vector<uint8_t>> profiles;
+  double linear_transition = 0;
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  if (!queue || ![native.contentView isKindOfClass:MTKView.class]) return false;
+  const auto mixed_pixels = [&](NSView* view, int backing = 1, bool opaque = true) {
+    [view setValue:image forKey:@"image"];
+    [view setNeedsDisplay:YES];
+    [view displayIfNeeded];
+    [CATransaction flush];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    const int dimension = 64 * backing;
+    Bytes rendered(dimension * dimension * 4);
+    MTLTextureDescriptor* descriptor = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:dimension height:dimension mipmapped:NO];
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                       MTLTextureUsageRenderTarget;
+    descriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+    id<MTLCommandBuffer> buffer = [queue commandBuffer];
+    if (!texture || !buffer || ![view renderToTexture:texture commandBuffer:buffer]) return -1;
+    [buffer commit];
+    [buffer waitUntilCompleted];
+    if (buffer.error) {
+      std::fprintf(stderr, "interpolation GPU render failed: %s\n",
+                   buffer.error.localizedDescription.UTF8String);
+      return -1;
+    }
+    [texture getBytes:rendered.data() bytesPerRow:dimension * 4
+        fromRegion:MTLRegionMake2D(0, 0, dimension, dimension) mipmapLevel:0];
+    const double encoded = rendered[20 * 4] / 255.0;
+    linear_transition = encoded <= 0.04045 ? encoded / 12.92 :
+        std::pow((encoded + 0.055) / 1.055, 2.4);
+    int mixed = 0;
+    rendered_pixels.resize(dimension * dimension);
+    for (int pixel = 0; pixel < dimension * dimension; ++pixel) {
+      if (opaque && rendered[pixel * 4 + 3] != 255) {
+        std::fprintf(stderr, "interpolation bitmap alpha at %d is %u\n", pixel,
+                     rendered[pixel * 4 + 3]);
+        return -1;
+      }
+      if (!opaque) {
+        const uint8_t alpha = rendered[pixel * 4 + 3];
+        if (alpha > 128 || (pixel == 0 && alpha) ||
+            (pixel == dimension * dimension - 1 && alpha != 128) ||
+            std::any_of(rendered.data() + pixel * 4,
+                        rendered.data() + pixel * 4 + 3,
+                        [alpha](uint8_t channel) { return channel > alpha; }))
+          return -1;
+      }
+      const uint8_t value = rendered[pixel * 4];
+      rendered_pixels[pixel] = value;
+      if (value > 8 && value < 247) ++mixed;
+    }
+    return mixed;
+  };
+  for (NSString* name in @[@"Nearest Neighbor", @"Bilinear", @"Bicubic (Catmull-Rom)",
+                           @"Mitchell-Netravali", @"Cubic B-Spline", @"Lanczos", @"Nearest Neighbor"]) {
+    NSMenuItem* choice = [interpolation itemWithTitle:name];
+    if (!choice || ![NSApplication.sharedApplication sendAction:choice.action
+                                                           to:choice.target from:choice])
+      return false;
+    const int mixed = mixed_pixels(native.contentView);
+    const bool nearest = [name isEqualToString:@"Nearest Neighbor"];
+    if (mixed < 0 || (nearest ? mixed != 0 : mixed < 64)) {
+      std::fprintf(stderr, "interpolation %s produced %d blended pixels\n", name.UTF8String, mixed);
+      return false;
+    }
+    if (!nearest || profiles.empty()) {
+      if (!profiles.empty() &&
+          std::abs((int)rendered_pixels.front() - profiles.front().front()) > 64) {
+        std::fprintf(stderr, "interpolation %s changed the image orientation or border\n", name.UTF8String);
+        return false;
+      }
+      for (const auto& previous : profiles) {
+        if (previous == rendered_pixels) {
+          std::fprintf(stderr, "interpolation %s duplicates another filter's output\n", name.UTF8String);
+          return false;
+        }
+      }
+      profiles.push_back(rendered_pixels);
+    } else if (rendered_pixels != profiles.front()) {
+      return false;
+    }
+    if ([name isEqualToString:@"Bilinear"]) {
+      const double expected = (20.5 / 32) - 0.5;
+      if (std::min(std::abs(linear_transition - expected),
+                   std::abs(linear_transition - (1 - expected))) > 0.005) {
+        std::fprintf(stderr, "bilinear transition is not a linear-light blend: %.4f (pixel %u)\n",
+                     linear_transition, rendered_pixels[20]);
+        return false;
+      }
+    }
+    for (NSMenuItem* item in interpolation.itemArray)
+      if (item.state != (item == choice ? NSControlStateValueOn : NSControlStateValueOff))
+        return false;
+    if ([name isEqualToString:@"Lanczos"]) {
+      auto other = guest;
+      other.guest_id++;
+      other.title = {'N', 'e', 'w'};
+      other.visible = false;
+      const std::array guests{guest, other};
+      const std::array menus{make_menu()};
+      if (!presenter.synchronize(640, 480, guests, menus, {}, {})) return false;
+      NSWindow* created = titled_window(@"New");
+      if (!created || mixed_pixels(created.contentView) < 64) return false;
+      application_menu = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+      interpolation = [application_menu itemWithTitle:@"Interpolation"].submenu;
+      if ([interpolation itemWithTitle:name].state != NSControlStateValueOn) return false;
+    }
+  }
+  NSMenuItem* bilinear = [interpolation itemWithTitle:@"Bilinear"];
+  if (![NSApplication.sharedApplication sendAction:bilinear.action to:bilinear.target from:bilinear] ||
+      mixed_pixels(native.contentView, 2) < 0) return false;
+  const auto retina = rendered_pixels;
+  if (mixed_pixels(native.contentView) < 0 || rendered_pixels != profiles[1] ||
+      mixed_pixels(native.contentView, 2) < 0 || rendered_pixels != retina) {
+    std::fprintf(stderr, "interpolation cache did not follow the drawing context's backing scale\n");
+    return false;
+  }
+  NSBitmapImageRep* checker = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:nullptr pixelsWide:128 pixelsHigh:128 bitsPerSample:8 samplesPerPixel:4
+      hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:512 bitsPerPixel:32];
+  if (!checker.bitmapData) return false;
+  for (int y = 0; y < 128; ++y)
+    for (int x = 0; x < 128; ++x) {
+      uint8_t* pixel = checker.bitmapData + y * 512 + x * 4;
+      std::fill_n(pixel, 3, (x + y) % 2 ? 255 : 0);
+      pixel[3] = 255;
+    }
+  image = [[NSImage alloc] initWithSize:NSMakeSize(128, 128)];
+  [image addRepresentation:checker];
+  for (NSString* name in @[@"Bilinear", @"Bicubic (Catmull-Rom)", @"Mitchell-Netravali",
+                           @"Cubic B-Spline", @"Lanczos"]) {
+    NSMenuItem* choice = [interpolation itemWithTitle:name];
+    if (!choice || ![NSApplication.sharedApplication sendAction:choice.action
+                                                           to:choice.target from:choice] ||
+        mixed_pixels(native.contentView) < 3000) {
+      std::fprintf(stderr, "interpolation %s did not filter the downscaled checkerboard\n", name.UTF8String);
+      return false;
+    }
+  }
+  NSBitmapImageRep* gray = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:nullptr pixelsWide:2 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:4
+      hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:8 bitsPerPixel:32];
+  if (!gray.bitmapData) return false;
+  for (int pixel = 0; pixel < 4; ++pixel) {
+    std::fill_n(gray.bitmapData + pixel * 4, 3, 96);
+    gray.bitmapData[pixel * 4 + 3] = 255;
+  }
+  image = [[NSImage alloc] initWithSize:NSMakeSize(2, 2)];
+  [image addRepresentation:gray];
+  const CGFloat gray_srgb = [[[gray colorAtX:0 y:0]
+      colorUsingColorSpace:NSColorSpace.sRGBColorSpace] redComponent] * 255;
+  for (NSString* name in @[@"Lanczos", @"Nearest Neighbor", @"Bilinear", @"Bicubic (Catmull-Rom)",
+                           @"Mitchell-Netravali", @"Cubic B-Spline"]) {
+    NSMenuItem* choice = [interpolation itemWithTitle:name];
+    if (!choice || ![NSApplication.sharedApplication sendAction:choice.action
+                                                           to:choice.target from:choice] ||
+        mixed_pixels(native.contentView) < 0 ||
+        std::any_of(rendered_pixels.begin(), rendered_pixels.end(),
+                    [gray_srgb](uint8_t value) { return std::abs(value - gray_srgb) > 2; })) {
+      std::fprintf(stderr, "interpolation %s changed a flat color or reused a stale frame\n", name.UTF8String);
+      return false;
+    }
+  }
+  NSBitmapImageRep* transparent = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:nullptr pixelsWide:2 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:4
+      hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:8 bitsPerPixel:32];
+  if (!transparent.bitmapData) return false;
+  for (int pixel = 0; pixel < 4; ++pixel) {
+    uint8_t* rgba = transparent.bitmapData + pixel * 4;
+    rgba[0] = pixel ? 48 : 0;
+    rgba[1] = pixel ? 24 : 0;
+    rgba[2] = pixel ? 96 : 0;
+    rgba[3] = pixel ? 128 : 0;
+  }
+  image = [[NSImage alloc] initWithSize:NSMakeSize(2, 2)];
+  [image addRepresentation:transparent];
+  for (NSString* name in @[@"Nearest Neighbor", @"Bilinear"]) {
+    NSMenuItem* choice = [interpolation itemWithTitle:name];
+    if (![NSApplication.sharedApplication sendAction:choice.action to:choice.target from:choice] ||
+        mixed_pixels(native.contentView, 1, false) < 0) {
+      std::fprintf(stderr, "interpolation %s changed transparent overlay pixels\n", name.UTF8String);
+      return false;
+    }
+  }
+  NSMenuItem* reset = [interpolation itemWithTitle:@"Nearest Neighbor"];
+  if (![NSApplication.sharedApplication sendAction:reset.action to:reset.target from:reset])
+    return false;
+  return presenter.synchronize(640, 480, {}, {}, {}, {});
+}
+
+static bool test_pixel_scale(ClassicIntegratedPresentation& presenter) {
+  ClassicIntegratedWindow guest;
+  guest.guest_id = 0xf140;
+  guest.title = {'P', 'i', 'x', 'e', 'l', ' ', 'S', 'c', 'a', 'l', 'e'};
+  guest.bounds = {1998, 1968, 2098, 2128};
+  guest.visible = true;
+  guest.titled = false;
+  const auto synchronize = [&] {
+    return presenter.synchronize(4096, 4096, std::span(&guest, 1), {}, {}, {});
+  };
+  if (!synchronize()) return false;
+  NSWindow* native = titled_window(@"Pixel Scale");
+  if (!native) return false;
+  const NSRect visible = NSScreen.mainScreen.visibleFrame;
+  const CGFloat fit = std::min(NSWidth(visible), NSHeight(visible)) / 4096;
+  for (int tag : {1, 2, 3, 4, 5, -1, 3, 1}) {
+    NSMenu* application_menu = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+    NSMenu* scales = [application_menu itemWithTitle:@"Integer Scaling"].submenu;
+    if (scales.numberOfItems != 5) return false;
+    NSMenuItem* choice = tag == -1 ? [application_menu itemWithTitle:@"Fit"]
+                                   : [scales itemWithTag:tag];
+    if (!choice || ![NSApplication.sharedApplication sendAction:choice.action
+                                                           to:choice.target from:choice])
+      return false;
+    const CGFloat scale = tag == -1 ? fit : tag;
+    const CGFloat tolerance = tag == -1 ? 1 : 0.01;
+    const auto check_size = [&] {
+      return std::abs(NSWidth(native.contentView.bounds) - 160 * scale) < tolerance &&
+             std::abs(NSHeight(native.contentView.bounds) - 100 * scale) < tolerance;
+    };
+    if (!check_size() || choice.state != NSControlStateValueOn || !synchronize() ||
+        !check_size()) {
+      std::fprintf(stderr, "pixel scale %d produced %.2fx%.2f; expected %.2fx%.2f\n",
+                   tag, NSWidth(native.contentView.bounds), NSHeight(native.contentView.bounds),
+                   160 * scale, 100 * scale);
+      return false;
+    }
+    for (NSMenuItem* item in scales.itemArray)
+      if (item.state != (item.tag == tag ? NSControlStateValueOn : NSControlStateValueOff))
+        return false;
+  }
+  NSMenu* application_menu = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+  NSMenu* resolution_menu = [application_menu itemWithTitle:@"Resolution"].submenu;
+  NSMenu* view_sizes = [resolution_menu itemWithTitle:@"View Size Only"].submenu;
+  NSMenu* guest_sizes = [resolution_menu itemWithTitle:@"Guest Display (Restart Game)"].submenu;
+  if (view_sizes.numberOfItems < 6 || view_sizes.numberOfItems != guest_sizes.numberOfItems)
+    return false;
+  for (NSString* title in @[@"800x600", @"1024x768"]) {
+    NSMenuItem* choice = [view_sizes itemWithTitle:title];
+    if (!choice || ![NSApplication.sharedApplication sendAction:choice.action
+                                                           to:choice.target from:choice] ||
+        choice.state != NSControlStateValueOn ||
+        presenter.restart_resolution() != std::array<uint16_t, 2>{})
+      return false;
+    const CGFloat scale = [title isEqualToString:@"800x600"] ? 600.0 / 4096 : 768.0 / 4096;
+    if (std::abs(NSWidth(native.contentView.bounds) - 160 * scale) >= 1 ||
+        std::abs(NSHeight(native.contentView.bounds) - 100 * scale) >= 1 ||
+        !synchronize())
+      return false;
+  }
+  NSMenu* scales = [application_menu itemWithTitle:@"Integer Scaling"].submenu;
+  NSMenuItem* reset = [scales itemWithTag:1];
+  if (![NSApplication.sharedApplication sendAction:reset.action to:reset.target from:reset])
+    return false;
+  for (NSMenuItem* item in view_sizes.itemArray)
+    if (item.state != NSControlStateValueOff) return false;
+  return presenter.synchronize(640, 480, {}, {}, {}, {});
+}
+
+static bool test_restart_resolution(ClassicIntegratedPresentation& presenter) {
+  if (!presenter.synchronize(640, 480, {}, {}, {}, {})) return false;
+  NSMenu* application_menu = NSApplication.sharedApplication.mainMenu.itemArray.firstObject.submenu;
+  NSMenu* resolution_menu = [application_menu itemWithTitle:@"Resolution"].submenu;
+  NSMenu* guest_sizes = [resolution_menu itemWithTitle:@"Guest Display (Restart Game)"].submenu;
+  if ([guest_sizes itemWithTitle:@"640x480"].state != NSControlStateValueOn) return false;
+  NSMenuItem* choice = [guest_sizes itemWithTitle:@"1024x768"];
+  if (!choice) return false;
+  for (NSModalResponse response : {NSAlertSecondButtonReturn, NSAlertFirstButtonReturn}) {
+    NSTimer* timer = [NSTimer timerWithTimeInterval:0.1 repeats:NO block:^(NSTimer*) {
+      [NSApplication.sharedApplication stopModalWithCode:response];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+    if (![NSApplication.sharedApplication sendAction:choice.action to:choice.target from:choice])
+      return false;
+    bool close_requested = false;
+    const bool accepted = response == NSAlertFirstButtonReturn;
+    if (!presenter.take_close_request(close_requested) || close_requested != accepted ||
+        presenter.restart_resolution() != (accepted ? std::array<uint16_t, 2>{1024, 768}
+                                                    : std::array<uint16_t, 2>{}))
+      return false;
+  }
+  return true;
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     std::string error;
+    ClassicPreferenceGuard preferences(argv[0]);
+    if (argc == 2 && std::strcmp(argv[1], "--event-polling") == 0) {
+      auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
+      if (!presenter) {
+        std::fprintf(stderr, "event polling presenter initialization failed: %s\n", error.c_str());
+        return 77;
+      }
+      return test_keyboard_input(*presenter) && test_event_polling(*presenter) ? 0 : 99;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--app-settings") == 0) {
+      if (setenv("COCAINE_CLASSIC_INTERPOLATION", "invalid", 1) != 0 ||
+          create_classic_integrated_presentation(argv[0], -1, {}, error) ||
+          error.find("COCAINE_CLASSIC_INTERPOLATION") == std::string::npos) return 98;
+      if (setenv("COCAINE_CLASSIC_INTERPOLATION", "lanczos", 1) != 0 ||
+          setenv("COCAINE_VIEWER_SCALE", "view", 1) != 0 ||
+          unsetenv("COCAINE_CLASSIC_VIEW_SIZE") != 0 ||
+          create_classic_integrated_presentation(argv[0], -1, {}, error) ||
+          error.find("COCAINE_CLASSIC_VIEW_SIZE") == std::string::npos) return 98;
+      for (const char* view : {"800x600extra", "0x480", "8192x768"}) {
+        if (setenv("COCAINE_CLASSIC_VIEW_SIZE", view, 1) != 0 ||
+            create_classic_integrated_presentation(argv[0], -1, {}, error) ||
+            error.find("COCAINE_CLASSIC_VIEW_SIZE") == std::string::npos) return 98;
+      }
+      if (setenv("COCAINE_CLASSIC_VIEW_SIZE", "800x600", 1) != 0) return 98;
+      auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
+      if (!presenter) {
+        std::fprintf(stderr, "app settings presenter initialization failed: %s\n", error.c_str());
+        return 77;
+      }
+      return test_app_settings(*presenter, argv[0]) ? 0 : 98;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--interpolation") == 0) {
+      auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
+      if (!presenter) {
+        std::fprintf(stderr, "interpolation presenter initialization failed: %s\n", error.c_str());
+        return 77;
+      }
+      __block unsigned contexts = 0;
+      Method init_method = class_getInstanceMethod(CIContext.class, @selector(initWithOptions:));
+      IMP original_init = method_getImplementation(init_method);
+      IMP observed_init = imp_implementationWithBlock(^id(id context, NSDictionary* options) {
+        ++contexts;
+        return reinterpret_cast<id (*)(id, SEL, NSDictionary*)>(original_init)(
+            context, @selector(initWithOptions:), options);
+      });
+      __block unsigned layer_depth = 0, layer_updates = 0, layer_readbacks = 0;
+      const SEL update_selector = NSSelectorFromString(@"presentFrame");
+      Method update_method = class_getInstanceMethod(
+          NSClassFromString(@"CocaineClassicIntegratedView"), update_selector);
+      IMP original_update = method_getImplementation(update_method);
+      IMP observed_update = imp_implementationWithBlock(^(NSView* view) {
+        ++layer_depth;
+        if ([view valueForKey:@"image"]) ++layer_updates;
+        reinterpret_cast<void (*)(id, SEL)>(original_update)(view, update_selector);
+        --layer_depth;
+      });
+      Method read_method = class_getInstanceMethod(CIContext.class, @selector(createCGImage:fromRect:));
+      IMP original_read = method_getImplementation(read_method);
+      IMP observed_read = imp_implementationWithBlock(
+          ^CGImageRef(CIContext* context, CIImage* image, CGRect rect) {
+        if (layer_depth) ++layer_readbacks;
+        return reinterpret_cast<CGImageRef (*)(id, SEL, CIImage*, CGRect)>(original_read)(
+            context, @selector(createCGImage:fromRect:), image, rect);
+      });
+      method_setImplementation(init_method, observed_init);
+      method_setImplementation(update_method, observed_update);
+      method_setImplementation(read_method, observed_read);
+      const bool success = test_interpolation(*presenter);
+      method_setImplementation(init_method, original_init);
+      method_setImplementation(update_method, original_update);
+      method_setImplementation(read_method, original_read);
+      imp_removeBlock(observed_init);
+      imp_removeBlock(observed_update);
+      imp_removeBlock(observed_read);
+      if (!layer_updates || layer_readbacks) {
+        std::fprintf(stderr, "Classic GPU frames=%u readbacks=%u\n", layer_updates, layer_readbacks);
+        return 97;
+      }
+      if (contexts > 2) {
+        std::fprintf(stderr, "Classic interpolation created %u rendering contexts\n", contexts);
+        return 97;
+      }
+      return success ? 0 : 97;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--pixel-scale") == 0) {
+      auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
+      if (!presenter) {
+        std::fprintf(stderr, "pixel scale presenter initialization failed: %s\n", error.c_str());
+        return 77;
+      }
+      if (!test_pixel_scale(*presenter)) {
+        std::fprintf(stderr, "pixel scale or view resolution test failed\n");
+        return 96;
+      }
+      if (!test_restart_resolution(*presenter)) {
+        std::fprintf(stderr, "guest resolution restart test failed\n");
+        return 96;
+      }
+      return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--early-main-device") == 0)
       return test_early_main_device() ? 0 : 91;
     if (argc == 2 && std::strcmp(argv[1], "--dialog-icons") == 0)
@@ -3261,6 +4081,20 @@ int main(int argc, char** argv) {
       auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
       if (!presenter || !test_dialog_frame(*presenter)) {
         std::fprintf(stderr, "native dialog frame failed: %s\n", error.c_str());
+        return 85;
+      }
+      return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--fullscreen") == 0) {
+      auto presenter = create_classic_integrated_presentation(argv[0], -1, {}, error);
+      const auto original_options = NSApp.presentationOptions;
+      if (!presenter || !test_fullscreen(*presenter)) {
+        std::fprintf(stderr, "Classic fullscreen transition failed: %s\n", error.c_str());
+        return 85;
+      }
+      presenter.reset();
+      if (NSApp.presentationOptions != original_options) {
+        std::fprintf(stderr, "Classic fullscreen teardown did not restore presentation\n");
         return 85;
       }
       return 0;
@@ -3345,6 +4179,7 @@ int main(int argc, char** argv) {
     if (![NSFileManager.defaultManager createDirectoryAtPath:test_directory
         withIntermediateDirectories:YES attributes:nil error:&file_error]) return 42;
     NSString* guest_path = [test_directory stringByAppendingPathComponent:@"Example: Game"];
+    ClassicPreferenceGuard guest_preferences(guest_path.fileSystemRepresentation);
     if (![NSFileManager.defaultManager createFileAtPath:guest_path contents:[NSData data]
                                              attributes:nil]) return 42;
     __block NSString* name_at_initialization = nil;
@@ -3389,16 +4224,23 @@ int main(int argc, char** argv) {
     if (!test_dialog_icons()) return 90;
     if (!test_dialog_pictures(*presenter)) return 92;
     if (!test_early_main_device()) return 91;
-    if (!test_dialog_colors() || !test_dialog_updates() || !test_dialog_controls(argv[0])) return 86;
+    if (!test_dialog_colors() || !test_dialog_updates() || !test_dialog_controls(argv[0], presenter.get())) return 86;
     if (!test_toolbar_focus(*presenter)) return 87;
     if (!test_keyboard_input(*presenter)) return 88;
+    if (!test_pixel_scale(*presenter)) return 96;
+    if (!test_interpolation(*presenter)) return 97;
 
     const std::array menus{make_menu()};
     if (!presenter->synchronize(640, 480, {}, menus, {}, {})) return 1;
     NSMenuItem* application = NSApplication.sharedApplication.mainMenu.itemArray.firstObject;
     if (!application ||
         ![application.title isEqualToString:@"Example: Game"] ||
-        ![application.submenu.title isEqualToString:@"Example: Game"]) return 94;
+        ![application.submenu.title isEqualToString:@"Example: Game"]) {
+      std::fprintf(stderr, "integrated application menu: %s / %s\n",
+                   application.title.UTF8String ?: "(null)",
+                   application.submenu.title.UTF8String ?: "(null)");
+      return 94;
+    }
     NSMenuItem* file = NSApplication.sharedApplication.mainMenu.itemArray[1];
     if (!file || ![file.title isEqualToString:@"File"] ||
         ![file.submenu.title isEqualToString:@"File"] ||
@@ -4090,9 +4932,10 @@ int main(int argc, char** argv) {
                                     band_table)) return 41;
         NSWindow* window = titled_window(@"Band");
         const int shown_top = band.bounds[0] + band.hidden_top;
+        NSImage* image = [window.contentView valueForKey:@"image"];
         if (!window || !window.isVisible ||
-            (int)NSHeight(window.contentView.bounds) != band.bounds[2] - shown_top ||
-            (int)NSWidth(window.contentView.bounds) != band.bounds[3] - band.bounds[1] ||
+            (int)image.size.height != band.bounds[2] - shown_top ||
+            (int)image.size.width != band.bounds[3] - band.bounds[1] ||
             first_row_red(window) != shown_top % 251 + 1 ||
             !presenter->take_geometry_request(geometry, found) || found) {
           std::fprintf(stderr, "menu band transition %d: height=%.0f row=%d found=%d\n", i,

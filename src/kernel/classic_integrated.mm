@@ -1,9 +1,13 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreImage/CoreImage.h>
+#import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 
 #include "kernel/classic68k.h"
 #include "kernel/classic_bitmap_mask.h"
 #include "kernel/classic_cursor.h"
 #include "viewer/host_identity.h"
+#include "../../cmake/ClassicPresentationShared.h"
 #include "../../cmake/ClassixStandardFile.h"
 #include "../../cmake/ClassixSaveFile.h"
 #include "../../cmake/ClassixNativeFile.h"
@@ -11,7 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -230,15 +237,55 @@ std::unique_ptr<ClassicScrapBridge> create_classic_native_scrap_bridge(
 
 class ClassicIntegratedPresentationImpl;
 
-@interface CocaineClassicIntegratedView : NSView
+enum class ClassicInterpolation : NSInteger {
+  Nearest, Bilinear, CatmullRom, Mitchell, BSpline, Lanczos
+};
+static constexpr std::array<const char*, 6> classic_interpolation_names{
+    "nearest", "bilinear", "catmull-rom", "mitchell", "bspline", "lanczos"};
+
+struct ClassicImageRenderer {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  CIContext* context = queue ? [CIContext contextWithMTLDevice:device
+      options:@{kCIContextCacheIntermediates: @NO}] : nil;
+  CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+
+  ClassicImageRenderer() {
+    if (!context || !color_space)
+      std::fprintf(stderr, "cocaine: cannot initialize Classic Metal image renderer\n");
+  }
+  ~ClassicImageRenderer() {
+    if (color_space) CGColorSpaceRelease(color_space);
+  }
+};
+
+static ClassicImageRenderer& classic_image_renderer() {
+  static ClassicImageRenderer renderer;
+  return renderer;
+}
+
+@interface CocaineClassicIntegratedView : MTKView {
+  NSImage* resampled_source_;
+  CIImage* resampled_image_;
+  NSSize resampled_size_;
+  ClassicInterpolation resampled_interpolation_;
+}
 @property(nonatomic, assign) ClassicIntegratedPresentationImpl* owner;
 @property(nonatomic, assign) uint32_t guestWindow;
 @property(nonatomic, strong) NSImage* image;
+@property(nonatomic, assign) ClassicInterpolation interpolation;
 @property(nonatomic, strong) NSCursor* guestCursor;
+- (BOOL)renderToTexture:(id<MTLTexture>)texture commandBuffer:(id<MTLCommandBuffer>)buffer;
 @end
 
 @interface CocaineClassicIntegratedWindow : NSWindow
 @property(nonatomic, assign) BOOL auxiliary;
+@end
+
+@interface CocaineClassicFullscreenBackdrop : NSView
+@property(nonatomic, strong) NSCursor* guestCursor;
+@property(nonatomic, strong) NSTrackingArea* cursorTracking;
+- (void)refreshCursor;
 @end
 
 @interface CocaineClassicDialogFrame : NSView
@@ -249,6 +296,9 @@ class ClassicIntegratedPresentationImpl;
     <NSWindowDelegate>
 @property(nonatomic, assign) ClassicIntegratedPresentationImpl* owner;
 - (void)selectMenuItem:(NSMenuItem*)item;
+- (void)selectPixelScale:(NSMenuItem*)item;
+- (void)selectResolution:(NSMenuItem*)item;
+- (void)selectInterpolation:(NSMenuItem*)item;
 - (void)selectAlertItem:(NSButton*)item;
 - (void)idleTick:(NSTimer*)timer;
 - (BOOL)windowShouldClose:(NSWindow*)window;
@@ -261,6 +311,8 @@ class ClassicIntegratedPresentationImpl;
 class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresentation {
  public:
   ClassicIntegratedPresentationImpl(NSString* application_name, NSString* guest_path, NSImage* icon) {
+    settings_key_ = [NSURL fileURLWithPath:guest_path].URLByStandardizingPath
+        .URLByResolvingSymlinksInPath.path;
      application_name_ = application_name;
     old_display_name_ = NSRunningApplication.currentApplication.localizedName ?:
         NSProcessInfo.processInfo.processName;
@@ -289,6 +341,8 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
       display_name_changed_ = set_application_display_name(application_name) || display_name_changed_;
     if (![application_ setActivationPolicy:NSApplicationActivationPolicyRegular]) return;
     [application_ finishLaunching];
+    auto& renderer = classic_image_renderer();
+    if (!renderer.context || !renderer.color_space) return;
     if (!old_menu_ && application_.mainMenu)
       old_menu_ = application_.mainMenu;
     if (icon) {
@@ -304,6 +358,9 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
   ~ClassicIntegratedPresentationImpl() override {
     set_idle_callback({});
     set_standard_file_background(false);
+    if (fullscreen_) application_.presentationOptions = saved_presentation_options_;
+    [fullscreen_background_ orderOut:nil];
+    [fullscreen_background_ close];
     [drag_window_ orderOut:nil];
     [drag_window_ close];
     guest_disposing_ = true;
@@ -399,8 +456,7 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
       return false;
     }
     if (!visible && !hidden_cursor_) {
-      NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
-      hidden_cursor_ = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+      hidden_cursor_ = classic_presentation::transparent_cursor();
       if (!hidden_cursor_) {
         std::fprintf(stderr, "cocaine: cannot create integrated Classic hidden cursor\n");
         return false;
@@ -412,16 +468,24 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
   }
 
   void refresh_cursor() {
+    NSCursor* cursor = cursor_visible_ ? (shape_cursor_ ?: NSCursor.arrowCursor)
+                                       : hidden_cursor_;
     for (auto& [id, host] : windows_) {
       (void)id;
-      host.view.guestCursor = cursor_visible_ ? (shape_cursor_ ?: NSCursor.arrowCursor)
-                                             : hidden_cursor_;
+      host.view.guestCursor = cursor;
       NSWindow* window = host.view.window;
       [window invalidateCursorRectsForView:host.view];
       NSPoint point = [host.view convertPoint:window.mouseLocationOutsideOfEventStream
                                       fromView:nil];
       if (window.isKeyWindow && NSPointInRect(point, host.view.bounds))
         [host.view.guestCursor set];
+    }
+    if (fullscreen_background_) {
+      CocaineClassicFullscreenBackdrop* backdrop =
+          (CocaineClassicFullscreenBackdrop*)fullscreen_background_.contentView;
+      backdrop.guestCursor = cursor;
+      [fullscreen_background_ invalidateCursorRectsForView:backdrop];
+      [backdrop refreshCursor];
     }
   }
 
@@ -551,11 +615,34 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
         if (!show_file_background()) return false;
       }
     }
+    const bool display_changed = screen_width_ != screen_width || screen_height_ != screen_height;
     screen_width_ = screen_width;
     screen_height_ = screen_height;
     if (!sync_menu(menus)) return false;
-    update_host_events();
+    update_host_events(true);
+    const auto full = std::find_if(windows.begin(), windows.end(), [&](const auto& guest) {
+      const auto host = windows_.find(guest.guest_id);
+      return classic_window_covers_display(guest.bounds, guest.visible, guest.dialog,
+                                           screen_width, screen_height) &&
+          (host == windows_.end() || (!host->second.miniaturized &&
+                                      !host->second.window.isMiniaturized));
+    });
+    const uint32_t fullscreen_id = full == windows.end() ? 0 : full->guest_id;
+    const int16_t menu_rows = full == windows.end() ? 0 :
+        (int16_t)std::clamp<int>(full->bounds[0] + full->hidden_top, 0, screen_height - 1);
+    const bool fullscreen_changed = fullscreen_id != fullscreen_window_ ||
+        menu_rows != fullscreen_menu_rows_ || display_changed;
+    applying_guest_geometry_ = true;
+    const bool fullscreen_updated = update_fullscreen(fullscreen_id, menu_rows);
+    applying_guest_geometry_ = false;
+    if (!fullscreen_updated) return false;
     const NSRect guest_area = host_guest_area();
+    if (NSIsEmptyRect(guest_area)) {
+      std::fprintf(stderr, "cocaine: invalid integrated Classic presentation geometry\n");
+      return false;
+    }
+    const bool presentation_changed = fullscreen_changed || !NSEqualRects(guest_area, guest_area_);
+    guest_area_ = guest_area;
     std::vector<uint32_t> order;
     order.reserve(windows.size());
     const bool has_document = std::any_of(windows.begin(), windows.end(),
@@ -583,19 +670,21 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
         created.view = [[CocaineClassicIntegratedView alloc] initWithFrame:
             NSMakeRect(0, 0, window_pixel_width(guest), presented_height(guest))];
         created.view.owner = this;
+        created.view.interpolation = interpolation_;
         created.view.guestWindow = guest.guest_id;
         created.view.guestCursor = cursor_visible_ ? (shape_cursor_ ?: NSCursor.arrowCursor)
                                                   : hidden_cursor_;
         created.window = [[CocaineClassicIntegratedWindow alloc]
             initWithContentRect:NSMakeRect(0, 0, window_pixel_width(guest), presented_height(guest))
-                      styleMask:window_style(guest.titled, guest.resizable)
+                      styleMask:window_style(guest.titled && guest.guest_id != fullscreen_window_,
+                                             guest.resizable)
                         backing:NSBackingStoreBuffered defer:NO];
         if (!created.window) {
           std::fprintf(stderr, "cocaine: cannot create integrated Classic window\n");
           return false;
         }
         created.window.releasedWhenClosed = NO;
-        created.window.movable = guest.titled;
+        created.window.movable = guest.titled && guest.guest_id != fullscreen_window_;
         created.window.acceptsMouseMovedEvents = YES;
         created.window.hidesOnDeactivate = NO;
         // Later frames follow bounds changes; a window first seen at its final bounds needs one now.
@@ -613,7 +702,8 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
         found = windows_.emplace(guest.guest_id, std::move(created)).first;
       }
       GuestWindow& host = found->second;
-      host.window.auxiliary = has_document && !guest.titled && !guest.dialog;
+      host.window.auxiliary = has_document && !guest.titled && !guest.dialog &&
+          guest.guest_id != fullscreen_window_;
       const bool framed = guest.dialog && !guest.titled;
       const bool framing_changed = host.framed != framed;
       if (framing_changed) {
@@ -629,13 +719,14 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
           host.frame_view = nil;
         }
       }
-      const auto style = window_style(guest.titled, guest.resizable);
-      if ((host.window.styleMask & NSWindowStyleMaskResizable) !=
-          (style & NSWindowStyleMaskResizable)) {
+      const auto style = window_style(guest.titled && guest.guest_id != fullscreen_window_,
+                                      guest.resizable);
+      constexpr NSWindowStyleMask classic_styles = NSWindowStyleMaskTitled |
+          NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+      if ((host.window.styleMask & classic_styles) != style) {
         applying_guest_geometry_ = true;
-        host.window.styleMask = guest.resizable
-            ? host.window.styleMask | NSWindowStyleMaskResizable
-            : host.window.styleMask & ~NSWindowStyleMaskResizable;
+        host.window.styleMask = (host.window.styleMask & ~classic_styles) | style;
+        host.window.movable = guest.titled && guest.guest_id != fullscreen_window_;
         applying_guest_geometry_ = false;
       }
       [host.window standardWindowButton:NSWindowCloseButton].enabled = guest.closable;
@@ -656,8 +747,8 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
         }
         host.indices = std::move(resized_indices);
       }
-      const bool presentation_changed = host.hidden_top != guest.hidden_top;
-      if (resized || presentation_changed) {
+      const bool crop_changed = host.hidden_top != guest.hidden_top;
+      if (resized || crop_changed) {
         host.view.frame = NSMakeRect(0, 0, window_pixel_width(guest), presented_height(guest));
         host.window.contentView = host.framed ? host.frame_view : host.view;
       }
@@ -666,8 +757,13 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
         host.window.title = mac_roman(guest.title);
       }
       const bool became_visible = guest.visible && !host.visible;
-      if (host.bounds != guest.bounds || resized || presentation_changed || framing_changed) {
+      if (host.bounds != guest.bounds || resized || crop_changed || framing_changed ||
+          presentation_changed) {
         applying_guest_geometry_ = true;
+        const CGFloat host_scale = guest_area.size.width / screen_width_;
+        host.window.contentMinSize = NSMakeSize(host_scale, host_scale);
+        host.window.contentMaxSize = NSMakeSize(screen_width_ * host_scale,
+                                                screen_height_ * host_scale);
         [host.window setFrame:native_frame(presented_bounds(guest), host.window.styleMask, guest_area,
                                            screen_height_, host.framed) display:YES];
         applying_guest_geometry_ = false;
@@ -691,7 +787,7 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
       }
       host.visible = guest.visible;
       if (!pixels.empty()) {
-        bool dirty = resized || presentation_changed;
+        bool dirty = resized || crop_changed;
         bool updated = false;
         if (!classic_integrated_update_backing(screen_width_, screen_height_, guest.bounds,
                 guest.visible_content, pixels, host.indices, updated,
@@ -733,10 +829,19 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
       }
     }
     restore_guest_stacking();
+    if (fullscreen_background_ && fullscreen_) {
+      const auto back = windows_.find(fullscreen_window_);
+      if (back != windows_.end() && back->second.window.isVisible &&
+          fullscreen_background_.isVisible) {
+        // AppKit's window list can lag the actual order after re-showing a window.
+        [fullscreen_background_ orderWindow:NSWindowBelow
+                                  relativeTo:back->second.window.windowNumber];
+      }
+    }
     if (any_visible && !file_background_modal_ && !finish_window_transition()) return false;
     if (drag_window_.isVisible) order_drag_window();
     last_windows_.assign(windows.begin(), windows.end());
-    update_host_events();
+    update_host_events(true);
     return true;
   }
 
@@ -1202,9 +1307,8 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
     mouse_button_down_ = false;
     const NSPoint pointer = NSEvent.mouseLocation;
     const NSRect area = host_guest_area();
-    mouse_h_ = (int16_t)std::clamp(
-        (pointer.x - NSMinX(area)) * screen_width_ / area.size.width,
-        0.0, (double)screen_width_ - 1);
+    mouse_h_ = (int16_t)classic_presentation::guest_point(
+        pointer, area, NSMakeSize(screen_width_, screen_height_)).x;
     mouse_v_ = 0;
     ClassicInputEvent input;
     input.available = true;
@@ -1223,6 +1327,7 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
     if (!drag_window_) {
       drag_view_ = [[CocaineClassicIntegratedView alloc]
           initWithFrame:NSMakeRect(0, 0, screen_width_, screen_height_)];
+      drag_view_.interpolation = interpolation_;
       drag_window_ = [[NSWindow alloc]
           initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
                        backing:NSBackingStoreBuffered defer:NO];
@@ -1356,26 +1461,279 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
     }
   }
 
+  // Numbered scales are exact Mac points per guest pixel; only Fit is
+  // constrained by the available screen area.
+  static constexpr int kPixelScaleFit = -1, kPixelScaleLargestWhole = -2,
+                       kPixelScaleViewSize = -3;
+  static constexpr int kMenuPixelScales = 5;
+  static constexpr std::array<std::array<uint16_t, 2>, 17> resolutions{{
+      {640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800},
+      {1280, 960}, {1280, 1024}, {1360, 768}, {1440, 900}, {1600, 1200},
+      {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600},
+      {3840, 2160}}};
+
+  static int initial_pixel_scale() {
+    const char* mode = std::getenv("COCAINE_VIEWER_SCALE");
+    if (mode && !std::strcmp(mode, "fit")) return kPixelScaleFit;
+    if (mode && !std::strcmp(mode, "integer")) return kPixelScaleLargestWhole;
+    if (mode && !std::strcmp(mode, "view")) return kPixelScaleViewSize;
+    if (mode && mode[0] >= '1' && mode[0] <= '9' && !mode[1]) return mode[0] - '0';
+    return 1;
+  }
+
+  static std::array<uint16_t, 2> initial_view_resolution() {
+    unsigned width = 0, height = 0;
+    if (const char* value = std::getenv("COCAINE_CLASSIC_VIEW_SIZE"))
+      std::sscanf(value, "%ux%u", &width, &height);
+    return {(uint16_t)width, (uint16_t)height};
+  }
+
+  static ClassicInterpolation initial_interpolation() {
+    if (const char* value = std::getenv("COCAINE_CLASSIC_INTERPOLATION"))
+      for (size_t index = 0; index < classic_interpolation_names.size(); ++index)
+        if (!std::strcmp(value, classic_interpolation_names[index]))
+          return static_cast<ClassicInterpolation>(index);
+    return ClassicInterpolation::Nearest;
+  }
+
+  bool save_settings(NSDictionary<NSString*, NSString*>* changes) {
+    NSUserDefaults* defaults = [[NSUserDefaults alloc] initWithSuiteName:@"io.github.cocaine.launcher"];
+    if (!defaults || !settings_key_) {
+      std::fprintf(stderr, "cocaine: cannot open per-app Classic settings\n");
+      return false;
+    }
+    if (![defaults synchronize]) {
+      std::fprintf(stderr, "cocaine: cannot refresh per-app Classic settings\n");
+      return false;
+    }
+    NSMutableDictionary* apps = [[defaults dictionaryForKey:@"classicAppSettings"] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary* settings = [@{@"guestResolution": @"", @"viewResolution": @"",
+                                      @"scale": @"1", @"interpolation": @"nearest"} mutableCopy];
+    id saved = apps[settings_key_];
+    if (saved) {
+      if (![saved isKindOfClass:NSDictionary.class]) {
+        std::fprintf(stderr, "cocaine: invalid saved per-app Classic settings\n");
+        return false;
+      }
+      [settings addEntriesFromDictionary:saved];
+    }
+    [settings addEntriesFromDictionary:changes];
+    apps[settings_key_] = settings;
+    [defaults setObject:apps forKey:@"classicAppSettings"];
+    if (NSString* resolution = changes[@"guestResolution"]) {
+      NSMutableDictionary* displays = [[defaults dictionaryForKey:@"classicDisplayResolutions"] mutableCopy]
+          ?: [NSMutableDictionary dictionary];
+      displays[settings_key_] = resolution;
+      [defaults setObject:displays forKey:@"classicDisplayResolutions"];
+    }
+    if (![defaults synchronize]) {
+      std::fprintf(stderr, "cocaine: cannot save per-app Classic settings\n");
+      return false;
+    }
+    return true;
+  }
+
+public:
+  static bool validate_options(std::string& error) {
+    const char* scale = std::getenv("COCAINE_VIEWER_SCALE");
+    if (scale && std::strcmp(scale, "actual") && std::strcmp(scale, "integer") &&
+        std::strcmp(scale, "fit") && std::strcmp(scale, "view") &&
+        !(scale[0] >= '1' && scale[0] <= '9' && !scale[1])) {
+      error = "invalid COCAINE_VIEWER_SCALE for integrated Classic presentation";
+      return false;
+    }
+    if (const char* value = std::getenv("COCAINE_CLASSIC_INTERPOLATION")) {
+      if (std::none_of(classic_interpolation_names.begin(), classic_interpolation_names.end(),
+                       [value](const char* name) { return std::strcmp(name, value) == 0; })) {
+        error = "invalid COCAINE_CLASSIC_INTERPOLATION";
+        return false;
+      }
+    }
+    const char* view = std::getenv("COCAINE_CLASSIC_VIEW_SIZE");
+    if (view) {
+      unsigned width = 0, height = 0;
+      char extra = 0;
+      if (std::sscanf(view, "%ux%u%c", &width, &height, &extra) != 2 ||
+          std::none_of(resolutions.begin(), resolutions.end(), [&](const auto& size) {
+            return size[0] == width && size[1] == height;
+          })) {
+        error = "invalid COCAINE_CLASSIC_VIEW_SIZE";
+        return false;
+      }
+    } else if (scale && !std::strcmp(scale, "view")) {
+      error = "View Size Only scaling requires COCAINE_CLASSIC_VIEW_SIZE";
+      return false;
+    }
+    return true;
+  }
+
+  void selectInterpolation(ClassicInterpolation interpolation) {
+    if (interpolation_ == interpolation) return;
+    interpolation_ = interpolation;
+    for (NSMenuItem* item in interpolation_menu_.itemArray)
+      item.state = item.tag == static_cast<NSInteger>(interpolation)
+          ? NSControlStateValueOn : NSControlStateValueOff;
+    for (auto& entry : windows_) {
+      entry.second.view.interpolation = interpolation;
+      [entry.second.view setNeedsDisplay:YES];
+    }
+    drag_view_.interpolation = interpolation;
+    [drag_view_ setNeedsDisplay:YES];
+    save_settings(@{@"interpolation": [NSString stringWithUTF8String:
+        classic_interpolation_names[static_cast<size_t>(interpolation)]]});
+  }
+
+  std::array<uint16_t, 2> restart_resolution() const override {
+    return restart_resolution_;
+  }
+
+  void selectResolution(NSMenuItem* item) {
+    const auto size = resolutions.at(item.tag);
+    if (item.menu == guest_resolution_menu_) {
+      if (size == std::array<uint16_t, 2>{screen_width_, screen_height_}) return;
+      NSAlert* alert = [[NSAlert alloc] init];
+      alert.messageText = @"Restart to change the guest display?";
+      alert.informativeText = @"The game will restart at the selected resolution. Unsaved progress will be lost.";
+      [alert addButtonWithTitle:@"Restart"];
+      [alert addButtonWithTitle:@"Cancel"];
+      if ([alert runModal] != NSAlertFirstButtonReturn) return;
+      if (!save_settings(@{@"guestResolution":
+          [NSString stringWithFormat:@"%ux%u", size[0], size[1]]})) return;
+      restart_resolution_ = size;
+      close_requested_ = true;
+    } else {
+      view_resolution_ = size;
+      // A second resolution selection must also reapply the geometry.
+      if (pixel_scale_ == kPixelScaleViewSize) pixel_scale_ = 0;
+      selectPixelScale(kPixelScaleViewSize);
+    }
+  }
+
+  void selectPixelScale(int mode) {
+    if (mode == pixel_scale_) return;
+    pixel_scale_ = mode;
+    for (NSMenuItem* item in pixel_scale_menu_.itemArray)
+      item.state = item.tag == mode ? NSControlStateValueOn : NSControlStateValueOff;
+    fit_item_.state = mode == kPixelScaleFit ? NSControlStateValueOn : NSControlStateValueOff;
+    for (NSMenuItem* item in view_resolution_menu_.itemArray)
+      item.state = mode == kPixelScaleViewSize && resolutions[item.tag] == view_resolution_
+          ? NSControlStateValueOn : NSControlStateValueOff;
+    const NSRect area = host_guest_area();
+    const CGFloat scale = area.size.width / std::max<uint16_t>(1, screen_width_);
+    applying_guest_geometry_ = true;
+    for (auto& entry : windows_) {
+      GuestWindow& host = entry.second;
+      host.window.contentMinSize = NSMakeSize(scale, scale);
+      host.window.contentMaxSize = NSMakeSize(screen_width_ * scale, screen_height_ * scale);
+      [host.window setFrame:native_frame(presented_bounds(host.bounds, host.hidden_top),
+                                         host.window.styleMask, area, screen_height_,
+                                         host.framed) display:YES];
+      if (host.framed) {
+        host.frame_view.frameWidth = scale;
+        host.view.frame = NSInsetRect(host.frame_view.bounds, scale, scale);
+        [host.frame_view setNeedsDisplay:YES];
+      }
+    }
+    applying_guest_geometry_ = false;
+    NSString* scale_value = mode == kPixelScaleFit ? @"fit" :
+                      mode == kPixelScaleLargestWhole ? @"integer" :
+                      mode == kPixelScaleViewSize ? @"view" :
+                      [NSString stringWithFormat:@"%d", mode];
+    if (mode == kPixelScaleViewSize) {
+      save_settings(@{@"scale": scale_value, @"viewResolution":
+          [NSString stringWithFormat:@"%ux%u", view_resolution_[0], view_resolution_[1]]});
+    } else {
+      save_settings(@{@"scale": scale_value});
+    }
+  }
+
+private:
+  bool update_fullscreen(uint32_t window, int16_t menu_rows) {
+    if (!window) {
+      if (fullscreen_) {
+        [fullscreen_background_ orderOut:nil];
+        application_.presentationOptions = saved_presentation_options_;
+      }
+      fullscreen_ = false;
+      fullscreen_window_ = 0;
+      fullscreen_menu_rows_ = 0;
+      return true;
+    }
+    NSScreen* screen = NSScreen.mainScreen;
+    if (!screen) {
+      std::fprintf(stderr, "cocaine: no host screen for Classic fullscreen presentation\n");
+      return false;
+    }
+    if (!fullscreen_background_) {
+      fullscreen_background_ = [[CocaineClassicIntegratedWindow alloc]
+          initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
+                      backing:NSBackingStoreBuffered defer:NO];
+      if (!fullscreen_background_) {
+        std::fprintf(stderr, "cocaine: cannot create Classic fullscreen background\n");
+        return false;
+      }
+      fullscreen_background_.releasedWhenClosed = NO;
+      fullscreen_background_.identifier = @"cocaine-classic-fullscreen-background";
+      fullscreen_background_.auxiliary = YES;
+      fullscreen_background_.contentView = [[CocaineClassicFullscreenBackdrop alloc]
+          initWithFrame:fullscreen_background_.contentView.bounds];
+      ((CocaineClassicFullscreenBackdrop*)fullscreen_background_.contentView).guestCursor =
+          cursor_visible_ ? (shape_cursor_ ?: NSCursor.arrowCursor) : hidden_cursor_;
+      fullscreen_background_.ignoresMouseEvents = NO;
+      fullscreen_background_.hidesOnDeactivate = YES;
+      fullscreen_background_.backgroundColor = NSColor.blackColor;
+    }
+    const bool entering_fullscreen = !fullscreen_;
+    if (entering_fullscreen) saved_presentation_options_ = application_.presentationOptions;
+    fullscreen_ = true;
+    fullscreen_window_ = window;
+    fullscreen_menu_rows_ = menu_rows;
+    const NSApplicationPresentationOptions options =
+        classic_presentation::fullscreen_options(saved_presentation_options_, !menu_rows);
+    if (application_.presentationOptions != options) application_.presentationOptions = options;
+    [fullscreen_background_ setFrame:screen.frame display:NO];
+    if (application_.isActive && !fullscreen_background_.isVisible)
+      [fullscreen_background_ orderFront:nil];
+    if (entering_fullscreen)
+      [(CocaineClassicFullscreenBackdrop*)fullscreen_background_.contentView refreshCursor];
+    return true;
+  }
+
   NSRect host_guest_area() const {
     NSScreen* screen = NSScreen.mainScreen;
+    if (fullscreen_ && screen) {
+      classic_presentation::Fit fit;
+      if (!classic_presentation::fullscreen_fit(
+              NSMakeRect(0, 0, screen_width_, screen_height_), screen.frame,
+              fullscreen_menu_rows_,
+              fullscreen_menu_rows_ ? NSStatusBar.systemStatusBar.thickness : 0,
+              false, fit)) return NSZeroRect;
+      return fit.desktop;
+    }
     const NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
-    const CGFloat scale = std::min<CGFloat>(1.0, std::min(
-        visible.size.width / std::max<uint16_t>(1, screen_width_),
-        visible.size.height / std::max<uint16_t>(1, screen_height_)));
+    const CGFloat fit = classic_presentation::fit_scale(
+        NSMakeSize(std::max<uint16_t>(1, screen_width_), std::max<uint16_t>(1, screen_height_)),
+        visible.size);
+    const CGFloat backing = screen ? screen.backingScaleFactor : 1;
+    CGFloat scale = pixel_scale_;
+    if (pixel_scale_ == kPixelScaleFit) scale = fit;
+    else if (pixel_scale_ == kPixelScaleLargestWhole)
+      scale = fit * backing >= 1 ? std::floor(fit * backing) / backing : fit;
+    else if (pixel_scale_ == kPixelScaleViewSize)
+      scale = std::min((CGFloat)view_resolution_[0] / screen_width_,
+                       (CGFloat)view_resolution_[1] / screen_height_);
     const CGFloat width = screen_width_ * scale;
     const CGFloat height = screen_height_ * scale;
-    return NSMakeRect(NSMinX(visible) + (visible.size.width - width) / 2,
-                      NSMinY(visible) + (visible.size.height - height) / 2, width, height);
+    return classic_presentation::centered(NSMakeSize(width, height), visible);
   }
 
   NSRect native_frame(const std::array<int16_t, 4>& shown, NSWindowStyleMask style, NSRect area,
                       uint16_t screen_height, bool framed = false) const {
     const CGFloat scale = area.size.width / screen_width_;
-    const CGFloat width = (shown[3] - shown[1]) * scale;
-    const CGFloat height = (shown[2] - shown[0]) * scale;
-    const NSRect content = NSMakeRect(
-        area.origin.x + shown[1] * scale,
-        area.origin.y + (screen_height - shown[2]) * scale, width, height);
+    const NSRect content = classic_presentation::present_rect(
+        NSMakeRect(shown[1], screen_height - shown[2],
+                   shown[3] - shown[1], shown[2] - shown[0]), scale, area.origin);
     return [NSWindow frameRectForContentRect:
         framed ? NSInsetRect(content, -scale, -scale) : content styleMask:style];
   }
@@ -1399,13 +1757,13 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
     NSRect content = [NSWindow contentRectForFrameRect:window.frame
                                           styleMask:window.styleMask];
     if (framed) content = NSInsetRect(content, scale, scale);
-    int32_t width = (int32_t)std::lround(content.size.width / scale);
-    int32_t height = (int32_t)std::lround(content.size.height / scale);
+    const NSRect guest_content = classic_presentation::unpresent_rect(content, scale, area.origin);
+    int32_t width = (int32_t)std::lround(guest_content.size.width);
+    int32_t height = (int32_t)std::lround(guest_content.size.height);
     width = std::clamp<int32_t>(width, 1, screen_width_);
     height = std::clamp<int32_t>(height, 1, screen_height_);
-    int32_t left = (int32_t)std::lround((content.origin.x - area.origin.x) / scale);
-    int32_t top = screen_height_ - (int32_t)std::lround(
-        (content.origin.y - area.origin.y) / scale) - height;
+    int32_t left = (int32_t)std::lround(guest_content.origin.x);
+    int32_t top = screen_height_ - (int32_t)std::lround(guest_content.origin.y) - height;
     left = std::clamp<int32_t>(left, 0, screen_width_ - width);
     top = std::clamp<int32_t>(top, 0, screen_height_ - height);
     bounds = {(int16_t)top, (int16_t)left, (int16_t)(top + height),
@@ -1430,6 +1788,9 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
 
   bool sync_menu(std::span<const ClassicIntegratedMenu> menus) {
     const NSMenu* current = application_.mainMenu;
+    for (NSMenuItem* item in guest_resolution_menu_.itemArray)
+      item.state = resolutions[item.tag] == std::array<uint16_t, 2>{screen_width_, screen_height_}
+          ? NSControlStateValueOn : NSControlStateValueOff;
     if (menus_equal(menus, last_menus_) && current == native_menu_) return true;
     NSMenu* root = old_menu_ ? [old_menu_ copy] : [[NSMenu alloc] initWithTitle:@""];
     while (root.numberOfItems > 1) [root removeItemAtIndex:1];
@@ -1512,6 +1873,83 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
       application.submenu = application_menu;
       [root insertItem:application atIndex:0];
     }
+    // The game's menu gets the pixel scale choices above Quit.
+    NSMenu* game_menu = root.itemArray.firstObject.submenu;
+    NSInteger quit_index = [game_menu indexOfItemWithTitle:
+        [@"Quit " stringByAppendingString:application_name_]];
+    NSInteger at = quit_index >= 0 ? quit_index : game_menu.numberOfItems;
+    [game_menu insertItem:[NSMenuItem separatorItem] atIndex:at++];
+    NSMenu* resolution_menu = [[NSMenu alloc] initWithTitle:@"Resolution"];
+    guest_resolution_menu_ = [[NSMenu alloc] initWithTitle:@"Guest Display (Restart Game)"];
+    view_resolution_menu_ = [[NSMenu alloc] initWithTitle:@"View Size Only"];
+    for (NSMenu* menu in @[guest_resolution_menu_, view_resolution_menu_]) {
+      for (size_t index = 0; index < resolutions.size(); ++index) {
+        const auto size = resolutions[index];
+        NSMenuItem* choice = [[NSMenuItem alloc]
+            initWithTitle:[NSString stringWithFormat:@"%dx%d", size[0], size[1]]
+                   action:@selector(selectResolution:) keyEquivalent:@""];
+        choice.target = target_;
+        choice.tag = index;
+        const bool selected = menu == guest_resolution_menu_
+            ? size == std::array<uint16_t, 2>{screen_width_, screen_height_}
+            : pixel_scale_ == kPixelScaleViewSize && size == view_resolution_;
+        choice.state = selected ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:choice];
+      }
+      NSMenuItem* title = [[NSMenuItem alloc] initWithTitle:menu.title
+                                                  action:nil keyEquivalent:@""];
+      title.submenu = menu;
+      [resolution_menu addItem:title];
+    }
+    NSMenuItem* resolution_item = [[NSMenuItem alloc] initWithTitle:@"Resolution"
+                                                           action:nil keyEquivalent:@""];
+    resolution_item.submenu = resolution_menu;
+    [game_menu insertItem:resolution_item atIndex:at++];
+    pixel_scale_menu_ = [[NSMenu alloc] initWithTitle:@"Integer Scaling"];
+    const auto add_scale = [&](NSString* title, int tag) {
+      NSMenuItem* choice = [[NSMenuItem alloc] initWithTitle:title
+                                                      action:@selector(selectPixelScale:)
+                                               keyEquivalent:@""];
+      choice.target = target_;
+      choice.tag = tag;
+      choice.state = tag == pixel_scale_ ? NSControlStateValueOn : NSControlStateValueOff;
+      [pixel_scale_menu_ addItem:choice];
+    };
+    for (int n = 1; n <= kMenuPixelScales; ++n)
+      add_scale([NSString stringWithFormat:@"%dx", n], n);
+    NSMenuItem* scale_item = [[NSMenuItem alloc] initWithTitle:@"Integer Scaling"
+                                                        action:nil keyEquivalent:@""];
+    scale_item.submenu = pixel_scale_menu_;
+    [game_menu insertItem:scale_item atIndex:at++];
+    fit_item_ = [[NSMenuItem alloc] initWithTitle:@"Fit"
+                                         action:@selector(selectPixelScale:) keyEquivalent:@""];
+    fit_item_.target = target_;
+    fit_item_.tag = kPixelScaleFit;
+    fit_item_.state = pixel_scale_ == kPixelScaleFit ? NSControlStateValueOn : NSControlStateValueOff;
+    [game_menu insertItem:fit_item_ atIndex:at++];
+    interpolation_menu_ = [[NSMenu alloc] initWithTitle:@"Interpolation"];
+    const struct { NSString* title; ClassicInterpolation value; } interpolations[] = {
+        {@"Nearest Neighbor", ClassicInterpolation::Nearest},
+        {@"Bilinear", ClassicInterpolation::Bilinear},
+        {@"Bicubic (Catmull-Rom)", ClassicInterpolation::CatmullRom},
+        {@"Mitchell-Netravali", ClassicInterpolation::Mitchell},
+        {@"Cubic B-Spline", ClassicInterpolation::BSpline},
+        {@"Lanczos", ClassicInterpolation::Lanczos}};
+    for (const auto& interpolation : interpolations) {
+      NSMenuItem* choice = [[NSMenuItem alloc] initWithTitle:interpolation.title
+                                                    action:@selector(selectInterpolation:)
+                                             keyEquivalent:@""];
+      choice.target = target_;
+      choice.tag = static_cast<NSInteger>(interpolation.value);
+      choice.state = interpolation.value == interpolation_ ? NSControlStateValueOn
+                                                           : NSControlStateValueOff;
+      [interpolation_menu_ addItem:choice];
+    }
+    NSMenuItem* interpolation_item = [[NSMenuItem alloc] initWithTitle:@"Interpolation"
+                                                              action:nil keyEquivalent:@""];
+    interpolation_item.submenu = interpolation_menu_;
+    [game_menu insertItem:interpolation_item atIndex:at++];
+    if (quit_index >= 0) [game_menu insertItem:[NSMenuItem separatorItem] atIndex:at];
     native_menu_ = root;
     application_.mainMenu = root;
     last_menus_.assign(menus.begin(), menus.end());
@@ -1549,7 +1987,10 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
     return true;
   }
 
-  void update_host_events() {
+  void update_host_events(bool force = false) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now < next_event_pump_) return;
+    next_event_pump_ = now + std::chrono::milliseconds(1);
     @autoreleasepool {
       NSEvent* event;
       while ((event = [application_ nextEventMatchingMask:NSEventMaskAny
@@ -1620,14 +2061,27 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
   __strong CocaineClassicIntegratedTarget* target_ = nil;
   __strong NSTimer* idle_timer_ = nil;
   __strong NSWindow* drag_window_ = nil;
+  __strong CocaineClassicIntegratedWindow* fullscreen_background_ = nil;
   __strong CocaineClassicIntegratedView* drag_view_ = nil;
+  NSRect guest_area_ = NSZeroRect;
   std::map<uint32_t, GuestWindow> windows_;
+  std::chrono::steady_clock::time_point next_event_pump_{};
   std::vector<FileBackground> file_background_;
   std::vector<__strong NSWindow*> file_background_windows_;
   std::map<uint32_t, std::array<int16_t, 4>> pending_geometry_;
   std::vector<uint32_t> window_order_;
   std::vector<ClassicIntegratedWindow> last_windows_;
   std::vector<ClassicIntegratedMenu> last_menus_;
+  int pixel_scale_ = initial_pixel_scale();
+  NSMenu* pixel_scale_menu_ = nil;
+  NSMenu* guest_resolution_menu_ = nil;
+  NSMenu* view_resolution_menu_ = nil;
+  NSMenuItem* fit_item_ = nil;
+  NSMenu* interpolation_menu_ = nil;
+  ClassicInterpolation interpolation_ = initial_interpolation();
+  std::array<uint16_t, 2> view_resolution_ = initial_view_resolution();
+  NSString* settings_key_ = nil;
+  std::array<uint16_t, 2> restart_resolution_{};
   std::deque<ClassicInputEvent> events_;
   std::array<bool, 128> pressed_keys_{};
   std::function<void()> idle_callback_;
@@ -1636,6 +2090,10 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
   uint16_t current_modifiers_ = 0;
   uint32_t menu_selection_ = 0;
   NSApplicationActivationPolicy old_activation_policy_ = NSApplicationActivationPolicyRegular;
+  NSApplicationPresentationOptions saved_presentation_options_ = NSApplicationPresentationDefault;
+  uint32_t fullscreen_window_ = 0;
+  int16_t fullscreen_menu_rows_ = 0;
+  bool fullscreen_ = false;
   bool menu_selection_available_ = false;
   bool close_requested_ = false;
   bool guest_disposing_ = false;
@@ -1654,7 +2112,76 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
 - (BOOL)canBecomeMainWindow { return !self.auxiliary; }
 @end
 
+@implementation CocaineClassicFullscreenBackdrop
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (self.cursorTracking) [self removeTrackingArea:self.cursorTracking];
+  self.cursorTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+      options:NSTrackingInVisibleRect | NSTrackingActiveInActiveApp |
+          NSTrackingCursorUpdate | NSTrackingMouseEnteredAndExited
+      owner:self userInfo:nil];
+  [self addTrackingArea:self.cursorTracking];
+}
+- (void)resetCursorRects {
+  if (self.guestCursor) [self addCursorRect:self.bounds cursor:self.guestCursor];
+}
+- (void)refreshCursor {
+  const NSPoint point = NSEvent.mouseLocation;
+  if (NSApp.isActive && self.window.isVisible &&
+      [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] == self.window.windowNumber)
+    [self.guestCursor set];
+}
+- (void)cursorUpdate:(NSEvent*)event { [self.guestCursor set]; }
+- (void)mouseEntered:(NSEvent*)event { [self.guestCursor set]; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+- (void)mouseDown:(NSEvent*)event { [NSApp preventWindowOrdering]; }
+- (void)rightMouseDown:(NSEvent*)event { [NSApp preventWindowOrdering]; }
+- (void)otherMouseDown:(NSEvent*)event { [NSApp preventWindowOrdering]; }
+- (void)mouseUp:(NSEvent*)event {}
+- (void)rightMouseUp:(NSEvent*)event {}
+- (void)otherMouseUp:(NSEvent*)event {}
+- (void)mouseDragged:(NSEvent*)event {}
+- (void)rightMouseDragged:(NSEvent*)event {}
+- (void)otherMouseDragged:(NSEvent*)event {}
+@end
+
 @implementation CocaineClassicIntegratedView
+- (instancetype)initWithFrame:(NSRect)frame {
+  auto& renderer = classic_image_renderer();
+  self = [super initWithFrame:frame device:renderer.device];
+  if (self) {
+    self.paused = YES;
+    self.enableSetNeedsDisplay = YES;
+    self.framebufferOnly = NO;
+    self.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+    self.colorspace = renderer.color_space;
+    self.layer.opaque = NO;
+    ((CAMetalLayer*)self.layer).maximumDrawableCount = 2;
+    // Display-refresh backpressure must not block guest sound refills.
+    ((CAMetalLayer*)self.layer).displaySyncEnabled = NO;
+  }
+  return self;
+}
+- (void)presentFrame {
+  if (!self.image || NSIsEmptyRect(self.bounds)) return;
+  id<CAMetalDrawable> drawable = self.currentDrawable;
+  if (!drawable) {
+    std::fprintf(stderr, "cocaine: cannot acquire Classic presentation drawable\n");
+    return;
+  }
+  id<MTLCommandBuffer> buffer = [classic_image_renderer().queue commandBuffer];
+  if (!buffer || ![self renderToTexture:drawable.texture commandBuffer:buffer]) {
+    std::fprintf(stderr, "cocaine: cannot submit Classic presentation frame\n");
+    return;
+  }
+  [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    if (completed.error)
+      std::fprintf(stderr, "cocaine: Classic GPU presentation failed: %s\n",
+                   completed.error.localizedDescription.UTF8String);
+  }];
+  [buffer presentDrawable:drawable];
+  [buffer commit];
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event {
@@ -1663,14 +2190,76 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
 - (void)resetCursorRects {
   if (self.guestCursor) [self addCursorRect:self.bounds cursor:self.guestCursor];
 }
-- (void)drawRect:(NSRect)dirtyRect {
-  [super drawRect:dirtyRect];
-  if (self.image) {
-    NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
-    [self.image drawInRect:self.bounds fromRect:NSZeroRect
-                 operation:NSCompositingOperationCopy fraction:1
-           respectFlipped:YES hints:nil];
+- (CIImage*)filteredImageForSize:(NSSize)size {
+  if (!std::isfinite(size.width) || !std::isfinite(size.height) ||
+      size.width < 1 || size.height < 1) {
+    std::fprintf(stderr, "cocaine: invalid Classic interpolation dimensions\n");
+    return nil;
   }
+  if (resampled_source_ == self.image && NSEqualSizes(size, resampled_size_) &&
+      resampled_interpolation_ == self.interpolation)
+    return resampled_image_;
+  CGImageRef source = [self.image CGImageForProposedRect:nullptr context:nil hints:nil];
+  if (!source) {
+    std::fprintf(stderr, "cocaine: cannot read Classic image for interpolation\n");
+    return nil;
+  }
+  const size_t width = CGImageGetWidth(source), height = CGImageGetHeight(source);
+  const CGFloat sx = size.width / width, sy = size.height / height;
+  CIImage* input = [[CIImage imageWithCGImage:source] imageByClampingToExtent];
+  CIImage* image = nil;
+  if (self.interpolation == ClassicInterpolation::Nearest ||
+      self.interpolation == ClassicInterpolation::Bilinear) {
+    input = self.interpolation == ClassicInterpolation::Nearest
+        ? [input imageBySamplingNearest] : [input imageBySamplingLinear];
+    image = [input imageByApplyingTransform:CGAffineTransformMakeScale(sx, sy)];
+  } else {
+    const bool lanczos = self.interpolation == ClassicInterpolation::Lanczos;
+    CIFilter* filter = [CIFilter filterWithName:lanczos ? @"CILanczosScaleTransform"
+                                                      : @"CIBicubicScaleTransform"];
+    [filter setValue:input forKey:kCIInputImageKey];
+    [filter setValue:@(sy) forKey:kCIInputScaleKey];
+    [filter setValue:@(sx / sy) forKey:kCIInputAspectRatioKey];
+    if (!lanczos) {
+      const float b = self.interpolation == ClassicInterpolation::BSpline ? 1 :
+                      self.interpolation == ClassicInterpolation::Mitchell ? 1.0f / 3 : 0;
+      const float c = self.interpolation == ClassicInterpolation::CatmullRom ? 0.5f :
+                      self.interpolation == ClassicInterpolation::Mitchell ? 1.0f / 3 : 0;
+      [filter setValue:@(b) forKey:@"inputB"];
+      [filter setValue:@(c) forKey:@"inputC"];
+    }
+    image = filter.outputImage;
+  }
+  if (!image) {
+    std::fprintf(stderr, "cocaine: cannot create interpolated Classic image\n");
+    return nil;
+  }
+  image = [image imageByCroppingToRect:CGRectMake(0, 0, size.width, size.height)];
+  resampled_source_ = self.image;
+  resampled_size_ = size;
+  resampled_interpolation_ = self.interpolation;
+  resampled_image_ = image;
+  return image;
+}
+- (BOOL)renderToTexture:(id<MTLTexture>)texture commandBuffer:(id<MTLCommandBuffer>)buffer {
+  CIImage* image = [self filteredImageForSize:NSMakeSize(texture.width, texture.height)];
+  if (!image) return NO;
+  CIRenderDestination* destination = [[CIRenderDestination alloc]
+      initWithMTLTexture:texture commandBuffer:buffer];
+  destination.flipped = YES;
+  destination.alphaMode = CIRenderDestinationAlphaPremultiplied;
+  destination.colorSpace = classic_image_renderer().color_space;
+  NSError* error = nil;
+  if (![classic_image_renderer().context startTaskToRender:image
+      toDestination:destination error:&error]) {
+    std::fprintf(stderr, "cocaine: cannot encode Classic presentation image: %s\n",
+                 error.localizedDescription.UTF8String);
+    return NO;
+  }
+  return YES;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+  [self presentFrame];
 }
 - (void)mouseDown:(NSEvent*)event {
   [self.window makeFirstResponder:self];
@@ -1711,6 +2300,15 @@ class ClassicIntegratedPresentationImpl final : public ClassicIntegratedPresenta
 - (void)selectMenuItem:(NSMenuItem*)item {
   if (self.owner) self.owner->selectMenuItem((uint32_t)item.tag);
 }
+- (void)selectPixelScale:(NSMenuItem*)item {
+  if (self.owner) self.owner->selectPixelScale((int)item.tag);
+}
+- (void)selectResolution:(NSMenuItem*)item {
+  if (self.owner) self.owner->selectResolution(item);
+}
+- (void)selectInterpolation:(NSMenuItem*)item {
+  if (self.owner) self.owner->selectInterpolation(static_cast<ClassicInterpolation>(item.tag));
+}
 - (void)idleTick:(NSTimer*)timer {
   (void)timer;
   if (self.owner) self.owner->idleTick();
@@ -1739,6 +2337,7 @@ std::unique_ptr<ClassicIntegratedPresentation> create_classic_integrated_present
     error = "integrated Classic presentation must be created on the macOS main thread";
     return nullptr;
   }
+  if (!ClassicIntegratedPresentationImpl::validate_options(error)) return nullptr;
   NSString* path = [[NSFileManager defaultManager]
       stringWithFileSystemRepresentation:application_path.c_str()
                                   length:application_path.size()];

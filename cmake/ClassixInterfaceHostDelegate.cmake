@@ -130,8 +130,12 @@
     classix_replace( "-(BOOL)wantsDefaultClipping"
       "-(IOSurfaceRef)classixSurface { return surface; }\n\n-(BOOL)wantsDefaultClipping"
       classix_head_surface_view_text "${classix_head_surface_view_text}")
-    file(WRITE "${classix_head_surface_view}" "${classix_head_surface_view_text}")
   endif()
+  classix_replace(
+    "\tsize_t width = (size_t)bounds.size.width;\n\tsize_t height = (size_t)bounds.size.height;\n\tsurfaceContext = CGBitmapContextCreate(buffer, width, height, 8, width * 4, rgb, kCGImageAlphaNoneSkipFirst);"
+    "\tsize_t width = IOSurfaceGetWidth(surface);\n\tsize_t height = IOSurfaceGetHeight(surface);\n\tsurfaceContext = CGBitmapContextCreate(buffer, width, height, 8, IOSurfaceGetBytesPerRow(surface), rgb, kCGImageAlphaNoneSkipFirst);"
+    classix_head_surface_view_text "${classix_head_surface_view_text}")
+  file(WRITE "${classix_head_surface_view}" "${classix_head_surface_view_text}")
   file(READ "${classix_head_window_delegate}" classix_head_window_delegate_text)
   if(NOT classix_head_window_delegate_text MATCHES "ClassixScreenSurface.h")
     classix_replace( "#include \"ClassixWindowFrame.h\""
@@ -205,6 +209,10 @@
       classix_head_window_delegate_text "${classix_head_window_delegate_text}")
     file(WRITE "${classix_head_window_delegate}" "${classix_head_window_delegate_text}")
   endif()
+  string(REPLACE
+    "ClassixScreenDirtyForWindow(ClassixContentRect(window), desktop, dirty)"
+    "ClassixScreenDirtyForWindow(ClassixUnpresentRect(ClassixContentRect(window)), desktop, dirty)"
+    classix_head_window_delegate_text "${classix_head_window_delegate_text}")
   classix_replace(
     [=[-(BOOL)refreshScreenPorts
 {
@@ -221,7 +229,7 @@
 	if (!window || !surface)
 		return NO;
 	const NSRect desktop = ClassixDesktopBounds();
-	const CGRect screenDirty = ClassixScreenDirtyForWindow(ClassixContentRect(window), desktop, dirty);
+	const CGRect screenDirty = ClassixScreenDirtyForWindow(ClassixUnpresentRect(ClassixContentRect(window)), desktop, dirty);
 	return ClassixCompositeSurface(windows, surface, desktop, screenDirty, false);
 }]=]
     classix_head_window_delegate_text "${classix_head_window_delegate_text}")
@@ -234,8 +242,44 @@
     classix_replace( "-(void)setDirtyRect:(CGRect)rect inWindow:(uint32_t)key;"
       "-(void)setDirtyRect:(CGRect)rect inWindow:(uint32_t)key;\n-(BOOL)registerScreenPort:(uint32_t)key surface:(IOSurfaceRef)surface;\n-(BOOL)isScreenPort:(uint32_t)key;\n-(BOOL)prepareScreenPort:(uint32_t)key;\n-(BOOL)publishScreenPort:(uint32_t)key dirty:(CGRect)dirty;\n-(BOOL)refreshScreenPorts;\n-(void)unregisterScreenPort:(uint32_t)key;"
       classix_head_window_delegate_header_text "${classix_head_window_delegate_header_text}")
-    file(WRITE "${classix_head_window_delegate_header}" "${classix_head_window_delegate_header_text}")
   endif()
+  if(NOT classix_head_window_delegate_header_text MATCHES "replaceScreenPortsSurface:")
+    classix_replace(
+      "-(void)unregisterScreenPort:(uint32_t)key;"
+      "-(void)unregisterScreenPort:(uint32_t)key;\n-(BOOL)replaceScreenPortsSurface:(IOSurfaceRef)surface;"
+      classix_head_window_delegate_header_text "${classix_head_window_delegate_header_text}")
+  endif()
+  file(READ "${classix_head_window_delegate}" classix_head_window_delegate_text)
+  if(NOT classix_head_window_delegate_text MATCHES "replaceScreenPortsSurface:")
+      classix_replace(
+        "-(void)unregisterScreenPort:(uint32_t)key\n{"
+        [=[-(BOOL)replaceScreenPortsSurface:(IOSurfaceRef)surface
+{
+	if (!surface) return NO;
+	NSDictionary* previous = [screenPorts copy];
+	for (NSNumber* key in previous) {
+		CFRetain(surface);
+		screenPorts[key] = [NSValue valueWithPointer:surface];
+	}
+	BOOL success = screenPorts.count == 0 ||
+		[self prepareScreenPort:[screenPorts.allKeys.firstObject unsignedIntValue]];
+	if (!success) {
+		for (NSNumber* key in previous) {
+			CFRelease((IOSurfaceRef)[screenPorts[key] pointerValue]);
+			screenPorts[key] = previous[key];
+		}
+		return NO;
+	}
+	for (NSValue* value in previous.allValues)
+		CFRelease((IOSurfaceRef)value.pointerValue);
+	return YES;
+}
+
+-(void)unregisterScreenPort:(uint32_t)key
+{]=]
+        classix_head_window_delegate_text "${classix_head_window_delegate_text}")
+  endif()
+  file(WRITE "${classix_head_window_delegate}" "${classix_head_window_delegate_text}")
   classix_replace( "-(BOOL)refreshScreenPorts;"
     "-(BOOL)refreshScreenPorts:(CGRect)dirty inWindow:(uint32_t)key;"
     classix_head_window_delegate_header_text "${classix_head_window_delegate_header_text}")

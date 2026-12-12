@@ -29,6 +29,7 @@
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_window_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_scrollbar.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_cport.cpp
+    ${CMAKE_SOURCE_DIR}/src/kernel/classix_display.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_cicon.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_pixpat.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_pixpat_resource.cpp

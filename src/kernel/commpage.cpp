@@ -70,16 +70,23 @@ class ClassicDoublePlayback final : public ClassicDoubleBufferPlayback {
   }
   bool start() override { return classic_sound::start_double_buffer_playback(playback_); }
   bool take_completed(unsigned& index, bool& last) override {
-    return playback_->take_completed(index, last);
+    if (!playback_->take_completed(index, last)) return false;
+    if (++completed_buffers_ % 64 == 0 || last)
+      classic_sound::report_double_buffer_timing(playback_);
+    return true;
   }
   bool busy() const override { return playback_->busy(); }
-  void stop() override { playback_->stop(); }
+  void stop() override {
+    classic_sound::report_double_buffer_timing(playback_);
+    playback_->stop();
+  }
   void set_gain(float left, float right) override { playback_->set_gain(left, right); }
 
  private:
   std::shared_ptr<classic_sound::DoubleBufferPlayback> playback_;
   double rate_;
   unsigned diagnostic_buffers_ = 0;
+  unsigned completed_buffers_ = 0;
   bool reported_signal_ = false;
 };
 #endif
@@ -368,6 +375,17 @@ void Process::host_call(Thread& t, u32 id) {
                                 sound_output, launch->integrated, manager_output, double_output);
     classic_sound::clear_soundbase();
     if (!quickdraw.finish()) status = 126;
+    if (launch->integrated) {
+      const auto resolution = launch->integrated->restart_resolution();
+      if (resolution[0] && resolution[1]) {
+        // Leopard's exit syscall ends the host directly, without returning to main.
+        std::fprintf(stderr, "COCAINE_CLASSIC_RESTART=%ux%u\n", resolution[0], resolution[1]);
+        std::fprintf(stderr, "cocaine: restarting with a %ux%u guest display\n",
+                     resolution[0], resolution[1]);
+        std::fflush(stderr);
+        status = 75;
+      }
+    }
     t.ppc.gpr[3] = (u32)status;
     return;
   }

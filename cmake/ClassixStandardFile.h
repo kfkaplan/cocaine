@@ -1,6 +1,7 @@
 #pragma once
 
 #import <AppKit/AppKit.h>
+#include "ClassixPresentation.h"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -111,11 +112,7 @@ static int32_t ClassixShowStandardFile(uint32_t point, const std::string& prompt
   const int16_t h = static_cast<int16_t>(point);
   const int16_t v = static_cast<int16_t>(point >> 16);
   if (point != UINT32_MAX && point != 0) {
-    [panel setFrameTopLeftPoint:NSMakePoint(
-        std::max(NSMinX(desktop), std::min(NSMinX(desktop) + h,
-            std::max(NSMinX(desktop), NSMaxX(desktop) - NSWidth(panel.frame)))),
-        std::min(NSMaxY(desktop), std::max(NSMaxY(desktop) - v,
-            std::min(NSMaxY(desktop), NSMinY(desktop) + NSHeight(panel.frame)))))];
+    [panel setFrameTopLeftPoint:ClassixPanelTopLeft(desktop, panel.frame.size, NSMakePoint(h, v))];
   }
   int32_t result = 0;
   @try {

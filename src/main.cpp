@@ -360,9 +360,10 @@ int main(int argc, char** argv) {
               return 126;
             }
             classic_launch.integrated = integrated_presentation.get();
-            if (setenv("COCAINE_NO_VIEWER", "1", 1) != 0) {
+            if (setenv("COCAINE_NO_VIEWER", "1", 1) != 0 ||
+                setenv("COCAINE_CLASSIC_PRESENT", "0", 1) != 0) {
               close(fd);
-              std::fprintf(stderr, "cocaine: cannot suppress the Classic desktop viewer: %s\n",
+              std::fprintf(stderr, "cocaine: cannot suppress Classic desktop presentation: %s\n",
                            std::strerror(errno));
               return 126;
             }

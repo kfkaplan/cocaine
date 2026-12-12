@@ -107,6 +107,7 @@ void install_classix_fault_handlers() {
 
 class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
  public:
+  using DisplayLookup = SymbolType (*)(const char*, void**);
   LoadedInterfaceLibrary(const std::string& path, const std::string& sysroot,
                          CFM::FragmentManager& fragments) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(
@@ -120,6 +121,7 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
     try {
       OnLoad = load_function<OnLoadFunction>(CFSTR("LibraryLoad"));
       Lookup = load_function<LookupFunction>(CFSTR("LibraryLookup"));
+      display_lookup_ = load_function<DisplayLookup>(CFSTR("classix_display_library_lookup"));
       OnUnload = load_function<OnUnloadFunction>(CFSTR("LibraryUnload"));
       BeforeCall = load_function<ExportedFunction>(CFSTR("classix_before_native_call"));
       auto configure_color = load_function<void (*)(const char*, const char*)>(
@@ -158,6 +160,8 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
     }
   }
 
+  DisplayLookup display_lookup() const { return display_lookup_; }
+
  private:
   template <typename T>
   T load_function(CFStringRef name) {
@@ -174,6 +178,7 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
   }
 
   CFBundleRef bundle_ = nullptr;
+  DisplayLookup display_lookup_ = nullptr;
 };
 
 class LoadedMathLibrary final : public ClassixCore::NativeLibrary {
@@ -295,6 +300,34 @@ class LoadedPrivateInterfaceLibrary final : public ClassixCore::NativeLibrary {
   static inline void* source_globals_ = nullptr;
 };
 
+class LoadedDisplayLibrary final : public ClassixCore::NativeLibrary {
+ public:
+  LoadedDisplayLibrary(void* interface_globals, LoadedInterfaceLibrary::DisplayLookup lookup)
+      : globals_(interface_globals) {
+    display_lookup_ = lookup;
+    Name = "DisplayLib";
+    Path = "DisplayLib (Classix)";
+    OnLoad = [](Common::Allocator*, OSEnvironment::Managers*) -> void* {
+      return pending_globals_;
+    };
+    Lookup = [](void*, const char* name, void** result) {
+      return display_lookup_(name, result);
+    };
+    OnUnload = [](void*) {};
+    static const char* code[] = {"DMNewDisplayModeList", "DMDisposeList",
+                                 "DMGetIndexedDisplayModeFromList", "DMGetDisplayMode", nullptr};
+    static const char* data[] = {nullptr};
+    CodeSymbols = code;
+    DataSymbols = data;
+  }
+  void prepare() const { pending_globals_ = globals_; }
+
+ private:
+  void* globals_;
+  static inline thread_local void* pending_globals_ = nullptr;
+  static inline LoadedInterfaceLibrary::DisplayLookup display_lookup_ = nullptr;
+};
+
 class SysrootPefResolver final : public CFM::LibraryResolver {
  public:
   // Libraries beside the application (Warcraft II's Storm, for example) are
@@ -358,6 +391,23 @@ class SysrootPefResolver final : public CFM::LibraryResolver {
       return result;
     }
 
+    const size_t prefix = name.find(';');
+    const std::string bare_name = prefix == std::string::npos ? name : name.substr(prefix + 1);
+    if (bare_name == "DisplayLib" && find_library(name).empty()) {
+      ResolveLibrary("InterfaceLib");
+      if (!interface_resolver_) return nullptr;
+      if (!display_library_)
+        display_library_ = std::make_unique<LoadedDisplayLibrary>(
+            interface_resolver_->GetGlobals(), interface_library_->display_lookup());
+      display_library_->prepare();
+      auto resolver = std::make_unique<ClassixCore::NativeSymbolResolver>(
+          allocator_, managers_, *display_library_);
+      CFM::SymbolResolver* result = resolver.get();
+      loaded_.push_back(name + " (Classix)");
+      native_resolvers_.push_back(std::move(resolver));
+      return result;
+    }
+
     if (const ClassixStubLibrary* stub = classix_stub_library(name)) {
       // A library beside the application or in the system takes precedence.
       std::string found = find_library(name);
@@ -411,6 +461,7 @@ class SysrootPefResolver final : public CFM::LibraryResolver {
   std::unique_ptr<LoadedStdCLibrary> stdc_library_;
   std::unique_ptr<LoadedThreadsLibrary> threads_library_;
   std::unique_ptr<LoadedPrivateInterfaceLibrary> private_library_;
+  std::unique_ptr<LoadedDisplayLibrary> display_library_;
   std::deque<LoadedStubLibrary> stub_libraries_;
   std::string application_directory_;
   ClassixCore::NativeSymbolResolver* interface_resolver_ = nullptr;

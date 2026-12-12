@@ -96,6 +96,7 @@ struct TextQuickDraw : ClassicQuickDraw {
   bool cursor_visible(bool) override { return true; }
   bool set_cursor(std::span<const uint8_t>) override { return true; }
   bool set_color_cursor(std::span<const uint8_t>, int16_t, int16_t) override { return true; }
+  bool set_fullscreen(bool) override { return true; }
   bool input_event(uint16_t, bool, ClassicInputEvent& event, bool& found) override {
     event = {}; event.available = true; event.modifiers = 0x0080; found = false; return true;
   }

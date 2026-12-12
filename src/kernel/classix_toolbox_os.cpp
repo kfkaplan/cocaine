@@ -4,6 +4,7 @@
 // Power Mac, using Leopard's clock and Classix's own managers underneath.
 
 #include "kernel/classix_toolbox_internal.h"
+#include "kernel/classix_display.h"
 #include "kernel/classix_fragments.h"
 
 #include <algorithm>
@@ -798,8 +799,7 @@ CLASSIX_TOOLBOX(GetIndSymbol) { classix_get_ind_symbol(globals, state); }
 
 // ---- Display Manager ---------------------------------------------------------------
 //
-// One display (ID 1): the main device. No mirroring, no mode switches; the
-// guest's screen is whatever size the viewer shows.
+// One display (ID 1): the main device. Mirroring is unavailable.
 
 namespace {
 constexpr int16_t kDMGenErr = -6220;
@@ -860,11 +860,26 @@ CLASSIX_TOOLBOX(DMGetDisplayMgrA5World) {
 }
 // DMCheckDisplayMode(device, mode, depth, &switchFlags, reserved, &modeOk)
 CLASSIX_TOOLBOX(DMCheckDisplayMode) {
+  if (!valid(globals, state->r6, 4) || !valid(globals, state->r8)) {
+    answer(state, kParamErr);
+    return;
+  }
+  const bool main = state->r3 == call(InterfaceLib_GetMainDevice, globals, state);
   out32(globals, state->r6, 0);
-  write_bool(globals, state->r8, false);
+  write_bool(globals, state->r8,
+             main && classix_display_supports_mode(globals, state->r4, state->r5));
   answer(state, 0);
 }
-CLASSIX_TOOLBOX(DMSetDisplayMode) { answer(state, kDMDriverNotDisplayMgrAwareErr); }
+CLASSIX_TOOLBOX(DMSetDisplayMode) {
+  if (!valid(globals, state->r5, 4) || state->r6 != 0) {
+    answer(state, kParamErr);
+    return;
+  }
+  const int16_t result = classix_display_set_mode(
+      globals, state, state->r3, state->r4, r32(globals, state->r5), state->r5);
+  if (result == 0) w32(globals, state->r5, 0x83);
+  answer(state, result);
+}
 CLASSIX_TOOLBOX(DMSetMainDisplay) { answer(state, 0); }
 CLASSIX_TOOLBOX(DMMoveDisplay) { answer(state, kDMGenErr); }
 CLASSIX_TOOLBOX(DMDrawDesktopRect) { answer(state, 0); }

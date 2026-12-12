@@ -1,6 +1,7 @@
 #include "kernel/classix_allocator.h"
 #include "kernel/classix_window_record.h"
 #include "InterfaceLib.h"
+#include "kernel/classix_menu_visibility.h"
 
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,11 @@ int main(int argc, char** argv)
 	OSEnvironment::NativeThreadManager threads;
 	OSEnvironment::Managers managers(allocator, threads);
 	InterfaceLib::Globals* globals = load(&allocator, &managers);
+	int menuUpdates = 0;
+	bool lastHidden = false;
+	auto publishMenu = [&](bool hidden) { ++menuUpdates; lastHidden = hidden; };
+	classix_update_menu_visibility(globals, publishMenu);
+	if (menuUpdates) return 22;
 	PPCVM::MachineState noWindows{};
 	noWindows.r3 = 0;
 	noWindows.r4 = 0xfffffffe;
@@ -73,6 +79,14 @@ int main(int argc, char** argv)
 	getHeight(globals, &heightState);
 	if (heightState.r3 != 0xfffffffe)
 		return 17;
+	memory.w16(0x0baa, 0);
+	classix_update_menu_visibility(globals, publishMenu);
+	classix_update_menu_visibility(globals, publishMenu);
+	if (menuUpdates != 1 || !lastHidden) return 20;
+	memory.w16(0x0baa, 20);
+	classix_update_menu_visibility(globals, publishMenu);
+	classix_update_menu_visibility(globals, publishMenu);
+	if (menuUpdates != 2 || lastHidden) return 21;
 	InterfaceLib::Rect bounds{};
 	bounds.top = 12;
 	bounds.left = 34;

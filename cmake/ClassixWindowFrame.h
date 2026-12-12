@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "ClassixPresentation.h"
 #include "ClassixWindowStyle.h"
 
 static NSRect ClassixStandardGrowBox(NSRect content)
@@ -134,15 +135,17 @@ static NSRect ClassixContentRect(NSWindow* window)
 {
 	CXILFrameView* frame = ClassixFrameView(window);
 	if (!frame) return [window contentRectForFrameRect:window.frame];
-	return [window convertRectToScreen:frame.guestContent.frame];
+	return [window convertRectToScreen:[frame convertRect:frame.guestContent.frame toView:nil]];
 }
 
 static void ClassixInstallFrame(NSWindow* window, NSRect contentRect, NSView* content,
                                NSEdgeInsets insets, NSBitmapImageRep* bitmap)
 {
-	NSRect outer = NSMakeRect(contentRect.origin.x - insets.left, contentRect.origin.y - insets.bottom,
-		NSWidth(contentRect) + insets.left + insets.right,
-		NSHeight(contentRect) + insets.top + insets.bottom);
+	const CGFloat scale = ClassixPresentationScale();
+	NSRect outer = NSMakeRect(contentRect.origin.x - insets.left * scale,
+		contentRect.origin.y - insets.bottom * scale,
+		NSWidth(contentRect) + (insets.left + insets.right) * scale,
+		NSHeight(contentRect) + (insets.top + insets.bottom) * scale);
 	CXILFrameView* frame = ClassixFrameView(window);
 	if (!frame) {
 		frame = [[CXILFrameView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(outer), NSHeight(outer))];
@@ -159,7 +162,14 @@ static void ClassixInstallFrame(NSWindow* window, NSRect contentRect, NSView* co
 	frame.guestFrame = bitmap;
 	window.opaque = bitmap == nil;
 	window.backgroundColor = bitmap ? NSColor.clearColor : NSColor.windowBackgroundColor;
-	[window setFrame:outer display:NO];
+	const BOOL autoresizes = frame.autoresizesSubviews;
+	frame.autoresizesSubviews = NO;
+	@try {
+		[window setFrame:outer display:NO];
+		[frame setBoundsSize:NSMakeSize(NSWidth(outer) / scale, NSHeight(outer) / scale)];
+	} @finally {
+		frame.autoresizesSubviews = autoresizes;
+	}
 	[frame resizeSubviewsWithOldSize:frame.bounds.size];
 	[frame setNeedsDisplay:YES];
 	if (const char* trace = std::getenv("COCAINE_CLASSIX_TRACE_DRAWING"); trace && *trace && *trace != '0') {

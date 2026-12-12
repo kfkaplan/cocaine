@@ -22,6 +22,12 @@
       "\t\tChooseNativeFile,\n\t\tSetGrowOutline,\n\t};"
       classix_ipc_header_text "${classix_ipc_header_text}")
   endif()
+  if(NOT classix_ipc_header_text MATCHES "SetDesktopMode,")
+    classix_replace(
+      "\t\tSetGrowOutline,\n\t};"
+      "\t\tSetGrowOutline,\n\t\tSetDesktopMode,\n\t};"
+      classix_ipc_header_text "${classix_ipc_header_text}")
+  endif()
   file(WRITE "${classix_ipc_header}" "${classix_ipc_header_text}")
   set(classix_host_application "${classix_SOURCE_DIR}/InterfaceLibHead/CXILApplication.mm")
   file(READ "${classix_host_application}" classix_host_application_text)
@@ -180,6 +186,17 @@
     classix_replace( "\tclassix_release_mixed_mode_state(context);"
       "\tclassix_release_window_pixels(context);\n\tclassix_release_mixed_mode_state(context);"
       classix_interface_lib_text "${classix_interface_lib_text}")
+  endif()
+  if(NOT classix_interface_lib_text MATCHES "classix_release_display_state\\(context\\)")
+    classix_replace( "#include \"InterfaceLib.h\""
+      "#include \"InterfaceLib.h\"\n#include \"kernel/classix_display.h\""
+      classix_interface_lib_text "${classix_interface_lib_text}")
+    classix_replace( "\tclassix_release_window_pixels(context);"
+      "\tclassix_release_window_pixels(context);\n\tclassix_release_display_state(context);"
+      classix_interface_lib_text "${classix_interface_lib_text}")
+    if(NOT classix_interface_lib_text MATCHES "classix_release_display_state\\(context\\)")
+      message(FATAL_ERROR "Could not patch Classix display cleanup")
+    endif()
   endif()
   file(WRITE "${classix_interface_lib_cpp}" "${classix_interface_lib_text}")
   set(classix_interface_gestalt_cpp "${classix_compat_dir}/InterfaceLib/Gestalt.cpp")

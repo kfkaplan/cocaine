@@ -3,6 +3,7 @@
 #include "ClassixScreenCompositor.h"
 #include "ClassixWindowFrame.h"
 #include "ClassixDesktop.h"
+#include "ClassixPresentation.h"
 #import "CXIOSurfaceView.h"
 #import <IOSurface/IOSurface.h>
 #include <cmath>
@@ -42,8 +43,8 @@ static bool ClassixCompositeSurface(NSArray<NSWindow*>* windows, IOSurfaceRef sc
 	std::vector<CXIOSurfaceView*> views;
 	bool valid = true;
 	for (NSWindow* window in windows) {
-		const NSRect frame = window.frame;
-		const NSRect content = ClassixContentRect(window);
+		const NSRect frame = ClassixUnpresentRect(window.frame);
+		const NSRect content = ClassixUnpresentRect(ClassixContentRect(window));
 		auto toRect = [desktop](NSRect rect) {
 			return ClassixScreenRect{
 				static_cast<int>(std::lround(NSMinX(rect) - NSMinX(desktop))),

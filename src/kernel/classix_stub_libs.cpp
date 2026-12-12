@@ -33,7 +33,6 @@ void put32(void* globals, uint32_t address, uint32_t value) {
 
 constexpr uint32_t kNoMovieFound = static_cast<uint32_t>(-2009);
 constexpr uint32_t kBadComponentInstance = 0x80008001u;
-constexpr uint32_t kParamErr = static_cast<uint32_t>(-50);
 
 int32_t quicktime_error = 0;
 
@@ -63,15 +62,6 @@ void qt_zero_rect(void* g, MachineState* s) {  // GetMovieBox(Movie, Rect*)
     std::memset(globals.allocator.ToPointer<uint8_t>(s->r4), 0, 8);
   }
 }
-
-// ---- DisplayLib: the Display Manager reports no display modes -----------------------------
-void dm_new_list(void* g, MachineState* s) {
-  // DMNewDisplayModeList(id, flags, reserved, unsigned long* count, DMListIndexType* list)
-  put32(g, s->r6, 0);
-  put32(g, s->r7, 0);
-  s->r3 = 0;
-}
-void dm_param_err(void*, MachineState* s) { s->r3 = kParamErr; }
 
 // ---- InternetConfigLib ------------------------------------------------------------------
 void ic_pref_not_found(void*, MachineState* s) { s->r3 = static_cast<uint32_t>(-666); }
@@ -106,12 +96,6 @@ const std::unordered_map<std::string, ClassixStubLibrary>& libraries() {
                          {"DisposeMovieController", qt_zero},
                          {"MCMovieChanged", qt_zero},
                          {"MCDoAction", qt_component_error}}));
-    result.emplace("DisplayLib",
-                   make("DisplayLib",
-                        {{"DMNewDisplayModeList", dm_new_list},
-                         {"DMDisposeList", qt_zero},
-                         {"DMGetIndexedDisplayModeFromList", dm_param_err},
-                         {"DMGetDisplayMode", dm_param_err}}));
     // Internet Config with no configuration file: it starts, every preference
     // is missing (icPrefNotFoundErr) and nothing can be launched or parsed.
     result.emplace("InternetConfigLib",

@@ -1,6 +1,7 @@
 #pragma once
 
 #import <AppKit/AppKit.h>
+#include "ClassixPresentation.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -63,13 +64,8 @@ static uint64_t ClassixShowColorPicker(NSString* prompt, uint16_t red, uint16_t 
 			(horizontal == 0 && vertical == 0)) {
 			[panel center];
 		} else {
-			NSPoint topLeft = NSMakePoint(NSMinX(desktop) + horizontal,
-				NSMaxY(desktop) - vertical);
-			topLeft.x = std::max(NSMinX(desktop), std::min(topLeft.x,
-				std::max(NSMinX(desktop), NSMaxX(desktop) - NSWidth(panel.frame))));
-			topLeft.y = std::min(NSMaxY(desktop), std::max(topLeft.y,
-				std::min(NSMaxY(desktop), NSMinY(desktop) + NSHeight(panel.frame))));
-			[panel setFrameTopLeftPoint:topLeft];
+			[panel setFrameTopLeftPoint:ClassixPanelTopLeft(desktop, panel.frame.size,
+				NSMakePoint(horizontal, vertical))];
 		}
 		[panel makeKeyAndOrderFront:nil];
 		if ([NSApp runModalForWindow:panel] == NSModalResponseOK) {

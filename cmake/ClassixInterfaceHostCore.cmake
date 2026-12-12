@@ -8,6 +8,12 @@
       "IPC_NAME(SendBehind),\n\t\tIPC_NAME(SetGrowOutline),"
       classix_interface_cpp_text "${classix_interface_cpp_text}")
   endif()
+  if(NOT classix_interface_cpp_text MATCHES "IPC_NAME\\(SetDesktopMode\\)")
+    classix_replace(
+      "IPC_NAME(SetGrowOutline),"
+      "IPC_NAME(SetGrowOutline),\n\t\tIPC_NAME(SetDesktopMode),"
+      classix_interface_cpp_text "${classix_interface_cpp_text}")
+  endif()
   if(NOT classix_interface_cpp_text MATCHES "classix_initialize_application_directory")
     classix_replace( "#include \"InterfaceLib.h\""
       "#include \"InterfaceLib.h\"\n#include \"kernel/classix_file_manager.h\""

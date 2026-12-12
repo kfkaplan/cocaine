@@ -10,6 +10,10 @@
     "\t\tGrafPortData* currentPort = nullptr;\n\t\tuint32_t screenPortAddress = 0;"
     classix_graf_port_header_text "${classix_graf_port_header_text}")
   classix_replace(
+    "\t\tvoid ResizeColorGrafPort(InterfaceLib::UGrafPort& port, const InterfaceLib::Rect& bounds);"
+    "\t\tvoid ResizeColorGrafPort(InterfaceLib::UGrafPort& port, const InterfaceLib::Rect& bounds);\n\t\tbool ResizeScreenGrafPorts(const InterfaceLib::Rect& bounds, bool (*publish)(void*, IOSurfaceID) = nullptr, void* context = nullptr);"
+    classix_graf_port_header_text "${classix_graf_port_header_text}")
+  classix_replace(
     "void BeginUpdate(InterfaceLib::UGrafPort& port);"
     "void BeginUpdate(InterfaceLib::UGrafPort& port, const std::vector<CGRect>& visible);\n\t\tvoid SetClipRect(InterfaceLib::UGrafPort& port, CGRect clip);"
     classix_graf_port_header_text "${classix_graf_port_header_text}")
@@ -213,6 +217,137 @@
 	}
 
 	void GrafPortManager::SetCurrentPort(UGrafPort &port)]=]
+    classix_graf_port_text "${classix_graf_port_text}")
+  classix_replace(
+    "\tvoid GrafPortManager::SetGrafPortPalette(UGrafPort& port, const Palette& palette)"
+    [=[	bool GrafPortManager::ResizeScreenGrafPorts(const Rect& bounds, bool (*publish)(void*, IOSurfaceID), void* context)
+	{
+		const int width = bounds.right.Get() - bounds.left.Get();
+		const int height = bounds.bottom.Get() - bounds.top.Get();
+		if (width <= 0 || width > 0x3fff / 4 || height <= 0)
+			throw std::invalid_argument("Invalid QuickDraw screen dimensions");
+		auto screen = ports.find(screenPortAddress);
+		if (screen == ports.end() || !screen->second.support)
+			throw std::runtime_error("QuickDraw screen port is not initialized");
+		const uint32_t currentAddress = currentPort ? allocator.ToIntPtr(currentPort->port) : 0;
+		std::vector<uint32_t> addresses{screenPortAddress};
+		for (const auto& entry : ports)
+			if (entry.first != screenPortAddress && entry.second.sharedScreenSurface)
+				addresses.push_back(entry.first);
+
+		std::vector<std::pair<uint32_t, GrafPortData>> replacement;
+		replacement.reserve(addresses.size());
+		std::vector<PixMap*> screenPixMaps;
+		screenPixMaps.reserve(addresses.size());
+		for (uint32_t address : addresses) {
+			GrafPortData& old = ports.at(address);
+			if (old.guestBitmapDrawing || old.updateClipActive || updatedRegions.count(address))
+				throw std::logic_error("Cannot resize an active QuickDraw screen drawing operation");
+			CGContextFlush(old.drawingContext);
+			PixMap* screenPixMap = nullptr;
+			if (old.support) {
+				const uint32_t handle = old.port->color.portPixMap.Get();
+				if (!handle || !allocator.IsGuestMemoryAccessible(handle, sizeof(Common::UInt32)))
+					throw std::invalid_argument("Invalid screen port PixMap handle");
+				const uint32_t mapAddress = allocator.ToPointer<Common::UInt32>(handle)->Get();
+				if (!mapAddress || !allocator.IsGuestMemoryAccessible(mapAddress, sizeof(PixMap)))
+					throw std::invalid_argument("Invalid screen port PixMap");
+				PixMap* map = allocator.ToPointer<PixMap>(mapAddress);
+				if (map != &old.support->pixMap && map->baseAddr.Get() == 0 &&
+						map->pixelSize.Get() == 32)
+					screenPixMap = map;
+			}
+			screenPixMaps.push_back(screenPixMap);
+			UGrafPort copy;
+			std::memcpy(&copy, old.port, old.support ? sizeof(CGrafPort) : sizeof(GrafPort));
+			Rect& rect = old.support ? copy.color.portRect : copy.gray.portRect;
+			const int oldWidth = static_cast<int>(CGBitmapContextGetWidth(old.drawingContext));
+			const int oldHeight = static_cast<int>(CGBitmapContextGetHeight(old.drawingContext));
+			const CGRect oldVisible = CGRectMake(rect.left.Get(), oldHeight - rect.bottom.Get(),
+				oldWidth, oldHeight);
+			const bool fullVisible = old.hasVisibleClip && old.visibleClipRects.size() == 1 &&
+				CGRectEqualToRect(old.visibleClipRects.front(), oldVisible);
+			const int right = rect.left.Get() + width, bottom = rect.top.Get() + height;
+			if (right > INT16_MAX || bottom > INT16_MAX)
+				throw std::invalid_argument("QuickDraw screen port bounds overflow");
+			rect.right = static_cast<int16_t>(right);
+			rect.bottom = static_cast<int16_t>(bottom);
+			IOSurfaceRef shared = address == screenPortAddress ? nullptr : replacement.front().second.surface;
+			replacement.emplace_back(address, GrafPortData(&copy, old.support, shared));
+			GrafPortData& next = replacement.back().second;
+			next.port = old.port;
+			const int heightDelta = height - static_cast<int>(CGBitmapContextGetHeight(old.drawingContext));
+			next.baseH = old.baseH;
+			next.baseV = old.baseV;
+			next.originH = old.originH;
+			next.originV = old.originV;
+			CGContextTranslateCTM(next.drawingContext,
+				rect.left.Get() - old.baseH - old.originH,
+				old.baseV + old.originV - rect.top.Get());
+			next.hasGuestClip = old.hasGuestClip;
+			next.hasVisibleClip = old.hasVisibleClip;
+			next.guestClip = CGRectIsNull(old.guestClip) ? CGRectNull
+				: CGRectOffset(old.guestClip, 0, heightDelta);
+			next.guestClipRects = old.guestClipRects;
+			next.visibleClipRects = old.visibleClipRects;
+			for (CGRect& clip : next.guestClipRects) clip = CGRectOffset(clip, 0, heightDelta);
+			for (CGRect& clip : next.visibleClipRects) clip = CGRectOffset(clip, 0, heightDelta);
+			if (fullVisible)
+				next.visibleClipRects.front() = CGRectMake(
+					rect.left.Get(), height - rect.bottom.Get(), width, height);
+			next.ApplyClip();
+		}
+
+		IOSurfaceRef oldSurface = screen->second.surface;
+		IOSurfaceRef newSurface = replacement.front().second.surface;
+		IOReturn result = IOSurfaceLock(oldSurface, kIOSurfaceLockReadOnly, nullptr);
+		if (result != kIOReturnSuccess)
+			throw std::runtime_error("Cannot lock old QuickDraw screen surface");
+		result = IOSurfaceLock(newSurface, 0, nullptr);
+		if (result != kIOReturnSuccess) {
+			IOSurfaceUnlock(oldSurface, kIOSurfaceLockReadOnly, nullptr);
+			throw std::runtime_error("Cannot lock new QuickDraw screen surface");
+		}
+		const size_t rows = std::min(IOSurfaceGetHeight(oldSurface), IOSurfaceGetHeight(newSurface));
+		const size_t bytes = std::min(IOSurfaceGetWidth(oldSurface), IOSurfaceGetWidth(newSurface)) * 4;
+		auto* source = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(oldSurface));
+		auto* destination = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(newSurface));
+		for (size_t y = 0; y < rows; ++y)
+			std::memcpy(destination + y * IOSurfaceGetBytesPerRow(newSurface),
+				source + y * IOSurfaceGetBytesPerRow(oldSurface), bytes);
+		IOSurfaceUnlock(newSurface, 0, nullptr);
+		IOSurfaceUnlock(oldSurface, kIOSurfaceLockReadOnly, nullptr);
+
+		if (publish && !publish(context, IOSurfaceGetID(newSurface)))
+			return false;
+		for (size_t i = 0; i < replacement.size(); ++i) {
+			auto& entry = replacement[i];
+			auto node = ports.extract(entry.first);
+			GrafPortData& data = node.mapped();
+			UGrafPort* port = data.port;
+			const bool color = data.support != nullptr;
+			Rect& rect = color ? port->color.portRect : port->gray.portRect;
+			rect.right = static_cast<int16_t>(rect.left.Get() + width);
+			rect.bottom = static_cast<int16_t>(rect.top.Get() + height);
+			if (color) {
+				data.support->pixMap.bounds = rect;
+				if (screenPixMaps[i]) {
+					screenPixMaps[i]->bounds = rect;
+					screenPixMaps[i]->rowBytes = static_cast<int16_t>(0x8000 | width * 4);
+				}
+			} else {
+				port->gray.portBits.bounds = rect;
+				port->gray.portBits.rowBytes = static_cast<int16_t>((width + 7) / 8);
+			}
+			data.~GrafPortData();
+			new (&data) GrafPortData(std::move(entry.second));
+			ports.insert(std::move(node));
+		}
+		currentPort = currentAddress ? &ports.at(currentAddress) : nullptr;
+		return true;
+	}
+
+	void GrafPortManager::SetGrafPortPalette(UGrafPort& port, const Palette& palette)]=]
     classix_graf_port_text "${classix_graf_port_text}")
   classix_replace(
     "\t\t\t// white background\n\t\t\tCGContextSetRGBFillColor(drawingContext, 1, 1, 1, 1);\n\t\t\tCGContextSetRGBStrokeColor(drawingContext, 1, 1, 1, 1);\n\t\t\tif (!sharedScreenSurface)\n\t\t\t\tCGContextFillRect(drawingContext, CGRectMake(0, 0, width, height));"
@@ -745,6 +880,16 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
       "uint32_t mainDeviceHandle = 0;\n\t\tuint32_t menuBarHandle = 0;"
       classix_interface_header_text "${classix_interface_header_text}")
   endif()
+  if(NOT classix_interface_header_text MATCHES "publishedMenuHidden")
+    classix_replace("uint32_t menuBarHandle = 0;"
+      "uint32_t menuBarHandle = 0;\n\t\tbool publishedMenuHidden = false;"
+      classix_interface_header_text "${classix_interface_header_text}")
+  endif()
+  if(NOT classix_interface_header_text MATCHES "menuBarInitialized")
+    classix_replace("bool publishedMenuHidden = false;"
+      "bool publishedMenuHidden = false;\n\t\tbool menuBarInitialized = false;"
+      classix_interface_header_text "${classix_interface_header_text}")
+  endif()
   if(NOT classix_interface_header_text MATCHES "currentDeviceHandle")
     classix_replace( "uint32_t mainDeviceHandle = 0;"
       "uint32_t mainDeviceHandle = 0;\n\t\tuint32_t currentDeviceHandle = 0;"
@@ -827,6 +972,19 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
         classix_interface_header_text "${classix_interface_header_text}")
     endif()
   endif()
+  if(NOT classix_interface_header_text MATCHES "displayOriginalMode")
+    classix_replace( "uint32_t mainDeviceHandle = 0;"
+      "uint32_t mainDeviceHandle = 0;\n\t\tuint32_t displayOriginalMode = 0;\n\t\tstd::unordered_map<uint32_t, bool> displayModeLists;"
+      classix_interface_header_text "${classix_interface_header_text}")
+    if(NOT classix_interface_header_text MATCHES "displayOriginalMode")
+      message(FATAL_ERROR "Could not add the original Classix display mode")
+    endif()
+    if(NOT classix_interface_header_text MATCHES "displayModeLists")
+      classix_replace( "uint32_t displayOriginalMode = 0;"
+        "uint32_t displayOriginalMode = 0;\n\t\tstd::unordered_map<uint32_t, bool> displayModeLists;"
+        classix_interface_header_text "${classix_interface_header_text}")
+    endif()
+  endif()
   classix_replace( "uint32_t mainDeviceHandle = 0;"
     "BitMap screenBits{};\n\t\tuint32_t mainDeviceHandle = 0;"
     classix_interface_header_text "${classix_interface_header_text}")
@@ -876,6 +1034,10 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
       "constexpr uint32_t kCurActivateLowMemoryAddress = 0x0a64;\n\tconstexpr uint32_t kMBarHeightLowMemoryAddress = 0x0baa;"
       classix_lowmem_text "${classix_lowmem_text}")
   endif()
+  string(REPLACE "#include \"kernel/classix_menu_visibility.h\"\n" "" classix_lowmem_text "${classix_lowmem_text}")
+  classix_replace("#include \"InterfaceLib.h\""
+    "#include \"InterfaceLib.h\"\n#include \"kernel/classix_menu_visibility.h\""
+    classix_lowmem_text "${classix_lowmem_text}")
   if(NOT classix_lowmem_text MATCHES "kernel/classix_region.h")
     classix_prepend_once(classix_lowmem_text "${classix_lowmem_text}" "#include \"kernel/classix_region.h\"\n")
   endif()
@@ -903,14 +1065,27 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
     [=[	globals->allocator.ToPointer<Common::SInt16>(kMBarHeightLowMemoryAddress)->Set(
 		static_cast<int16_t>(state->r3));]=]
     [=[	auto* height = globals->allocator.ToPointer<Common::SInt16>(kMBarHeightLowMemoryAddress);
-	const int16_t oldHeight = height->Get();
+	const int16_t newHeight = static_cast<int16_t>(state->r3);
+	height->Set(newHeight);
+	globals->menuBarInitialized = true;
+	classix_sync_menu_visibility(globals);]=]
+    classix_lowmem_text "${classix_lowmem_text}")
+  string(REPLACE
+    [=[	const int16_t oldHeight = height->Get();
 	const int16_t newHeight = static_cast<int16_t>(state->r3);
 	height->Set(newHeight);
 	if (globals->uiChannel && (oldHeight == 0) != (newHeight == 0))
 		globals->ipc().PerformAction<void>(InterfaceLib::IPCMessage::SetMenuBarHidden, newHeight == 0);]=]
+    [=[	const int16_t newHeight = static_cast<int16_t>(state->r3);
+	height->Set(newHeight);
+	classix_sync_menu_visibility(globals);]=]
+    classix_lowmem_text "${classix_lowmem_text}")
+  string(REPLACE
+    "\theight->Set(newHeight);\n\tclassix_sync_menu_visibility(globals);"
+    "\theight->Set(newHeight);\n\tglobals->menuBarInitialized = true;\n\tclassix_sync_menu_visibility(globals);"
     classix_lowmem_text "${classix_lowmem_text}")
   if(NOT classix_lowmem_text MATCHES "SInt16>\\(kMBarHeightLowMemoryAddress\\)->Get\\(\\)" OR
-     NOT classix_lowmem_text MATCHES "IPCMessage::SetMenuBarHidden")
+     NOT classix_lowmem_text MATCHES "classix_sync_menu_visibility")
     message(FATAL_ERROR "Could not patch Classix menu bar height low-memory accessors")
   endif()
   classix_replace(

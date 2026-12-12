@@ -9,6 +9,69 @@ struct ArchitectureTests {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try! FileManager.default.removeItem(at: dir) }
 
+    let suite = "cocaine-classic-display-tests-\(UUID().uuidString)"
+    let displayDefaults = UserDefaults(suiteName: suite)!
+    defer { displayDefaults.removePersistentDomain(forName: suite) }
+    let game = dir.appendingPathComponent("Classic Game")
+    let otherGame = dir.appendingPathComponent("Other Game")
+    precondition(AppModel.classicDisplayForRun(game, inherited: [:], defaults: displayDefaults) == nil)
+    AppModel.rememberClassicDisplay("800x600", for: game, defaults: displayDefaults)
+    let reopenedDefaults = UserDefaults(suiteName: suite)!
+    precondition(AppModel.classicDisplayForRun(game, inherited: [:], defaults: reopenedDefaults) == "800x600")
+    precondition(AppModel.classicDisplayForRun(otherGame, inherited: [:], defaults: reopenedDefaults) == nil)
+    precondition(AppModel.classicDisplayForRun(game, inherited: ["COCAINE_DISPLAY": "640x480"],
+                                             defaults: reopenedDefaults) == nil)
+    AppModel.rememberClassicDisplay("1024x768", for: otherGame, defaults: displayDefaults)
+    precondition(AppModel.classicDisplayForRun(game, inherited: [:], defaults: displayDefaults) == "800x600")
+    var configured = ClassicAppSettings()
+    configured.guestResolution = "1024x768"
+    configured.viewResolution = "1280x960"
+    configured.scale = "view"
+    configured.interpolation = "lanczos"
+    AppModel.saveClassicSettings(configured, for: game, defaults: displayDefaults)
+    precondition(AppModel.classicSettingsForApp(game, defaults: reopenedDefaults) == configured)
+    precondition(AppModel.classicSettingsForApp(otherGame, defaults: reopenedDefaults).guestResolution == "1024x768")
+    let preset = configured.environment(inherited: [:], integrated: true)
+    precondition(preset == ["COCAINE_DISPLAY": "1024x768", "COCAINE_CLASSIC_VIEW_SIZE": "1280x960",
+                            "COCAINE_VIEWER_SCALE": "view", "COCAINE_CLASSIC_INTERPOLATION": "lanczos"])
+    precondition(configured.environment(inherited: preset, integrated: true).isEmpty)
+    precondition(configured.environment(inherited: [:], integrated: false) == ["COCAINE_DISPLAY": "1024x768"])
+    let alias = dir.appendingPathComponent("Classic Alias")
+    try Data().write(to: game)
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: game)
+    precondition(AppModel.classicSettingsForApp(alias, defaults: displayDefaults) == configured)
+    var invalid = configured.dictionary
+    invalid["interpolation"] = "unknown"
+    precondition(ClassicAppSettings(dictionary: invalid) == nil)
+    invalid = configured.dictionary
+    invalid["viewResolution"] = ""
+    precondition(ClassicAppSettings(dictionary: invalid) == nil)
+    let legacyGame = dir.appendingPathComponent("Legacy Game")
+    displayDefaults.set([legacyGame.path: "640x480"], forKey: "classicDisplayResolutions")
+    displayDefaults.set("fit", forKey: "classicPixelScale")
+    var migrated = AppModel.classicSettingsForApp(legacyGame, defaults: displayDefaults)
+    precondition(migrated.guestResolution == "640x480" && migrated.scale == "fit")
+    AppModel.saveClassicSettings(migrated, for: legacyGame, defaults: displayDefaults)
+    displayDefaults.set("1", forKey: "classicPixelScale")
+    precondition(AppModel.classicSettingsForApp(legacyGame, defaults: reopenedDefaults) == migrated)
+    migrated.guestResolution = ""
+    AppModel.saveClassicSettings(migrated, for: legacyGame, defaults: displayDefaults)
+    precondition(AppModel.classicDisplayForRun(legacyGame, inherited: [:], defaults: reopenedDefaults) == nil)
+    precondition(displayDefaults.dictionary(forKey: "classicDisplayResolutions")?[legacyGame.path] == nil)
+
+    for output in ["COCAINE_CLASSIC_RESTART=1024x768\n", "COCAINE_CLASSIC_RESTART=800x600"] {
+      let command = RunningCommand("/usr/bin/printf", ["%s", output])
+      let status = await command.run { _ in }
+      precondition(status == 0)
+      precondition(command.classicRestartDisplay == (output.contains("1024") ? "1024x768" : "800x600"))
+    }
+    for output in ["COCAINE_CLASSIC_RESTART=bogus", "COCAINE_CLASSIC_RESTART=8192x768",
+                   "COCAINE_CLASSIC_RESTART=641x480", "COCAINE_CLASSIC_RESTART=800x600x1"] {
+      let command = RunningCommand("/usr/bin/printf", ["%s", output])
+      let status = await command.run { _ in }
+      precondition(status == 0 && command.classicRestartDisplay == nil)
+    }
+
     func check(_ name: String, _ bytes: [UInt8], _ expected: Architectures) throws {
       let file = dir.appendingPathComponent(name)
       try Data(bytes).write(to: file)
@@ -108,7 +171,7 @@ struct ArchitectureTests {
     try check("intel-mach-o", [0xce, 0xfa, 0xed, 0xfe, 7, 0, 0, 0], [.intel])
     let defaults = UserDefaults.standard
     let preferenceKeys = ["checkoutPath", "sysrootPath", "recents", "integratedClassic68k",
-                          "traceClassixDrawing"]
+                          "traceClassixDrawing", "classicDisplayResolutions", "classicAppSettings"]
     let savedPreferences = preferenceKeys.map { defaults.object(forKey: $0) }
     defer {
       for (key, value) in zip(preferenceKeys, savedPreferences) {
@@ -132,6 +195,14 @@ struct ArchitectureTests {
     fi
     echo "presentation=${COCAINE_CLASSIC_INTEGRATED-unset}" > "$(dirname "$0")/presentation"
     echo "drawing=${COCAINE_CLASSIX_TRACE_DRAWING-unset}" > "$(dirname "$0")/drawing"
+    echo "display=${COCAINE_DISPLAY-unset}" > "$(dirname "$0")/display"
+    echo "scale=${COCAINE_VIEWER_SCALE-unset}" > "$(dirname "$0")/scale"
+    echo "view=${COCAINE_CLASSIC_VIEW_SIZE-unset}" > "$(dirname "$0")/view"
+    echo "interpolation=${COCAINE_CLASSIC_INTERPOLATION-unset}" > "$(dirname "$0")/interpolation"
+    if [ -f "$(dirname "$0")/request-restart" ] && [ "${COCAINE_DISPLAY-unset}" != "800x600" ]; then
+      echo 'COCAINE_CLASSIC_RESTART=800x600'
+      exit 75
+    fi
     """
     for binary in ["build/cocaine", "build/classix/cocaine"] {
       let path = checkout.appendingPathComponent(binary)
@@ -157,6 +228,51 @@ struct ArchitectureTests {
     let integratedResult = try String(contentsOf: classicPresentation, encoding: .utf8)
     precondition(integratedResult == "presentation=1\n",
                  "68k integration setting did not reach the runtime")
+    launchModel.classicSettings = configured
+    await launchModel.run()
+    for (file, expected) in [("scale", "view"), ("view", "1280x960"), ("interpolation", "lanczos")] {
+      let inheritedKey = ["scale": "COCAINE_VIEWER_SCALE", "view": "COCAINE_CLASSIC_VIEW_SIZE",
+                          "interpolation": "COCAINE_CLASSIC_INTERPOLATION"][file]!
+      let result = try String(contentsOf: checkout.appendingPathComponent("build/classix/\(file)"), encoding: .utf8)
+      precondition(result == "\(file)=\(Shell.environment[inheritedKey] ?? expected)\n")
+    }
+    if Shell.environment["COCAINE_DISPLAY"] == nil {
+      let restartRequest = checkout.appendingPathComponent("build/classix/request-restart")
+      try Data().write(to: restartRequest)
+      await launchModel.run()
+      let displayFile = checkout.appendingPathComponent("build/classix/display")
+      let restartedDisplay = try String(contentsOf: displayFile, encoding: .utf8)
+      precondition(restartedDisplay == "display=800x600\n" && !launchModel.running,
+                   "Classic resolution restart did not launch with the requested display")
+      try FileManager.default.removeItem(at: restartRequest)
+      let reopenedModel = AppModel()
+      reopenedModel.target = classicTarget
+      await reopenedModel.run()
+      let savedDisplay = try String(contentsOf: displayFile, encoding: .utf8)
+      precondition(savedDisplay == "display=800x600\n",
+                   "A later Classic launch did not retain its guest resolution")
+    }
+    let otherClassic = dir.appendingPathComponent("other-classic-launch-stub")
+    try Data().write(to: otherClassic)
+    launchModel.target = otherClassic
+    precondition(launchModel.classicSettings != configured)
+    launchModel.classicSettings.scale = "3"
+    launchModel.classicSettings.interpolation = "mitchell"
+    launchModel.target = classicTarget
+    precondition(launchModel.classicSettings.scale == "view" &&
+                 launchModel.classicSettings.interpolation == "lanczos")
+    launchModel.setClassicViewResolution("")
+    precondition(launchModel.classicSettings.scale == "1")
+    launchModel.setClassicViewResolution("1280x960")
+    precondition(launchModel.classicSettings.scale == "view")
+    launchModel.classicSettings.scale = "fit"
+    launchModel.target = otherClassic
+    launchModel.target = classicTarget
+    precondition(launchModel.classicSettings.scale == "fit" &&
+                 launchModel.classicSettings.viewResolution == "1280x960")
+    launchModel.target = otherClassic
+    precondition(launchModel.classicSettings.scale == "3" &&
+                 launchModel.classicSettings.interpolation == "mitchell")
     launchModel.target = dir.appendingPathComponent("pef")
     await launchModel.run()
     let drawing = try String(contentsOf: checkout.appendingPathComponent("build/classix/drawing"),

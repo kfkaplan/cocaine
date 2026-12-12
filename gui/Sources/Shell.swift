@@ -100,6 +100,7 @@ final class LogBuffer: ObservableObject, @unchecked Sendable {
 final class RunningCommand: @unchecked Sendable {
   private let process = Process()
   private(set) var terminationReason: Process.TerminationReason?
+  private(set) var classicRestartDisplay: String?
   private let lock = NSLock()
   private var partial = Data()
 
@@ -158,7 +159,9 @@ final class RunningCommand: @unchecked Sendable {
     partial.append(data)
     var lines: [String] = []
     while let end = partial.firstIndex(of: 10) {
-      lines.append(String(decoding: partial[partial.startIndex..<end], as: UTF8.self))
+      let line = String(decoding: partial[partial.startIndex..<end], as: UTF8.self)
+      recordClassicRestart(line)
+      lines.append(line)
       partial.removeSubrange(partial.startIndex...end)
     }
     lock.unlock()
@@ -168,9 +171,21 @@ final class RunningCommand: @unchecked Sendable {
   private func finish(_ onLine: (String) -> Void) {
     lock.lock()
     let last = String(decoding: partial, as: UTF8.self)
+    recordClassicRestart(last)
     partial.removeAll()
     lock.unlock()
     if !last.isEmpty && !Shell.isNoise(last) { onLine(last) }
+  }
+
+  private func recordClassicRestart(_ line: String) {
+    let prefix = "COCAINE_CLASSIC_RESTART="
+    guard line.hasPrefix(prefix) else { return }
+    let display = String(line.dropFirst(prefix.count))
+    let parts = display.split(separator: "x", omittingEmptySubsequences: false)
+    guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]),
+          (640...4096).contains(width), width % 8 == 0,
+          (480...4096).contains(height), display == "\(width)x\(height)" else { return }
+    classicRestartDisplay = display
   }
 
   private static func register(_ command: RunningCommand, _ running: Bool) {
