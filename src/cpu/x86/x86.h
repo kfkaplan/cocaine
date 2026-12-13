@@ -98,6 +98,11 @@ u32 x86_shift(X86State* s, u32 kind, u32 a, u32 count, u32 bits);
 void x86_jit_invalidate(u32 addr, u64 size);
 bool x86_jit_fault(const void* context, X86State& s);
 void x86_jit_fork_lock(bool take);
+// A host call (`int 0xFE` and its id) translated code may make in place,
+// without leaving: `fn` does everything it does. For quick ones that never
+// stop the thread (the comm page's memcpy and bzero). Ids below 64.
+using X86InlineCall = void (*)(X86State& s);
+void x86_jit_inline_call(u16 id, X86InlineCall fn);
 void x86_jit_report();  // with COCAINE_JIT_STATS: what was left to the interpreter
 // Says whether a guest address is in memory the guest can write: code there
 // may change under the translator, which then checks it before each use.

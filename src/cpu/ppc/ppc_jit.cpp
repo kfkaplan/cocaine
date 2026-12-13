@@ -81,6 +81,7 @@ struct Site {
   u32 patch;   // offset of the `b`
   u32 stub;    // offset of the code that asks for the target
   u32 target;  // guest address
+  bool call = false;  // a `bl`, not a `b`
 };
 
 // The register cache's host registers: v7-v31 (v0-v4 are scratch, v5 and
@@ -105,11 +106,19 @@ struct Block {
   std::vector<u32> incoming;  // sites rewritten to jump here
   std::vector<u32> at;        // where each guest instruction's code starts
   std::vector<DirtyNote> notes;
+  // Registers swapped for the block: (m, x) is guest register m kept in
+  // x's host register, x in the PPCState (Translator::swap_plan).
+  std::vector<std::pair<u8, u8>> swaps;
 };
 
 struct Jit {
   std::mutex mu;
   bool tried = false;
+  // Whether any thread has set XER's summary overflow. Until one does,
+  // compares leave it out of the CR field they make (it is a load and an
+  // OR on every compare, a tenth of Python's time); the first time one
+  // does, every translation is dropped, and new ones put it in.
+  std::atomic<bool> so_mode{false};
   u8* base = nullptr;
   u32 used = 0;
   u64* table = nullptr;  // entries are (guest address << 32) | code offset
@@ -119,7 +128,7 @@ struct Jit {
   std::map<u32, u32> by_code;                         // code offset -> block
   std::unordered_map<u32, std::vector<u32>> by_page;  // guest page -> blocks
   u32 t_enter = 0, t_exit = 0, t_lookup = 0, t_lookup_kept = 0, t_budget = 0, t_link = 0, t_syscall = 0,
-      t_hostcall = 0, t_stop = 0, t_step = 0, t_altivec = 0, t_altivec_mem = 0, t_icbi = 0;
+      t_hostcall = 0, t_stop = 0, t_step = 0, t_altivec = 0, t_altivec_mem = 0, t_icbi = 0, t_inline = 0;
 };
 Jit g;
 
@@ -147,6 +156,7 @@ thread_local PPCStop tl_stop;
 struct Stats {
   bool on = false;
   u64 reasons[6] = {};
+  u64 translating_ns = 0;  // with the lock held
   std::mutex mu;
   std::unordered_map<u32, u64> stepped;  // by opcode and extended opcode
 };
@@ -191,6 +201,24 @@ inline void count_slow(u32 insn) {
   c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
+// Host calls made in place (ppc_jit_inline_call).
+std::atomic<PPCInlineCall> g_inline[64];
+u32 helper_inline(PPCState* s, u32 id) {
+  g_inline[id].load(std::memory_order_relaxed)(*s);
+  return 0;
+}
+
+// A thread's XER has summary overflow set: from now on compares must copy
+// it, so every translation made without it goes.
+void so_seen() {
+  {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.so_mode.load(std::memory_order_relaxed)) return;
+    g.so_mode.store(true, std::memory_order_relaxed);
+  }
+  ppc_jit_invalidate(0, 1ull << 32);
+}
+
 // One instruction, done by the interpreter. Returns nonzero if it stopped
 // for the kernel layer's attention instead (or as well).
 u32 helper_step(PPCState* s, u32 pc) {
@@ -211,7 +239,14 @@ u32 helper_step(PPCState* s, u32 pc) {
   t_keep_guest_rounding = false;
   s->icount = icount;
   ppc_apply_rounding(s->fpscr);  // (free: the mode is already the guest's)
-  if (st.kind == PPCStopKind::Budget) return 0;
+  if (st.kind == PPCStopKind::Budget) {
+    if (!(s->xer >> 31) || g.so_mode.load(std::memory_order_relaxed)) return 0;
+    // It set summary overflow: out, before the rest of this block (made
+    // without it) runs.
+    so_seen();
+    tl_stop = PPCStop{PPCStopKind::Budget, s->pc, 0};
+    return 1;
+  }
   tl_stop = st;
   return 1;
 }
@@ -388,6 +423,7 @@ void emit_common() {
   g.t_altivec = calls((const void*)&helper_altivec);
   g.t_altivec_mem = calls((const void*)&helper_altivec_mem);
   g.t_icbi = calls((const void*)&helper_icbi);
+  g.t_inline = calls((const void*)&helper_inline);
 
   const u32 for_zero = m.here();
   m.e(movzw(S0, 0));
@@ -424,7 +460,10 @@ struct LoopPlan {
 
 class Translator : Emitter {
  public:
-  Translator(const u8* mem, u32 pc) : mem_(mem), pc_(pc), start_(pc) { p = (u32*)(g.base + g.used); }
+  Translator(const u8* mem, u32 pc) : mem_(mem), pc_(pc), start_(pc) {
+    p = (u32*)(g.base + g.used);
+    for (int n = 0; n < 32; n++) map_[n] = kMap[n];
+  }
 
   // After a first run: whether the block is worth translating again as a
   // loop, and how.
@@ -438,6 +477,32 @@ class Translator : Emitter {
   }
   void use_plan(const LoopPlan& plan) { plan_ = &plan; }
 
+  // After a first run: guest registers kept in the PPCState that the block
+  // uses often, each paired with a register that has a host register and
+  // that the block never uses. Translated again with these, the first
+  // lives in the second's host register for the block (the second in the
+  // PPCState), swapped back at every way out and around every call.
+  void swap_plan(std::vector<std::pair<u8, u8>>& swaps) const {
+    static const int kFree[] = {12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0, 27, 28, 29, 30, 31};
+    std::vector<int> want;
+    for (int n = 0; n < 32; n++)
+      if (kMap[n] < 0 && mem_uses_[n] >= 4) want.push_back(n);
+    std::sort(want.begin(), want.end(), [&](int a, int b) { return mem_uses_[a] > mem_uses_[b]; });
+    size_t i = 0;
+    for (const int x : kFree) {
+      if (i == want.size() || i == 4) break;
+      if (mapped_used_ >> x & 1) continue;
+      swaps.push_back({(u8)want[i++], (u8)x});
+    }
+  }
+  void use_swaps(const std::vector<std::pair<u8, u8>>& swaps) {
+    swaps_ = swaps;
+    for (const auto& [m, x] : swaps) {
+      map_[m] = kMap[x];
+      map_[x] = -1;
+    }
+  }
+
   // Fills in `block`; returns false if the code doesn't fit.
   bool run(Block& block) {
     block.pc = pc_;
@@ -446,6 +511,11 @@ class Translator : Emitter {
     u32* const count = p;
     e(0);
     fixes_.push_back({kColdBudget, forward(bcond(MI, 0), 19), pc_, 0, nullptr});
+    block.swaps = swaps_;
+    if (!swaps_.empty()) {
+      emit_swap_in(true);
+      swap_live_ = true;
+    }
     if (plan_) loop_head();
 
     bool ended = false;
@@ -489,6 +559,7 @@ class Translator : Emitter {
             if (c.dirty[i].first == kVr) e(strq_at(kCacheBase + i, ST, vr_at(c.dirty[i].second)));
           }
           if (c.sat) fold_sat_now(kSat);
+          if (c.swapped) emit_swap_out();
           imm(S1, c.a);
           call(g.t_step);
           for (int i = 0; i < kCacheSize; i++) {  // the cache as it was there, from the PPCState
@@ -500,7 +571,9 @@ class Translator : Emitter {
             address(S1, kDescending15);
             e(ldrq_at(kRev, S1, 0));
           }
+          if (c.swapped) emit_swap_in(false);
           e(cbzw(S0, (s64)((u8*)c.back - (u8*)p)));
+          if (c.swapped) emit_swap_out();
           jump(g.t_stop);
           break;
       }
@@ -524,6 +597,7 @@ class Translator : Emitter {
     std::array<std::pair<u8, u8>, kCacheSize> dirty{};   // kColdStep: what to store first, as it was at the branch
     bool sat = false, sat_back = false;         // kColdStep: SAT pending at the branch, and coming back
     bool rev_back = false;                      // kColdStep: kRev to be reloaded coming back
+    bool swapped = false;                       // kColdStep: registers swapped at the branch
   };
 
   const u8* mem_;
@@ -752,6 +826,7 @@ class Translator : Emitter {
     e(0);  // the countdown, as at the block's start
     e(bcond(PL, (s64)((u8*)head_ - (u8*)p)));
     flush();
+    swap_out();
     imm(S0, start_);
     jump(g.t_budget);
     slots_ = slots;
@@ -783,17 +858,51 @@ class Translator : Emitter {
   // its own if it has one, else `scratch`, loaded. D: where to put a new
   // value for n; W then makes it n's (a store, or nothing at all).
   int R(int n, int scratch) {
-    if (kMap[n] >= 0) return kMap[n];
+    if (map_[n] >= 0) {
+      mapped_used_ |= 1u << n;
+      return map_[n];
+    }
+    mem_uses_[n]++;
     e(ldrw_at(scratch, ST, gpr_at((u32)n)));
     return scratch;
   }
-  int D(int n, int scratch) { return kMap[n] >= 0 ? kMap[n] : scratch; }
+  int D(int n, int scratch) {
+    if (map_[n] < 0) return scratch;
+    mapped_used_ |= 1u << n;
+    return map_[n];
+  }
   void W(int n, int from) {
-    if (kMap[n] < 0) {
+    if (map_[n] < 0) {
+      mem_uses_[n]++;
       e(strw_at(from, ST, gpr_at((u32)n)));
-    } else if (kMap[n] != from) {
-      e(movw(kMap[n], from));
+    } else {
+      mapped_used_ |= 1u << n;
+      if (map_[n] != from) e(movw(map_[n], from));
     }
+  }
+  // Where each guest register is for this block (kMap, with the swaps).
+  int map_[32];
+  u32 mem_uses_[32] = {};  // loads and stores of each kept in the PPCState
+  u32 mapped_used_ = 0;    // those with host registers the block uses
+  std::vector<std::pair<u8, u8>> swaps_;
+  bool swap_live_ = false;  // the swaps are in effect here
+  void emit_swap_out() {    // to kMap's way, for leaving or a call
+    for (const auto& [m, x] : swaps_) {
+      e(strw_at(kMap[x], ST, gpr_at(m)));
+      e(ldrw_at(kMap[x], ST, gpr_at(x)));
+    }
+  }
+  void emit_swap_in(bool keep_x) {  // and back; keep_x: x's value is only in its host register
+    for (const auto& [m, x] : swaps_) {
+      if (keep_x) e(strw_at(kMap[x], ST, gpr_at(x)));
+      e(ldrw_at(kMap[x], ST, gpr_at(m)));
+    }
+  }
+  void swap_out() {
+    if (swap_live_) emit_swap_out();
+  }
+  void swap_back() {
+    if (swap_live_) emit_swap_in(false);
   }
   void load_state(int into, u32 offset) { e(ldrw_at(into, ST, offset)); }
   void store_state(int from, u32 offset) { e(strw_at(from, ST, offset)); }
@@ -869,10 +978,20 @@ class Translator : Emitter {
     e(cselw(S0, S1, S0, is_signed ? LT : LO));
     e(movzw(S1, 2));
     e(cselw(S0, S1, S0, EQ));
-    load_state(S1, OFF(xer));
-    e(orrw_lsr(S0, S0, S1, 31));
+    if (g.so_mode.load(std::memory_order_relaxed)) {
+      load_state(S1, OFF(xer));
+      e(orrw_lsr(S0, S0, S1, 31));
+    }
     e(bfiw(CRREG, S0, 28 - 4 * field, 4));
+    // The host's flags still hold the compare: a branch on this field
+    // straight after it can use them.
+    flags_at_ = p;
+    flags_field_ = field;
+    flags_signed_ = is_signed;
   }
+  u32* flags_at_ = nullptr;
+  u32 flags_field_ = 0;
+  bool flags_signed_ = false;
   void record(int reg) {  // the "dot" forms: CR0 from the result
     e(cmpw_i(reg, 0));
     crf(0, true);
@@ -917,19 +1036,74 @@ class Translator : Emitter {
       return;
     }
     flush();
+    swap_out();
     const u32 index = (u32)g.sites.size();
     g.sites.push_back({here(), 0, target});
     fixes_.push_back({kColdSite, forward(b(0), 26), target, index, nullptr});
   }
+  // COCAINE_JIT_RETURNS=0: calls and returns through the table only.
+  static bool returns_on() {
+    static const bool on = [] {
+      const char* v = getenv("COCAINE_JIT_RETURNS");
+      return !(v && *v == '0');
+    }();
+    return on;
+  }
+  // A guest `bl`: the return address and the host code for it pushed for
+  // a `blr` to find (returns()), then a host `bl` to the target, so the
+  // host's return predictor knows where its `ret` goes; the code just
+  // after it goes to the return address.
+  void call_site(u32 target) {
+    // Emptied, not just stored: the code after the bl runs after the
+    // callee, when the cache registers hold its values.
+    settle();
+    swap_out();
+    swap_live_ = false;  // the block ends here; the code after the bl runs with kMap's way
+    load_state(S0, OFF(jit_return_top));
+    e(addw_i(S0, S0, 1));
+    e(andw_i(S0, S0, mask32(63)));
+    store_state(S0, OFF(jit_return_top));
+    e(addx_lsl(S0, ST, S0, 4));
+    imm(T0, pc_ + 4);
+    e(strw_at(T0, S0, OFF(jit_returns) + 8));
+    e(adr(S1, 12));  // the word after the bl
+    e(strx_at(S1, S0, OFF(jit_returns)));
+    const u32 index = (u32)g.sites.size();
+    g.sites.push_back({here(), 0, target, true});
+    fixes_.push_back({kColdSite, forward(bl(0), 26), target, index, nullptr});
+    site(pc_ + 4);
+  }
+  // A `blr` to `reg`: to the host code its `bl` pushed, if the address is
+  // that one; else by way of the table.
+  void returns(int reg) {
+    flush();
+    swap_out();
+    load_state(S0, OFF(jit_return_top));
+    e(addx_lsl(S1, ST, S0, 4));
+    e(ldrw_at(T3, S1, OFF(jit_returns) + 8));
+    e(cmpw(T3, reg));
+    const Fix miss = forward(bcond(NE, 0), 19);
+    e(subw_i(S0, S0, 1));
+    e(andw_i(S0, S0, mask32(63)));
+    store_state(S0, OFF(jit_return_top));
+    e(ldrx_at(S1, S1, OFF(jit_returns)));
+    e(ret_to(S1));
+    bind(miss);
+    indirect(reg, true);
+  }
   void leave(u32 next, u32 word, u32 how) {
     flush();
+    swap_out();
     imm(S0, next);
     imm(S1, word);
     jump(how);
   }
   // To the guest address in `reg` (a scratch register), by way of the table.
-  void indirect(int reg) {
-    flush();
+  void indirect(int reg, bool flushed = false) {
+    if (!flushed) {
+      flush();
+      swap_out();
+    }
     e(ubfxw(S1, reg, 2, kTableBits));
     e(ldrx_at(S0, ST, OFF(jit_table)));
     e(ldrx_scaled(S1, S0, S1));
@@ -943,11 +1117,16 @@ class Translator : Emitter {
   // This instruction by the interpreter. `ends`: it may go anywhere after.
   void fallback(bool ends) {
     settle();
+    swap_out();
     imm(S1, pc_);
     call(g.t_step);
     forget_all();
     fixes_.push_back({kColdStop, forward(cbnzw(S0, 0), 19), 0, 0, nullptr});
-    if (ends) jump(g.t_lookup_kept);
+    if (ends) {
+      jump(g.t_lookup_kept);
+    } else {
+      swap_back();
+    }
   }
   // The same, but from a place only reached in a rare case; `fix` is the
   // branch there. Nothing of the guest's may have been changed yet.
@@ -956,9 +1135,11 @@ class Translator : Emitter {
     for (int i = 0; i < kCacheSize; i++)
       if (slots_[i].dirty) c.dirty[i] = {slots_[i].kind, slots_[i].n};
     c.sat = sat_;
+    c.swapped = swap_live_;
     fixes_.push_back(c);
   }
   void rejoin() {  // marks where the rare cases of this instruction come back to
+    flags_at_ = nullptr;  // they come back with other flags
     for (Cold& c : fixes_) {
       if (c.kind == kColdStep && !c.back) {
         c.back = p;
@@ -970,11 +1151,13 @@ class Translator : Emitter {
   }
   void vector(u32 insn, u32 how) {
     settle();
+    swap_out();
     imm(S1, insn);
     imm(S0, pc_);
     call(how);
     forget_all();
     fixes_.push_back({kColdStop, forward(cbnzw(S0, 0), 19), 0, 0, nullptr});
+    swap_back();
   }
 
   // ---- AltiVec, done with the host's own vector instructions ----
@@ -1814,13 +1997,19 @@ class Translator : Emitter {
   // taken when the guest's branch is not, to be bound after it.
   std::vector<Fix> conditions(u32 bo, u32 bi, bool counts) {
     std::vector<Fix> skips;
+    // Straight after a compare on this field (the count's code leaves the
+    // flags alone): the flags, not the CR bit.
+    const bool fused = !(bo & 16) && p == flags_at_ && bi >> 2 == flags_field_ && (bi & 3) != 3;
     if (counts && !(bo & 4)) {
       load_state(S0, OFF(ctr));
       e(subw_i(S0, S0, 1));
       store_state(S0, OFF(ctr));
       skips.push_back(forward((bo & 2) ? cbnzw(S0, 0) : cbzw(S0, 0), 19));
     }
-    if (!(bo & 16)) {
+    if (fused) {
+      const Cond c = (bi & 3) == 2 ? EQ : (bi & 3) == 0 ? (flags_signed_ ? LT : LO) : (flags_signed_ ? GT : HI);
+      skips.push_back(forward(bcond((bo & 8) ? invert(c) : c, 0), 19));
+    } else if (!(bo & 16)) {
       const u32 bit = 31 - bi;
       skips.push_back(forward((bo & 8) ? tbzw(CRREG, bit, 0) : tbnzw(CRREG, bit, 0), 14));
     }
@@ -2006,6 +2195,15 @@ bool Translator::one(u32 insn) {
 
   switch (op) {
     case 1:  // a host call
+      if ((insn & 0xFFFF) < 64 && g_inline[insn & 0xFFFF].load(std::memory_order_relaxed)) {
+        settle();
+        swap_out();
+        imm(S1, insn & 0xFFFF);
+        call(g.t_inline);
+        forget_all();
+        swap_back();
+        return false;
+      }
       leave(pc_ + 4, insn, g.t_hostcall);
       return true;
     case 7: {  // mulli
@@ -2079,11 +2277,16 @@ bool Translator::one(u32 insn) {
       return true;
     case 18: {  // b
       const u32 li = (u32)(((s32)(insn << 6)) >> 6) & ~3u;
+      const u32 target = (insn & 2) ? li : pc_ + li;
       if (insn & 1) {
         imm(T0, pc_ + 4);
         store_state(T0, OFF(lr));
+        if (target != start_ && target != pc_ + 4 && returns_on()) {  // (a `bl` to the next instruction finds its own address)
+          call_site(target);
+          return true;
+        }
       }
-      site((insn & 2) ? li : pc_ + li);
+      site(target);
       return true;
     }
     case 19:
@@ -2241,7 +2444,11 @@ bool Translator::op19(u32 insn) {
       }
       const std::vector<Fix> skips = conditions(bt, ba, xo == 16);
       e(andw_i(T0, T0, mask32(0xFFFFFFFCu)));
-      indirect(T0);
+      if (xo == 16 && !(insn & 1) && returns_on()) {
+        returns(T0);
+      } else {
+        indirect(T0);
+      }
       for (const Fix& f : skips) bind(f);
       return skips.empty();
     }
@@ -2525,6 +2732,10 @@ bool Translator::op31(u32 insn) {
         fallback(false);
         return false;
       }
+      if (spr == 1 && !g.so_mode.load(std::memory_order_relaxed)) {
+        fallback(false);  // it may set summary overflow: see so_seen
+        return false;
+      }
       const int s = R(rs, T0);
       if (spr == 1) {
         and_imm(T1, s, 0xE000007Fu);
@@ -2568,6 +2779,7 @@ bool Translator::op31(u32 insn) {
     case 982: {  // icbi: the guest has changed code at this address
       settle();
       e(movw(S1, ea_x(ra, rb)));
+      swap_out();
       call(g.t_icbi);
       forget_all();
       imm(S0, pc_ + 4);
@@ -2837,7 +3049,8 @@ bool Translator::op63(u32 insn) {  // double precision arithmetic, and the rest
 
 void point_site(u32 index, u32 to) {  // with the lock held and writing allowed
   u32* const at = (u32*)(g.base + g.sites[index].patch);
-  *at = b((s64)to - (s64)g.sites[index].patch);
+  const s64 off = (s64)to - (s64)g.sites[index].patch;
+  *at = g.sites[index].call ? bl(off) : b(off);
   sys_icache_invalidate(at, 4);
 }
 
@@ -2877,6 +3090,7 @@ Block* block_for(const u8* mem, u32 pc) {
   if (const auto it = g.by_pc.find(pc); it != g.by_pc.end()) return &g.blocks[it->second];
   if (g.used + (1u << 16) > kRegionSize) return nullptr;
 
+  const u64 started = __builtin_expect(g_stats.on, 0) ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
   const u32 index = (u32)g.blocks.size();
   g.blocks.emplace_back();
   Block& block = g.blocks.back();
@@ -2891,11 +3105,19 @@ Block* block_for(const u8* mem, u32 pc) {
       const char* v = getenv("COCAINE_JIT_LOOPS");
       return !(v && *v == '0');
     }();
-    if (fits && loops && t.loop_plan(plan)) {
+    static const bool swaps_on = [] {  // COCAINE_JIT_SWAPS=0: no swapped registers
+      const char* v = getenv("COCAINE_JIT_SWAPS");
+      return !(v && *v == '0');
+    }();
+    const bool loop = fits && loops && t.loop_plan(plan);
+    std::vector<std::pair<u8, u8>> swaps;
+    if (fits && swaps_on) t.swap_plan(swaps);
+    if (loop || !swaps.empty()) {
       g.sites.resize(sites_before);
       block = Block{};
       Translator again(mem, pc);
-      again.use_plan(plan);
+      if (loop) again.use_plan(plan);
+      again.use_swaps(swaps);
       fits = again.run(block);
     }
     if (fits) sys_icache_invalidate(g.base + block.code, block.code_end - block.code);
@@ -2911,6 +3133,7 @@ Block* block_for(const u8* mem, u32 pc) {
   const u32 last = pc + 4 * block.count - 1;
   for (u32 page = pc >> 12; page <= last >> 12; page++) g.by_page[page].push_back(index);
   dump_block(mem, block);
+  if (__builtin_expect(g_stats.on, 0)) g_stats.translating_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - started;
   return &block;
 }
 
@@ -2960,6 +3183,10 @@ bool enabled() {
 
 }  // namespace
 
+void ppc_jit_inline_call(u16 id, PPCInlineCall fn) {
+  if (id < 64) g_inline[id].store(fn, std::memory_order_relaxed);
+}
+
 void ppc_jit_invalidate(u32 addr, u64 size) {
   if (!g.base || !size) return;
   std::lock_guard<std::mutex> lk(g.mu);
@@ -3003,8 +3230,15 @@ bool ppc_jit_fault(const void* context, PPCState& s) {
       while (n + 1 < block.at.size() && block.at[n + 1] <= offset) n++;
       s.pc = block.pc + 4 * n;
       // The registers that were in host registers, as they stood.
+      u32 kept[32];
+      std::memcpy(kept, s.gpr, sizeof kept);
       for (u32 r = 0; r < 32; r++) {
         if (kMap[r] >= 0) s.gpr[r] = (u32)ss.__x[kMap[r]];
+      }
+      // A swapped pair: x's host register held m, and x was in the PPCState.
+      for (const auto& [m, x] : block.swaps) {
+        s.gpr[m] = s.gpr[x];
+        s.gpr[x] = kept[x];
       }
       s.cr = (u32)ss.__x[CRREG];
       // And the floating-point and vector ones only the cache had.
@@ -3083,11 +3317,11 @@ void ppc_jit_report() {
   std::fprintf(stderr,
                "translator: %zu blocks, %llu guest instructions into %u bytes; left translated code %llu times "
                "to look a block up, %llu for the countdown, %llu to link, %llu for system calls, %llu for host "
-               "calls, %llu stopped\n",
+               "calls, %llu stopped; %.0f ms translating\n",
                g.blocks.size(), (unsigned long long)guest, g.used, (unsigned long long)g_stats.reasons[kLookup],
                (unsigned long long)g_stats.reasons[kBudget], (unsigned long long)g_stats.reasons[kLink],
                (unsigned long long)g_stats.reasons[kSyscall], (unsigned long long)g_stats.reasons[kHostCall],
-               (unsigned long long)g_stats.reasons[kStop]);
+               (unsigned long long)g_stats.reasons[kStop], g_stats.translating_ns / 1e6);
   std::vector<std::pair<u64, u32>> order;
   {
     std::lock_guard<std::mutex> slk(g_stats.mu);
@@ -3120,6 +3354,9 @@ PPCStop ppc_run(PPCState& s, u64 max_insns) {
   };
   for (;;) {
     if (budget <= 0) return done(PPCStopKind::Budget, 0);
+    // Summary overflow set some other way (the interpreter, a signal's
+    // return, a thread's state set): see so_seen.
+    if (__builtin_expect(s.xer >> 31, 0) && !g.so_mode.load(std::memory_order_relaxed)) so_seen();
     u8* const code = code_for(s);
     if (!code) {
       // No room for more translations (or none to be had): interpret a while.

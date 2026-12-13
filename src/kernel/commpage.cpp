@@ -194,6 +194,11 @@ bool Process::setup_commpage(std::string& err) {
     }
     routine(0xFC0, kCompareAndSwap64);
     routine(0x1000, kMemsetPattern);
+    // The copies and fills, done without leaving translated code: some
+    // programs call them millions of times a second.
+    ppc_jit_inline_call(kBzero, [](PPCState& s) { memset(s.mem + s.gpr[3], 0, s.gpr[4]); });
+    ppc_jit_inline_call(kBcopy, [](PPCState& s) { memmove(s.mem + s.gpr[4], s.mem + s.gpr[3], s.gpr[5]); });
+    ppc_jit_inline_call(kMemmove, [](PPCState& s) { memmove(s.mem + s.gpr[3], s.mem + s.gpr[4], s.gpr[5]); });
     routine(0x1140, kNothing);  // bigcopy, only ever reached from the real bcopy
 
     // pthread_getspecific(key): the thread pointer lives in SPRG3.
@@ -225,6 +230,24 @@ bool Process::setup_commpage(std::string& err) {
       const u8 code[] = {0xCD, kX86HostCallVector, (u8)id, (u8)(id >> 8), 0xC3};  // int; id; ret
       memcpy(mem_.host(base + offset), code, sizeof code);
     };
+    // The copies and fills, done without leaving translated code. The
+    // arguments are on the stack above the return address; memset(p, 0, n)
+    // jumps to bzero and hands back what it returns, so that is p.
+    auto arg = [](const X86State& s, u32 k) {
+      u32 v;
+      memcpy(&v, s.mem + s.reg[X86State::ESP] + 4 + 4 * k, 4);
+      return v;
+    };
+    static decltype(arg) args = arg;
+    x86_jit_inline_call(kBzero, [](X86State& s) {
+      memset(s.mem + args(s, 0), 0, args(s, 1));
+      s.reg[X86State::EAX] = args(s, 0);
+    });
+    x86_jit_inline_call(kBcopy, [](X86State& s) { memmove(s.mem + args(s, 1), s.mem + args(s, 0), args(s, 2)); });
+    x86_jit_inline_call(kMemmove, [](X86State& s) {
+      memmove(s.mem + args(s, 0), s.mem + args(s, 1), args(s, 2));
+      s.reg[X86State::EAX] = args(s, 0);
+    });
     {  // where a guest function cocaine calls returns to (hooks.cpp)
       const u8 back[4] = {0xCD, kX86HostCallVector, (u8)kGuestReturnCall, (u8)(kGuestReturnCall >> 8)};
       memcpy(mem_.host(kX86GuestReturnAddr), back, 4);

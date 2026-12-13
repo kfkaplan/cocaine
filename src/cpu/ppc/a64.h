@@ -360,6 +360,9 @@ constexpr u32 tbnzw(int rt, u32 bit, s64 off) { return 0x37000000 | bit << 19 | 
 constexpr u32 br(int rn) { return 0xD61F0000 | (u32)rn << 5; }
 constexpr u32 blr(int rn) { return 0xD63F0000 | (u32)rn << 5; }
 constexpr u32 ret() { return 0xD65F03C0; }
+constexpr u32 ret_to(int rn) { return 0xD65F0000 | (u32)rn << 5; }  // ret xn: a return, to the return predictor
+constexpr u32 adr(int rd, s64 off) { return 0x10000000 | (u32)(off & 3) << 29 | (u32)((off >> 2) & 0x7FFFF) << 5 | (u32)rd; }
+constexpr u32 addx_lsl(int rd, int rn, int rm, int sh) { return 0x8B000000 | (u32)rm << 16 | (u32)sh << 10 | (u32)rn << 5 | (u32)rd; }
 constexpr u32 nop() { return 0xD503201F; }
 
 }  // namespace a64

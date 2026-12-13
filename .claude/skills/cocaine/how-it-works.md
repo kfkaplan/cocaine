@@ -2181,9 +2181,32 @@ The [known gaps](known-gaps.md) describe limitations, and the
   r27 and r28 have x22 and x21 (a branch through a register reads the
   block table's address from `PPCState::jit_table` and makes the code
   address with `adrp`; Python's interpreter ran 3% faster). r13-r26 have
-  no host registers (none are left), and are loaded and stored by every
-  instruction (before r27/r28 were mapped, r13-r28 were a third of the
-  integer operands in iMovie's export, r28 and r27 among the busiest). Measure with `COCAINE_JIT_STATS=<seconds>` before
+  no host registers (none are left): a block that uses one at least four
+  times and never uses some register that has one is translated again
+  with the two swapped (`swap_plan`, `Block::swaps`): the first lives in
+  the second's host register, swapped back at every way out and around
+  every call, and `ppc_jit_fault` undoes it. That measured as neither
+  faster nor slower here (L1 loads are cheap); `COCAINE_JIT_SWAPS=0`
+  turns it off. Compares make their CR field without XER's summary
+  overflow until some thread sets it (`so_seen`: checked in `ppc_run`
+  and after each interpreter step; `mtxer` goes to the interpreter
+  until then), when every translation is dropped and remade with it:
+  that load was a tenth of Python's time. A `bc` straight after its
+  compare branches on the host's flags. A `bl` becomes a host `bl` and
+  pushes (return address, host code after it) on a 64-entry ring in the
+  PPCState; a `blr` to the top entry's address is a host `ret`, which
+  the CPU's return predictor gets right (string-heavy Python 9% faster);
+  anything else goes through the table. The code after the `bl` only
+  goes on to the return address, so a stale entry that matches is still
+  right; the cache is emptied before the call, since that code runs
+  after the callee. `COCAINE_JIT_RETURNS=0` turns it off. (The same ring
+  made Intel code 3-5% slower, so the Intel translator hasn't one.) The
+  comm page's `bzero`, `bcopy` and `memmove` run in place from
+  translated code on both CPUs (`ppc_jit_inline_call`,
+  `x86_jit_inline_call`) instead of leaving it: 23 to 6 ns a small copy
+  on PowerPC, 80 to 19 on Intel. Translating costs about 1.3 us a block
+  (a whole PowerPC GUI session spends about 76 ms), so translations aren't
+  kept on disk. Measure with `COCAINE_JIT_STATS=<seconds>` before
   adding more, or, in a launcher-run session, with `kill -INFO`: the
   always-on counts of instructions handed to the interpreter go to stderr
   and are appended to the thread dump. The common FPSCR

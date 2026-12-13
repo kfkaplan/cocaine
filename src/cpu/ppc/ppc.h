@@ -43,7 +43,17 @@ struct PPCState {
   u32 watch_return = 0;  // for COCAINE_CALLS: where the watched call in progress returns to
   u32 watch_first = 0;   // ... and its first argument, often where its answer is to go
   u32 jit_arg = 0;       // a word passed out of translated code along with pc
-  const u64* jit_table = nullptr;  // the translator's table of blocks, for its branches through a register
+  const u64* jit_table = nullptr;
+  // The translator's guesses at where returns go: each translated `bl`
+  // pushes its return address and the host code that goes there, and a
+  // `blr` to that address returns to it with a host `ret`.
+  struct JitReturn {
+    u64 host = 0;
+    u32 guest = 1;  // never a return address: a branch's target is a multiple of 4
+    u32 pad = 0;
+  };
+  JitReturn jit_returns[64];
+  u32 jit_return_top = 0;  // the translator's table of blocks, for its branches through a register
 };
 
 // A host call: an instruction word no real program contains (primary opcode

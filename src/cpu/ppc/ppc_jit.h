@@ -17,6 +17,13 @@ void ppc_jit_invalidate(u32 addr, u64 size);
 // held in host registers. Safe to call from a fault handler.
 bool ppc_jit_fault(const void* context, PPCState& s);
 
+// A host call translated code may make in place, without going back out
+// through ppc_run: `fn` does everything the call does, with the thread's
+// registers in `s`. For quick ones that never stop the thread (the comm
+// page's memcpy and bzero). Ids below 64.
+using PPCInlineCall = void (*)(PPCState& s);
+void ppc_jit_inline_call(u16 id, PPCInlineCall fn);
+
 // Held across fork by the forking thread, like the kernel layer's own locks.
 void ppc_jit_fork_lock(bool take);
 

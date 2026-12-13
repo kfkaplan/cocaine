@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -86,7 +87,7 @@ struct Jit {
   std::unordered_map<u32, std::vector<u32>> by_page;
   u32 t_enter = 0, t_exit = 0, t_lookup = 0, t_lookup_kept = 0, t_budget = 0, t_link = 0, t_stop = 0,
       t_stale = 0, t_step = 0, t_alu = 0, t_incdec = 0, t_shift = 0, t_x87 = 0, t_flush = 0, t_verify = 0,
-      t_poison = 0;
+      t_poison = 0, t_inline = 0;
 };
 Jit g;
 thread_local X86Stop tl_stop;
@@ -95,6 +96,13 @@ struct Writing {
   Writing() { pthread_jit_write_protect_np(0); }
   ~Writing() { pthread_jit_write_protect_np(1); }
 };
+
+// Host calls made in place (x86_jit_inline_call).
+std::atomic<X86InlineCall> g_inline[64];
+u32 helper_inline(X86State* s, u32 id) {
+  g_inline[id].load(std::memory_order_relaxed)(*s);
+  return 0;
+}
 
 // One instruction, done by the interpreter; nonzero if it stopped for the
 // kernel layer instead.
@@ -337,6 +345,17 @@ void emit_common() {
   m.e(movw(S0, 0));
   m.fill();
   m.e(ret());
+  // The same for a host call made in place (w17: its id).
+  g.t_inline = m.here();
+  m.spill();
+  m.e(stp_pre(29, 30, SP, -16));
+  m.e(movx(0, ST));
+  m.e(movw(1, S1));
+  m.imm64(S0, (u64)(const void*)&helper_inline);
+  m.e(blr(S0));
+  m.e(ldp_post(29, 30, SP, 16));
+  m.fill();
+  m.e(ret());
 
   // The SSE checker (COCAINE_JIT_VERIFY), which wants the registers in the
   // X86State and changes none of them.
@@ -392,7 +411,7 @@ bool start() {  // with the lock held
 enum Kind {
   kAluRmR, kAluRRm, kAluAImm, kGroup1, kIncDecReg, kPushReg, kPopReg, kPushImm, kJcc, kTestRmR, kTestAImm,
   kMovRmR, kMovRRm, kLea, kMovRImm, kMovRmImm, kMovAMem, kMovMemA, kShift, kRet, kCall, kJmp, kGroup5,
-  kGroup3, kLeave, kNop, kCdq, kMovX, kImul2, kImul3, kSetcc, kCmov, kSse, kX87, kBitScan,
+  kGroup3, kLeave, kNop, kCdq, kMovX, kImul2, kImul3, kSetcc, kCmov, kSse, kX87, kBitScan, kHostInline,
 };
 
 struct Ins {
@@ -492,6 +511,14 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
       n.disp += rd32();
     }
   };
+  if (p[0] == 0xCD && p[1] == kX86HostCallVector) {  // a host call
+    const u32 id = (u32)p[2] | (u32)p[3] << 8;
+    if (id >= 64 || !g_inline[id].load(std::memory_order_relaxed)) return false;
+    n.kind = kHostInline;
+    n.imm = id;
+    n.len = 4;
+    return true;
+  }
   if (p[i] == 0x65) {  // the thread's own data
     n.gs = true;
     i++;
@@ -1508,6 +1535,10 @@ bool Translator::one(const Ins& n) {
       push(T1);
       site(n.imm);
       return true;
+    case kHostInline:
+      imm(S1, n.imm);
+      call(g.t_inline);
+      return true;
     case kJmp:
       site(n.imm);
       return true;
@@ -2313,6 +2344,10 @@ bool x86_jit_fault(const void* context, X86State& s) {
   }
   g.mu.unlock();
   return found;
+}
+
+void x86_jit_inline_call(u16 id, X86InlineCall fn) {
+  if (id < 64) g_inline[id].store(fn, std::memory_order_relaxed);
 }
 
 void x86_jit_fork_lock(bool take) {
