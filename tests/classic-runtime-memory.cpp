@@ -45,6 +45,70 @@ int alert_trace_test() {
         log.find("requires integrated QuickDraw presentation") == std::string::npos ||
         (log.find("item 1 text=\"A\\\"\\x0d\"") != std::string::npos) != trace) return 1;
   }
+  struct FilterPresentation : CloseIntegratedPresentation {
+    unsigned selections = 0;
+    bool take_close_request(bool& requested) override {
+      requested = false;
+      return true;
+    }
+    bool draw_dialog(uint32_t, std::span<ClassicIntegratedAlertItem>) override {
+      return true;
+    }
+    bool run_dialog(uint32_t, std::span<ClassicIntegratedAlertItem>, int16_t,
+                    int16_t& selected, ClassicInputEvent& event) override {
+      ++selections;
+      selected = 2;
+      event = {};
+      event.what = 1;
+      event.modifiers = 0x0080;
+      return true;
+    }
+  };
+  Bytes buttons(34);
+  w16(buttons, 0, 1);
+  for (unsigned i = 0; i < 2; ++i) {
+    const unsigned start = 2 + i * 16;
+    w16(buttons, start + 4, 20); w16(buttons, start + 6, 10 + i * 50);
+    w16(buttons, start + 8, 40); w16(buttons, start + 10, 50 + i * 50);
+    buttons[start + 12] = 4; buttons[start + 13] = 1;
+    buttons[start + 14] = i ? 'B' : 'A';
+  }
+  for (bool callable : {false, true}) {
+    Bytes code = words({0, 1, 0x486d, 0xffc0, 0xa86e, 0xa8fe, 0xa912,
+                       0xa930, 0xa9cc, 0x42a7, 0xa97b, 0x2b4f, 0xfff8});
+    auto emit = [&](std::initializer_list<unsigned> list) {
+      const Bytes bytes = words(list); code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    const Bytes filter = words({0x5278, 0x4900, 0x1f7c, 0, 16,
+        0x206f, 8, 0x0c50, 6, 0x670e, 0x206f, 4, 0x30bc, 2,
+        0x1f7c, 1, 16, 0x225f, 0x4fef, 12, 0x4ed1});
+    for (unsigned i = 0; i < filter.size(); i += 2)
+      emit({0x31fc, r16(filter, i), 0x4800 + i});
+    emit({0x558f, 0x3f3c, 42, 0x4878, 0x4800});
+    if (callable) emit({0x303c, 0xa985, 0xa746, 0x4e90});
+    else emit({0xa985});
+    std::vector<unsigned> failures;
+    auto equal = [&] {
+      emit({0x6600, 0});
+      failures.push_back(code.size() - 2);
+    };
+    emit({0x301f, 0x0c40, 2}); equal();
+    emit({0xbfed, 0xfff8}); equal();
+    emit({0x0c78, 2, 0x4900}); equal();
+    emit({0x598f, 0xa924, 0x201f, 0x4a80}); equal();
+    emit({0xa9f4});
+    const unsigned failure = code.size(); emit({0xafff});
+    for (unsigned branch : failures) w16(code, branch, failure - branch);
+    FilterPresentation presentation;
+    TextQuickDraw qd;
+    if (run(zero, code, {}, 1500,
+        {{0x414c5254, 42, words({20, 30, 100, 200, 43, 0x4444})},
+         {0x4449544c, 43, buttons}}, nullptr, {}, &presentation, {}, &qd) != 0 ||
+        presentation.selections != 1) {
+      std::fprintf(stderr, "68k Alert filter selection/lifetime failed: callable=%d\n", callable);
+      return 1;
+    }
+  }
   std::puts("68k headless substituted alert trace checks passed");
   return 0;
 }

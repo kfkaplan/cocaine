@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -108,8 +109,10 @@ uint32_t current_window(Globals* globals) {
 }
 
 uint32_t stack_argument(Globals* globals, State* state, unsigned index) {
-  const uint32_t address = state->r1 + 24 + 4 * index;
-  return valid(globals, address, 4) ? r32(globals, address) : 0;
+  // PPC parameters beyond r3-r10 follow the eight register home slots.
+  const uint64_t address = uint64_t(state->r1) + 56 + uint64_t(index) * 4;
+  return address <= UINT32_MAX && valid(globals, uint32_t(address), 4)
+      ? r32(globals, uint32_t(address)) : 0;
 }
 
 InterfaceLib::Point local_mouse(Globals* globals, State* state) {
@@ -283,18 +286,21 @@ uint32_t create_dialog(Globals* globals, State* state, uint32_t storage,
                        uint32_t bounds_address, uint32_t title_address, bool visible,
                        int16_t proc_id, uint32_t behind, bool go_away,
                        uint32_t refcon, uint32_t ditl_handle) {
-  if (!valid(globals, bounds_address, 8) || !valid(globals, ditl_handle, 4)) return 0;
+  if (!valid(globals, bounds_address, 8) ||
+      (ditl_handle && !valid(globals, ditl_handle, 4))) return 0;
   const QRect bounds = read_rect(globals, bounds_address);
   if (bounds.empty()) return 0;
   std::vector<uint8_t> ditl_bytes;
   std::vector<DitlItem> items;
-  if (!parse_ditl(globals, state, ditl_handle, ditl_bytes, items)) return 0;
-
-  Common::UInt32* item_list = globals->allocator.AllocateVariableSize<Common::UInt32, uint8_t>(
-      "Dialog item list", ditl_bytes.size());
-  std::memcpy(item_list + 1, ditl_bytes.data(), ditl_bytes.size());
-  item_list->Set(globals->allocator.ToIntPtr(item_list + 1));
-  const uint32_t item_list_address = globals->allocator.ToIntPtr(item_list);
+  uint32_t item_list_address = 0;
+  if (ditl_handle) {
+    if (!parse_ditl(globals, state, ditl_handle, ditl_bytes, items)) return 0;
+    auto* item_list = globals->allocator.AllocateVariableSize<Common::UInt32, uint8_t>(
+        "Dialog item list", ditl_bytes.size());
+    std::memcpy(item_list + 1, ditl_bytes.data(), ditl_bytes.size());
+    item_list->Set(globals->allocator.ToIntPtr(item_list + 1));
+    item_list_address = globals->allocator.ToIntPtr(item_list);
+  }
 
   const std::string title = pstring(globals, title_address);
   uint32_t window = storage;
@@ -381,6 +387,170 @@ void balloon_output_error(Globals* globals, State* state, uint32_t output) {
 }
 }  // namespace
 
+namespace {
+constexpr uint32_t kAuxHead = 0x0cd0;
+constexpr uint32_t kAuxSize = 28;
+
+void dispose_aux_handle(Globals* globals, uint32_t handle) {
+  if (!handle) return;
+  State call{};
+  call.r3 = handle;
+  InterfaceLib_DisposeHandle(globals, &call);
+}
+
+void dispose_nonresource_color(Globals* globals, uint32_t table) {
+  if (!table) return;
+  State call{};
+  call.r3 = table;
+  InterfaceLib_HGetState(globals, &call);
+  if (call.r3 != uint32_t(-109) && call.r3 != uint32_t(-111) &&
+      !(call.r3 & 0x20)) dispose_aux_handle(globals, table);
+}
+
+void dispose_window_color(Globals* globals, uint32_t table) {
+  const uint32_t defaultTable = r32(globals, deref(globals, globals->auxWindowDefault) + 8);
+  if (table != defaultTable && table != globals->auxWindowDefaultTable)
+    dispose_nonresource_color(globals, table);
+}
+
+void init_aux_windows(Globals* globals) {
+  if (globals->auxWindowDefault) return;
+  State call{};
+  // System 7's default wctb 0; user-selected Classic colors are unavailable.
+  constexpr bool white[] = {true, false, false, false, true, true, false,
+                            true, false, false, false, false, false};
+  const uint32_t table = new_handle(globals, &call, 8 + 13 * 8);
+  if (!table) throw std::bad_alloc();
+  const uint32_t data = deref(globals, table);
+  w16(globals, data + 6, 12);
+  for (uint32_t i = 0; i < 13; ++i) {
+    w16(globals, data + 8 + i * 8, i);
+    for (uint32_t c = 0; c < 3; ++c)
+      w16(globals, data + 10 + i * 8 + c * 2,
+          i == 9 || i == 11 ? (c == 2 ? 0xffff : 0xcccc) :
+          i == 12 ? (c == 2 ? 0x6666 : 0x3333) : white[i] ? 0xffff : 0);
+  }
+  const uint32_t aux = new_handle(globals, &call, kAuxSize);
+  if (!aux) {
+    dispose_aux_handle(globals, table);
+    throw std::bad_alloc();
+  }
+  w32(globals, deref(globals, aux) + 8, table);
+  globals->auxWindowDefaultTable = table;
+  globals->auxWindowDefault = aux;
+  low_memory_set(globals, kAuxHead, aux, 4);
+}
+
+uint32_t checked_table(Globals* globals, State* state, uint32_t table, uint32_t& size) {
+  const uint32_t data = deref(globals, table);
+  if (!data || !valid(globals, data, 8))
+    throw std::invalid_argument("invalid window color table");
+  const int16_t count_minus_one = s16(globals, data + 6);
+  if (count_minus_one < -1)
+    throw std::invalid_argument("invalid window color table size");
+  size = 8 + (static_cast<uint32_t>(count_minus_one + 1) * 8);
+  if (handle_size(globals, state, table) < size || !valid(globals, data, size))
+    throw std::invalid_argument("truncated window color table");
+  return data;
+}
+}
+
+void classix_init_aux_windows(InterfaceLib::Globals* globals) {
+  init_aux_windows(globals);
+}
+
+bool classix_get_aux_window(InterfaceLib::Globals* globals, uint32_t window, uint32_t& handle) {
+  init_aux_windows(globals);
+  uint32_t cursor = low_memory_get(globals, kAuxHead, 4);
+  size_t remaining = globals->auxWindows.size() + 1;
+  while (cursor && remaining--) {
+    const uint32_t record = deref(globals, cursor);
+    if (!record || !valid(globals, record, kAuxSize))
+      throw std::runtime_error("invalid auxiliary window list");
+    const uint32_t owner = r32(globals, record + 4);
+    const uint32_t next = r32(globals, record);
+    if (owner == window || !next) {
+      handle = cursor;
+      const uint32_t table = r32(globals, record + 8);
+      if (table && !deref(globals, table)) {
+        State load{};
+        load.r3 = table;
+        InterfaceLib_LoadResource(globals, &load);
+      }
+      return owner == window;
+    }
+    cursor = next;
+  }
+  throw std::runtime_error("invalid auxiliary window list");
+}
+
+void classix_create_aux_window(InterfaceLib::Globals* globals, uint32_t window, uint16_t proc_id) {
+  if (!window || globals->auxWindows.count(window)) return;
+  init_aux_windows(globals);
+  State call{};
+  const uint32_t handle = new_handle(globals, &call, kAuxSize);
+  if (!handle) throw std::bad_alloc();
+  const uint32_t data = deref(globals, handle);
+  w32(globals, data, low_memory_get(globals, kAuxHead, 4));
+  w32(globals, data + 4, window);
+  w32(globals, data + 8, r32(globals, deref(globals, globals->auxWindowDefault) + 8));
+  w32(globals, data + 16, uint32_t(proc_id & 15) << 24);
+  globals->auxWindows.emplace(window, handle);
+  low_memory_set(globals, kAuxHead, handle, 4);
+}
+
+void classix_dispose_aux_window(InterfaceLib::Globals* globals, uint32_t window) {
+  const auto entry = globals->auxWindows.find(window);
+  if (entry == globals->auxWindows.end()) return;
+  const uint32_t target = entry->second;
+  uint32_t previous = 0;
+  uint32_t cursor = low_memory_get(globals, kAuxHead, 4);
+  size_t remaining = globals->auxWindows.size() + 1;
+  while (cursor && cursor != target && remaining--) {
+    const uint32_t data = deref(globals, cursor);
+    if (!data || !valid(globals, data, 4)) break;
+    previous = cursor;
+    cursor = r32(globals, data);
+  }
+  if (cursor == target) {
+    const uint32_t data = deref(globals, target);
+    const uint32_t next = data && valid(globals, data, 4) ? r32(globals, data) : 0;
+    const uint32_t table = data && valid(globals, data, kAuxSize) ? r32(globals, data + 8) : 0;
+    dispose_window_color(globals, table);
+    if (previous) w32(globals, deref(globals, previous), next);
+    else low_memory_set(globals, kAuxHead, next, 4);
+  }
+  globals->auxWindows.erase(entry);
+  dispose_aux_handle(globals, target);
+}
+
+void classix_release_aux_windows(InterfaceLib::Globals* globals) {
+  while (!globals->windowTitleHandles.empty())
+    classix_dispose_window_title(globals, globals->windowTitleHandles.begin()->first);
+  while (!globals->auxWindows.empty())
+    classix_dispose_aux_window(globals, globals->auxWindows.begin()->first);
+  if (globals->auxWindowDefault) {
+    const uint32_t table = r32(globals, deref(globals, globals->auxWindowDefault) + 8);
+    if (table != globals->auxWindowDefaultTable) dispose_nonresource_color(globals, table);
+  }
+  dispose_aux_handle(globals, globals->auxWindowDefault);
+  dispose_aux_handle(globals, globals->auxWindowDefaultTable);
+  globals->auxWindowDefault = globals->auxWindowDefaultTable = 0;
+  low_memory_set(globals, kAuxHead, 0, 4);
+}
+
+void classix_apply_window_resource_color(InterfaceLib::Globals* globals, uint32_t window,
+                                        uint16_t resource_id) {
+  State call{};
+  call.r3 = 0x77637462;  // 'wctb'
+  call.r4 = resource_id;
+  InterfaceLib_GetResource(globals, &call);
+  if (!call.r3) return;
+  call.r4 = call.r3;
+  call.r3 = window;
+  InterfaceLib_SetWinColor(globals, &call);
+}
+
 // MacWindows
 CLASSIX_TOOLBOX(NewWindow) {
   State copy = *state;
@@ -389,6 +559,7 @@ CLASSIX_TOOLBOX(NewWindow) {
   if (state->r3 && valid(globals, state->r5)) window_titles[state->r3] = pstring(globals, state->r5);
 }
 CLASSIX_TOOLBOX(GetNewWindow) {
+  const uint16_t resource_id = state->r3;
   const uint32_t handle = call(InterfaceLib_GetResource, globals, state, {0x57494e44, state->r3 & 0xffff});
   const uint32_t data = deref(globals, handle);
   const uint32_t size = handle_size(globals, state, handle);
@@ -412,6 +583,7 @@ CLASSIX_TOOLBOX(GetNewWindow) {
   create.r9 = r16(globals, data + 12) != 0;
   create.r10 = r32(globals, data + 14);
   InterfaceLib_NewCWindow(globals, &create);
+  if (create.r3) classix_apply_window_resource_color(globals, create.r3, resource_id);
   state->r3 = create.r3;
   if (state->r3) window_titles[state->r3] = pstring(globals, title);
 }
@@ -547,11 +719,74 @@ CLASSIX_TOOLBOX(GetWVariant) {
   const auto found = globals->windowDefinitions.find(state->r3);
   state->r3 = found == globals->windowDefinitions.end() ? 0 : found->second.procID & 0x0f;
 }
-CLASSIX_TOOLBOX(SetWinColor) {}
-CLASSIX_TOOLBOX(GetAuxWin) { out32(globals, state->r4, 0); state->r3 = 0; }
+CLASSIX_TOOLBOX(SetWinColor) {
+  const uint32_t window = state->r3;
+  init_aux_windows(globals);
+  const uint32_t defaultRecord = deref(globals, globals->auxWindowDefault);
+  const uint32_t defaultTable = r32(globals, defaultRecord + 8);
+  const bool forceDefault = state->r4 == 0xffffffff;
+  uint32_t size;
+  uint32_t data = checked_table(globals, state, forceDefault ? defaultTable : state->r4, size);
+  const bool emptyTable = size == 8;
+  const uint32_t table = forceDefault || emptyTable ? defaultTable : state->r4;
+  if (emptyTable) data = checked_table(globals, state, defaultTable, size);
+  if (!window) {
+    w32(globals, defaultRecord + 8, table);
+    if (globals->uiChannel) {
+      std::vector<uint32_t> windows;
+      for (const auto& entry : globals->windowDefinitions) windows.push_back(entry.first);
+      for (uint32_t key : windows) classix_draw_window_def(globals, key);
+    }
+    return;
+  }
+  if (!valid(globals, window, sizeof(InterfaceLib::UGrafPort)))
+    throw std::invalid_argument("invalid window for SetWinColor");
+  classix_create_aux_window(globals, window, 0);
+  const uint32_t auxRecord = deref(globals, globals->auxWindows.at(window));
+  const uint32_t oldTable = r32(globals, auxRecord + 8);
+  if (state->r4 == defaultTable && oldTable != table)
+    dispose_window_color(globals, oldTable);
+  w32(globals, auxRecord + 8, table);
+  auto* port = window_port(globals, window);
+  if (port->IsColor() && size > 8) {
+    uint32_t offset = size - 8;
+    while (offset > 8 && r16(globals, data + offset) != 0) offset -= 8;
+    std::memcpy(&port->color.rgbBgColor, ptr(globals, data + offset + 2), 6);
+  }
+  if (globals->uiChannel) classix_draw_window_def(globals, window);
+}
+CLASSIX_TOOLBOX(GetAuxWin) {
+  if (!valid(globals, state->r4, 4))
+    throw std::invalid_argument("invalid GetAuxWin output");
+  uint32_t handle;
+  const bool found = classix_get_aux_window(globals, state->r3, handle);
+  w32(globals, state->r4, handle);
+  state->r3 = found;
+}
 CLASSIX_TOOLBOX(GetWindowPic) { state->r3 = window_handle(globals, state->r3, offsetof(ClassixWindowRecord, windowPic)); }
 CLASSIX_TOOLBOX(SetWindowPic) { w32(globals, state->r3 + offsetof(ClassixWindowRecord, windowPic), state->r4); }
-CLASSIX_TOOLBOX(GetCWMgrPort) { out32(globals, state->r3, globals->windowManagerPortAddress); }
+CLASSIX_TOOLBOX(GetCWMgrPort) {
+  if (!valid(globals, state->r3, sizeof(Common::UInt32)))
+    throw std::invalid_argument("GetCWMgrPort requires a valid output pointer");
+  if (!globals->quickdrawGlobalsAddress)
+    throw std::runtime_error("GetCWMgrPort requires initialized QuickDraw");
+  if (!globals->colorWindowManagerPortAddress) {
+    auto& previous = globals->grafPorts.GetCurrentPort();
+    auto* port = static_cast<Common::Allocator&>(globals->allocator)
+        .Allocate<InterfaceLib::UGrafPort>("Color Window Manager port");
+    State open{};
+    open.r3 = globals->allocator.ToIntPtr(port);
+    try {
+      InterfaceLib_OpenCPort(globals, &open);
+    } catch (...) {
+      globals->allocator.Deallocate(port);
+      throw;
+    }
+    globals->grafPorts.SetCurrentPort(previous);
+    globals->colorWindowManagerPortAddress = globals->allocator.ToIntPtr(port);
+  }
+  out32(globals, state->r3, globals->colorWindowManagerPortAddress);
+}
 CLASSIX_TOOLBOX(SetDeskCPat) {}
 CLASSIX_TOOLBOX(PaintOne) {
   if (state->r4) {

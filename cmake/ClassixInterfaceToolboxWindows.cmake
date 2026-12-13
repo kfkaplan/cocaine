@@ -1,6 +1,23 @@
 # ClassixInterfaceToolboxWindows patches; included in Classix execution order.
   set(classix_windows_cpp "${classix_compat_dir}/InterfaceLib/MacWindows.cpp")
   file(READ ${classix_windows_cpp} classix_windows_text)
+  foreach(classix_flag_helper ClassixSetWindowHilited ClassixSetWindowVisible)
+    if(NOT classix_windows_text MATCHES "${classix_flag_helper} received an invalid window")
+      string(REGEX REPLACE
+        "(void ${classix_flag_helper}\\(InterfaceLib::Globals\\* globals,\n\t\t\tuint32_t windowAddress, bool [a-z]+\\)\n\t\\{\n)"
+        "\\1\t\tif (!windowAddress || !globals->allocator.IsGuestMemoryAccessible(windowAddress, sizeof(ClassixWindowRecord)))\n\t\t\tthrow std::invalid_argument(\"${classix_flag_helper} received an invalid window\");\n"
+        classix_windows_text "${classix_windows_text}")
+      if(NOT classix_windows_text MATCHES "${classix_flag_helper} received an invalid window")
+        message(FATAL_ERROR "Could not validate ${classix_flag_helper}")
+      endif()
+    endif()
+  endforeach()
+  # Normalize the guard before matching either the stub or the implemented body.
+  # Older generated files may have the guard attached to either form.
+  classix_replace(
+    "\tif (!state->r3 || !globals->allocator.IsGuestMemoryAccessible(state->r3, sizeof(ClassixWindowRecord)))\n\t\tthrow std::invalid_argument(\"SelectWindow received an invalid window\");\n"
+    ""
+    classix_windows_text "${classix_windows_text}")
   classix_replace(
     [=[	// we don't need the point in state->r4
 	InterfaceLib::Rect& dragBounds = *globals->allocator.ToPointer<InterfaceLib::Rect>(state->r5);
@@ -109,6 +126,10 @@
 	classix_recompute_window_visibility(globals);
 	if (!wasVisible) classix_invalidate_window_content(globals, state->r3);
 }]=]
+    classix_windows_text "${classix_windows_text}")
+  classix_replace(
+    "void InterfaceLib_SelectWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n"
+    "void InterfaceLib_SelectWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tif (!state->r3 || !globals->allocator.IsGuestMemoryAccessible(state->r3, sizeof(ClassixWindowRecord)))\n\t\tthrow std::invalid_argument(\"SelectWindow received an invalid window\");\n"
     classix_windows_text "${classix_windows_text}")
   if(classix_windows_text MATCHES "The grow-box decoration does not affect")
     classix_replace(
@@ -292,6 +313,18 @@
     message(FATAL_ERROR "Could not patch Classix window VBL servicing")
   endif()
   classix_prepend_once(classix_windows_text "${classix_windows_text}" "#include \"kernel/classix_window_def.h\"\n")
+  if(NOT classix_windows_text MATCHES "classix_set_window_title\\(globals, state->r3, title\\)")
+    classix_replace(
+      "IPCMessage::SetWindowTitle, state->r3, title);"
+      "IPCMessage::SetWindowTitle, state->r3, title);\n\tclassix_set_window_title(globals, state->r3, title);\n\tclassix_draw_window_def(globals, state->r3);"
+      classix_windows_text "${classix_windows_text}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_init_aux_windows\\(globals\\)")
+    classix_replace(
+      "classix_init_desktop_pattern(globals);"
+      "classix_init_desktop_pattern(globals);\n\tclassix_init_aux_windows(globals);"
+      classix_windows_text "${classix_windows_text}")
+  endif()
   classix_replace(
     "globals->ipc().PerformAction<void>(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, title, createBehind"
     "classix_register_window_def(globals, portAddress, window->procID, window->goAwayFlag != 0, visible);\n\tglobals->ipc().PerformAction<void>(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, title, createBehind"
@@ -300,16 +333,36 @@
     "globals->ipc().PerformAction<void>(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, cppTitle, createBehind"
     "classix_register_window_def(globals, portAddress, static_cast<uint16_t>(state->r7), state->r9 != 0, visible);\n\tglobals->ipc().PerformAction<void>(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, cppTitle, createBehind"
     classix_windows_text "${classix_windows_text}")
-  string(REGEX REPLACE
-    "(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, (title|cppTitle), createBehind, static_cast<uint16_t>\\((window->procID|state->r7)\\)\\);)\n"
-    "\\1\n\tclassix_draw_window_def(globals, portAddress);\n"
-    classix_windows_text "${classix_windows_text}")
+  if(NOT classix_windows_text MATCHES "classix_set_window_title\\(globals, portAddress, title\\)")
+    classix_replace(
+      "classix_register_window_def(globals, portAddress, window->procID"
+      "classix_set_window_title(globals, portAddress, title);\n\tclassix_register_window_def(globals, portAddress, window->procID"
+      classix_windows_text "${classix_windows_text}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_set_window_title\\(globals, portAddress, cppTitle\\)")
+    classix_replace(
+      "classix_register_window_def(globals, portAddress, static_cast<uint16_t>(state->r7)"
+      "classix_set_window_title(globals, portAddress, cppTitle);\n\tclassix_register_window_def(globals, portAddress, static_cast<uint16_t>(state->r7)"
+      classix_windows_text "${classix_windows_text}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_draw_window_def\\(globals, portAddress\\)")
+    string(REGEX REPLACE
+      "(IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, (title|cppTitle), createBehind, static_cast<uint16_t>\\((window->procID|state->r7)\\)\\);)\n"
+      "\\1\n\tclassix_draw_window_def(globals, portAddress);\n"
+      classix_windows_text "${classix_windows_text}")
+  endif()
   string(REGEX MATCHALL "classix_draw_window_def\\(globals, portAddress\\)"
     classix_window_definition_draws "${classix_windows_text}")
   list(LENGTH classix_window_definition_draws classix_window_definition_draw_count)
   if(NOT classix_window_definition_draw_count EQUAL 2)
     message(FATAL_ERROR
       "Could not connect both Classix window-definition draw paths: found ${classix_window_definition_draw_count}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_apply_window_resource_color\\(globals, portAddress, resourceId\\)")
+    classix_replace(
+      "IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, title, createBehind, static_cast<uint16_t>(window->procID));\n\tclassix_draw_window_def(globals, portAddress);"
+      "IPCMessage::CreateWindow, portAddress, surfaceId, rect, visible, title, createBehind, static_cast<uint16_t>(window->procID));\n\tclassix_apply_window_resource_color(globals, portAddress, resourceId);\n\tclassix_draw_window_def(globals, portAddress);"
+      classix_windows_text "${classix_windows_text}")
   endif()
   classix_replace(
     "IPCMessage::ResizeWindow, state->r3, surfaceId, bounds);"
@@ -334,6 +387,18 @@
     classix_replace(
       "globals->windowProcIDs.erase(windowKey);"
       "globals->windowProcIDs.erase(windowKey);\n\tclassix_dispose_dialog_controls(globals, windowKey);"
+      classix_windows_text "${classix_windows_text}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_dispose_aux_window\\(globals, windowKey\\)")
+    classix_replace(
+      "globals->windowProcIDs.erase(windowKey);"
+      "globals->windowProcIDs.erase(windowKey);\n\tclassix_dispose_aux_window(globals, windowKey);"
+      classix_windows_text "${classix_windows_text}")
+  endif()
+  if(NOT classix_windows_text MATCHES "classix_dispose_window_title\\(globals, windowKey\\)")
+    classix_replace(
+      "classix_dispose_aux_window(globals, windowKey);"
+      "classix_dispose_aux_window(globals, windowKey);\n\tclassix_dispose_window_title(globals, windowKey);"
       classix_windows_text "${classix_windows_text}")
   endif()
   if(NOT classix_windows_text MATCHES "ClassixWindowRefConAddress")

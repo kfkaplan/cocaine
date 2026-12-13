@@ -95,6 +95,8 @@ int main(int argc, char** argv) {
   const auto get1 = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_Get1Resource"));
   const auto getResInfo = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetResInfo"));
   const auto detachResource = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_DetachResource"));
+  const auto releaseResource = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_ReleaseResource"));
+  const auto callUniversalProc = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CallUniversalProc"));
   const auto countResources = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CountResources"));
   const auto count1Resources = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_Count1Resources"));
   const auto getIndResource = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetIndResource"));
@@ -115,6 +117,9 @@ int main(int argc, char** argv) {
   const auto getCTable = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetCTable"));
   const auto disposeCTable = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_DisposeCTable"));
   const auto getNewDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetNewDialog"));
+  const auto newDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_NewDialog"));
+  const auto newColorDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_NewColorDialog"));
+  const auto newHandleClear = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_NewHandleClear"));
   const auto disposeDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_DisposeDialog"));
   const auto drawDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_DrawDialog"));
   const auto updateDialog = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_UpdateDialog"));
@@ -179,12 +184,12 @@ int main(int argc, char** argv) {
   const auto closeWindow = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CloseWindow"));
   const auto sendBehind = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_SendBehind"));
   const auto unload = reinterpret_cast<Unload>(dlsym(library, "LibraryUnload"));
-  if (!load || !get || !get1 || !getResInfo || !detachResource ||
+  if (!load || !get || !get1 || !getResInfo || !detachResource || !releaseResource || !callUniversalProc ||
       !countResources || !count1Resources ||
       !getIndResource || !get1IndResource || !useResFile || !closeResFile ||
       !resError || !setResLoad || !loadResource || !readPartialResource || !setPalette ||
       !getMenuBar || !setMenuBar || !checkItem || !setItemMark || !getItemMark || !disposeHandle ||
-      !getCTable || !disposeCTable || !getNewDialog ||
+      !getCTable || !disposeCTable || !getNewDialog || !newDialog || !newColorDialog || !newHandleClear ||
       !disposeDialog || !drawDialog || !updateDialog || !countDITL || !findDialogItem ||
       !getDialogItem || !setDialogItem || !getDialogItemText || !setDialogItemText || !selectDialogItemText || !setDialogDefaultItem ||
       !setDialogCancelItem || !stdFilter || !modalDialog || !alert || !paramText ||
@@ -246,6 +251,82 @@ int main(int argc, char** argv) {
   auto* globals = load(&allocator, &managers);
 
   auto& colorAllocator = static_cast<Common::Allocator&>(allocator);
+  {
+    auto resource = [&] {
+      PPCVM::MachineState state{};
+      state.r3 = 0x4d494449;
+      state.r4 = 7;
+      get(globals, &state);
+      return state.r3;
+    };
+    auto errorCode = [&] {
+      PPCVM::MachineState state{};
+      resError(globals, &state);
+      return static_cast<int16_t>(state.r3);
+    };
+    const uint32_t first = resource();
+    auto* entry = managers.ResourceManager().ResourceForHandle(first);
+    if (!entry || entry->savedResourceData.size() != 4) return 168;
+    entry->resourceChanged = true;
+    PPCVM::MachineState state{};
+    state.r3 = first;
+    releaseResource(globals, &state);
+    if (errorCode() != -198 || !allocator.GetDetails(first)) return 169;
+    entry->resourceChanged = false;
+    entry->begin()[0] = 'X';
+    const auto original = allocator.GetDetails(first);
+    state.r3 = first;
+    releaseResource(globals, &state);
+    if (errorCode() || allocator.GetDetails(first) == original ||
+        managers.ResourceManager().ResourceForHandle(first)) return 170;
+    state.r3 = first;
+    releaseResource(globals, &state);
+    if (errorCode() != -192) return 171;
+    const uint32_t reloaded = resource();
+    entry = managers.ResourceManager().ResourceForHandle(reloaded);
+    if (!entry || std::memcmp(entry->begin(), "MThd", 4) ||
+        allocator.GetDetails(reloaded) == original) return 172;
+
+    auto code = colorAllocator.AllocateAuto("ReleaseResource callback", 32);
+    auto* bytes = code.ToPointer<uint8_t>();
+    auto descriptor = colorAllocator.AllocateAuto("ReleaseResource routine descriptor",
+        sizeof(InterfaceLib::RoutineDescriptor) + sizeof(InterfaceLib::RoutineRecord));
+    std::memset(descriptor.ToPointer<void>(), 0,
+        sizeof(InterfaceLib::RoutineDescriptor) + sizeof(InterfaceLib::RoutineRecord));
+    auto* routine = descriptor.ToPointer<InterfaceLib::RoutineDescriptor>();
+    routine->goMixedModeTrap = 0xaafe;
+    routine->routineRecords[0].procInfo = 0x3f1;
+    routine->routineRecords[0].procDescriptor = allocator.ToIntPtr(bytes);
+    for (bool stub : {false, true}) {
+      const uint32_t handle = resource();
+      const auto allocation = allocator.GetDetails(handle);
+      put16(bytes, 0, 0x2f3c); // move.l #handle,-(sp)
+      put32(bytes, 2, handle);
+      size_t offset = 6;
+      if (stub) {
+        put16(bytes, offset, 0x4eb9); // jsr synthetic toolbox entry
+        put32(bytes, offset + 2, 0xff00a9a3);
+        offset += 6;
+      } else {
+        put16(bytes, offset, 0xa9a3);
+        offset += 2;
+      }
+      put16(bytes, offset, 0x3038); // move.w ResErr,d0
+      put16(bytes, offset + 2, 0x0a60);
+      put16(bytes, offset + 4, 0x48c0); // ext.l d0
+      put16(bytes, offset + 6, 0x4e75);
+      state = {};
+      state.r3 = allocator.ToIntPtr(routine);
+      state.r4 = 0x3f1;
+      callUniversalProc(globals, &state);
+      if (state.r3 || allocator.GetDetails(handle) == allocation ||
+          managers.ResourceManager().ResourceForHandle(handle)) return 173;
+    }
+    if (!resource()) return 174;
+    state = {};
+    releaseResource(globals, &state);
+    if (errorCode() != -192) return 175;
+  }
   {
     auto storage = colorAllocator.AllocateAuto("menu mark test handle", 32);
     auto* bytes = storage.ToPointer<uint8_t>();
@@ -1419,6 +1500,48 @@ int main(int argc, char** argv) {
     allocator.Deallocate(entry);
     paletteCall.r3 = previousPort;
     setPort(globals, &paletteCall);
+    auto* emptyBounds = colorAllocator.Allocate<InterfaceLib::Rect>("empty dialog bounds");
+    emptyBounds->top = 50; emptyBounds->left = 60;
+    emptyBounds->bottom = 150; emptyBounds->right = 260;
+    auto* dialogStack = colorAllocator.Allocate("NewDialog argument stack", 60);
+    std::memset(dialogStack, 0, 60);
+    put32(dialogStack, 24, 0xdeadbeef);
+    PPCVM::MachineState emptyList{};
+    emptyList.r3 = 2;
+    newHandleClear(globals, &emptyList);
+    const uint32_t emptyHandle = emptyList.r3;
+    if (!emptyHandle) return 122;
+    const uint32_t emptyData = allocator.ToPointer<Common::UInt32>(emptyHandle)->Get();
+    put16(allocator.ToPointer<uint8_t>(emptyData), 0, 0xffff);
+    for (Call create : {newDialog, newColorDialog}) {
+      for (uint32_t items : {0u, emptyHandle}) {
+        put32(dialogStack, 56, items);
+        PPCVM::MachineState empty{};
+        empty.r1 = allocator.ToIntPtr(dialogStack);
+        empty.r4 = allocator.ToIntPtr(emptyBounds);
+        empty.r7 = 2;
+        empty.r8 = 0xffffffff;
+        empty.r10 = 0x76543210;
+        create(globals, &empty);
+        const uint32_t window = empty.r3;
+        Common::UInt32 list, refcon;
+        if (!window ||
+            !allocator.ReadGuestMemory(window + 156, &list, sizeof(list)) ||
+            (items ? !list.Get() : list.Get() != 0) ||
+            !allocator.ReadGuestMemory(window + 152, &refcon, sizeof(refcon)) ||
+            refcon.Get() != 0x76543210) return 123;
+        countDITL(globals, &empty);
+        if (empty.r3 != 0) return 124;
+        empty.r3 = window;
+        drawDialog(globals, &empty);
+        empty.r3 = window;
+        disposeDialog(globals, &empty);
+      }
+    }
+    emptyList.r3 = emptyHandle;
+    disposeHandle(globals, &emptyList);
+    allocator.Deallocate(dialogStack);
+    allocator.Deallocate(emptyBounds);
     dialogState = {};
     dialogState.r3 = 302;
     dialogState.r5 = 0xffffffff;

@@ -156,6 +156,14 @@ struct HostWindow {
   // Moves and resizes asked of the guest, and what they should come to.
   int32_t expectX = 0, expectY = 0;
   double expectUntil = 0;
+  // Every place asked of it lately, with when: a report of any of them is
+  // the guest doing as asked, however late or out of order it comes.
+  struct Asked {
+    int32_t x, y;
+    double at;
+  };
+  std::vector<Asked> asked;
+  double userMoved = 0;  // when the person last moved the native window
   uint32_t expectW = 0, expectH = 0;
   double expectSizeUntil = 0;
   bool mirrorMove = false, mirrorSize = false;  // the Mac moved or resized it
@@ -202,6 +210,10 @@ void send_record(const std::array<int32_t, 6>& record) {
   CocaineIntegratedView* captureView;
   uint32_t captureFrame;
   bool captured;
+  // The active guest program's system UI mode and options (Leopard's full
+  // screen), and the presentation options last set from them.
+  uint32_t guestUIMode, guestUIOptions;
+  NSApplicationPresentationOptions presented;
   bool holding;  // the Mac's pointer is hidden and held for the guest
   // A mouse button held in a native window.
   uint32_t downWindow;
@@ -364,6 +376,9 @@ void send_record(const std::array<int32_t, 6>& record) {
     chosen = std::move(menus);
   }
   closedir(directory);
+  guestUIMode = chosenPath.empty() ? 0 : chosen.ui_mode;
+  guestUIOptions = chosenPath.empty() ? 0 : chosen.ui_options;
+  [self updatePresentation];
   if (chosenPath.empty() || (chosenPath == menuPath && chosenText == menuText)) return;
   menuPath = std::move(chosenPath);
   menuText = std::move(chosenText);
@@ -545,7 +560,8 @@ void send_record(const std::array<int32_t, 6>& record) {
   CFDataSetLength(copy, (CFIndex)(row * (y1 - y0)));
   UInt8* to = CFDataGetMutableBytePtr(copy);
   for (int32_t r = y0; r < y1; ++r)
-    memcpy(to + row * (r - y0), displayPixels + ((size_t)r * dw + x0) * 4, row);
+    copy_guest_pixels(to + row * (r - y0), displayPixels + ((size_t)r * dw + x0) * 4, row,
+                      display->big_endian);
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   if (__atomic_load_n(&display->frame, __ATOMIC_RELAXED) != before) {
     CFRelease(copy);
@@ -555,9 +571,7 @@ void send_record(const std::array<int32_t, 6>& record) {
   CGDataProviderRef data = CGDataProviderCreateWithCFData(copy);
   CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
   CGImageRef image = CGImageCreate(x1 - x0, y1 - y0, 8, 32, row, space,
-                                   (CGBitmapInfo)kCGImageAlphaNoneSkipFirst |
-                                       (display->big_endian ? kCGBitmapByteOrder32Big
-                                                            : kCGBitmapByteOrder32Little),
+                                   (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
                                    data, NULL, false, kCGRenderingIntentDefault);
   CGColorSpaceRelease(space);
   CGDataProviderRelease(data);
@@ -644,6 +658,11 @@ void send_record(const std::array<int32_t, 6>& record) {
   window.acceptsMouseMovedEvents = YES;
   window.hidesOnDeactivate = NO;
   window.hasShadow = YES;
+  // Guest pictures are sRGB: in an sRGB window Core Animation shows them as
+  // they are and the Mac matches them to the display on the GPU; in the
+  // display's own space it matched every pixel on the CPU (see
+  // copy_guest_pixels).
+  window.colorSpace = NSColorSpace.sRGBColorSpace;
   hw.view = [self makeView:wid size:size];
   window.contentView = hw.view;
   [window makeFirstResponder:hw.view];
@@ -683,20 +702,23 @@ void send_record(const std::array<int32_t, 6>& record) {
     if (!image) return;
     hw.displayFrame = used;
   } else {
-    CFDataRef copy = CFDataCreate(NULL, (const UInt8*)(s + 1), (CFIndex)bytes);
+    const bool big = (flags & kIntegratedSurfaceBigEndian) != 0;
+    CFMutableDataRef copy = CFDataCreateMutable(NULL, (CFIndex)bytes);
+    if (copy) {
+      CFDataSetLength(copy, (CFIndex)bytes);
+      copy_guest_pixels(CFDataGetMutableBytePtr(copy), s + 1, (size_t)bytes, big);
+    }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (!copy || __atomic_load_n(&s->sequence, __ATOMIC_RELAXED) != sequence) {
       if (copy) CFRelease(copy);
       return;
     }
-    const bool big = (flags & kIntegratedSurfaceBigEndian) != 0;
     CGDataProviderRef data = CGDataProviderCreateWithCFData(copy);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     // Leopard's window backing stores carry real, premultiplied alpha: rounded
     // corners and translucent panels show the Mac's desktop through them.
     image = CGImageCreate(width, height, 8, 32, (size_t)width * 4, space,
-                          (CGBitmapInfo)kCGImageAlphaPremultipliedFirst |
-                              (big ? kCGBitmapByteOrder32Big : kCGBitmapByteOrder32Little),
+                          (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
                           data, NULL, false, kCGRenderingIntentDefault);
     CGColorSpaceRelease(space);
     CGDataProviderRelease(data);
@@ -773,12 +795,32 @@ void send_record(const std::array<int32_t, 6>& record) {
 // The guest put a window somewhere new. A move asked of it from here is
 // already shown; one the guest made itself (centring a dialog, say) moves
 // the native window as far.
+//
+// Two sources report the guest's position: the published pixels, at once,
+// and the window list, from a guest helper that can lag a tenth of a second
+// or more behind a busy program. While the person drags a native window it is
+// asked to follow up to 30 times a second, so the list kept reporting places
+// the pixels had already passed; each looked like the guest moving its window
+// back, and the native window jumped back and forth (QuickTime Player while
+// playing). So a report of any place recently asked is only noted, and the
+// guest is taken to be where it was last asked to go; and while the person
+// is moving the native window, it is where they put it.
 - (void)guestMoved:(HostWindow&)hw window:(uint32_t)wid x:(int32_t)x y:(int32_t)y {
+  if (x == hw.guestX && y == hw.guestY) return;
+  const double now = now_seconds();
+  std::erase_if(hw.asked, [&](const HostWindow::Asked& a) { return now - a.at > 2.0; });
+  for (const HostWindow::Asked& a : hw.asked) {
+    if (a.x == x && a.y == y) {
+      hw.guestX = hw.asked.back().x;
+      hw.guestY = hw.asked.back().y;
+      if (hw.expectUntil && x == hw.expectX && y == hw.expectY) hw.expectUntil = 0;
+      return;
+    }
+  }
   const int32_t dx = x - hw.guestX, dy = y - hw.guestY;
   hw.guestX = x;
   hw.guestY = y;
-  if (!dx && !dy) return;
-  const double now = now_seconds();
+  if (now - hw.userMoved < 0.5) return;
   if (hw.expectUntil) {
     if ((x == hw.expectX && y == hw.expectY) || now > hw.expectUntil) hw.expectUntil = 0;
     return;
@@ -815,6 +857,7 @@ void send_record(const std::array<int32_t, 6>& record) {
       hw.expectY = y;
       hw.expectUntil = now + 1.5;
       hw.lastSent = now;
+      hw.asked.push_back({x, y, now});
     }
   }
   if (hw.mirrorSize) {
@@ -841,7 +884,10 @@ void send_record(const std::array<int32_t, 6>& record) {
 }
 - (void)windowDidMove:(NSNotification*)note {
   if (programmatic) return;
-  if (HostWindow* hw = [self hostWindowFor:note.object id:nullptr]) hw->mirrorMove = true;
+  if (HostWindow* hw = [self hostWindowFor:note.object id:nullptr]) {
+    hw->mirrorMove = true;
+    hw->userMoved = now_seconds();
+  }
 }
 - (void)windowDidResize:(NSNotification*)note {
   if (programmatic) return;
@@ -956,6 +1002,40 @@ void send_record(const std::array<int32_t, 6>& record) {
   }
 }
 
+// The Dock and menu bar as Leopard would have them: hidden while a program
+// has captured the display, else as the active program's system UI mode
+// says (SetSystemUIMode, which full screen in Carbon and Cocoa calls).
+// "Suppressed" modes show them again when the pointer goes to them, as the
+// Mac's auto-hide does. Only what is shown changes: process switching and
+// force quit stay the Mac's.
+- (void)updatePresentation {
+  enum : uint32_t {
+    kUIModeContentSuppressed = 1, kUIModeContentHidden = 2, kUIModeAllHidden = 3,
+    kUIModeAllSuppressed = 4, kUIOptionAutoShowMenuBar = 1,
+  };
+  NSApplicationPresentationOptions want = NSApplicationPresentationDefault;
+  if (captured) {
+    want = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+  } else {
+    switch (guestUIMode) {
+      case kUIModeContentSuppressed: want = NSApplicationPresentationAutoHideDock; break;
+      case kUIModeContentHidden: want = NSApplicationPresentationHideDock; break;
+      case kUIModeAllHidden:
+        want = NSApplicationPresentationHideDock |
+               ((guestUIOptions & kUIOptionAutoShowMenuBar) ? NSApplicationPresentationAutoHideMenuBar
+                                                           : NSApplicationPresentationHideMenuBar);
+        break;
+      case kUIModeAllSuppressed:
+        want = NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar;
+        break;
+      default: break;
+    }
+  }
+  if (want == presented) return;
+  presented = want;
+  NSApp.presentationOptions = want;
+}
+
 // A program that captures the display (a fullscreen game) has it shown
 // whole, filling the Mac's main screen, with the Dock and menu bar hidden;
 // its windows come back when it lets go.
@@ -976,18 +1056,19 @@ void send_record(const std::array<int32_t, 6>& record) {
         captureWindow.acceptsMouseMovedEvents = YES;
         captureWindow.hidesOnDeactivate = NO;
         captureWindow.backgroundColor = NSColor.blackColor;
+        captureWindow.colorSpace = NSColorSpace.sRGBColorSpace;  // as createWindow's
         captureView = [self makeView:kCaptureView size:main_screen_frame().size];
         captureWindow.contentView = captureView;
       }
       [captureWindow setFrame:main_screen_frame() display:NO];
       captureFrame = 0;
       for (auto& entry : *windows) [entry.second.window orderOut:nil];
-      NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+      [self updatePresentation];
       [captureWindow makeKeyAndOrderFront:nil];
       [captureWindow makeFirstResponder:captureView];
     } else {
       [captureWindow orderOut:nil];
-      NSApp.presentationOptions = NSApplicationPresentationDefault;
+      [self updatePresentation];
     }
   }
   if (!captured || !display) return;

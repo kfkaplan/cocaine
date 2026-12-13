@@ -34,6 +34,10 @@ const char* const kSystemDirs[] = {
     // such as where TMPDIR points, is used as it is: see host_path.)
     "/var/folders", "/private/var/folders",
     "/var/log", "/private/var/log",
+    // The Security framework's module directory (MDS): the system copy
+    // securityd builds and each user's copy of it. Leopard's format, so it
+    // stays with Leopard rather than in this Mac's /var/tmp.
+    "/var/tmp/mds", "/private/var/tmp/mds",
 };
 // Looked up in the system root first, and on the host if not found there, so
 // that both the old system's applications and the user's own are reachable.

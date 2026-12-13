@@ -1,8 +1,7 @@
 #pragma once
 
 // CFM libraries that classic applications import but this runtime has no
-// device behind, such as QuickTime (no movie can be opened). Each export
-// answers as a Mac without that capability would.
+// device behind. QuickTimeLib is provided separately by the Leopard bridge.
 
 #include <string>
 

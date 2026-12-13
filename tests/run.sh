@@ -11,8 +11,27 @@ set -u
 
 cocaine=${1:?usage: run.sh <path to cocaine> [work directory]}
 here=$(cd "$(dirname "$0")" && pwd)
+checkout=$(cd "$here/.." && pwd)
 work=${2:-$(mktemp -d)}
 mkdir -p "$work"
+
+# Guests never see this Mac's own ~/Library: cocaine keeps theirs in the
+# system root. The launcher keeps its checkout there, so a guest handed a test
+# file from it, or started in or writing to a folder in it, would find
+# nothing. Then the tests run from a copy, with a work folder, in the
+# temporary folder, which guests see as it is; removed at the end.
+case "$here/" in
+  "$HOME/Library/"*)
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/cocaine-tests.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    cp -R "$here" "$stage/tests"
+    here=$stage/tests
+    case "$work/" in
+      "$HOME/Library/"*) work=$stage/work && mkdir -p "$work" ;;
+    esac
+    cd "$stage" || exit 1
+    ;;
+esac
 
 pass=0
 fail=0
@@ -92,7 +111,7 @@ for entry in hello:native t_int:native t_fp:native t_fma:native t_altivec:native
 done
 
 # Real Mac OS X programs, run from an imported system root if there is one.
-root=$here/../sysroots/10.5
+root=$checkout/sysroots/10.5
 # real <arch> <expected output> <program inside the root> [arguments...]
 real() {
   arch=$1 expected=$2 program=$3
@@ -290,6 +309,42 @@ if [ -f "$root/usr/lib/dyld" ]; then
         drop_noise "$log"
         cat "$log"
         fail=$((fail + 1))
+      fi
+      # Asynchronous file I/O, which QuickTime reads movie data with.
+      log="$work/aio-$arch.log"
+      actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
+        "$root/usr/bin/python2.5" -c "$(cat "$here/guest/aio.py")" 2>"$log")
+      status=$?
+      if [ "$status" -eq 0 ] && [ "$actual" = "aio ok" ]; then
+        echo "ok    $arch asynchronous I/O"
+        pass=$((pass + 1))
+      else
+        echo "FAIL  $arch asynchronous I/O: $actual"
+        drop_noise "$log"
+        cat "$log"
+        fail=$((fail + 1))
+      fi
+      # Use Leopard's own sample movie, without changing its media.
+      if [ -f "$root/System/Library/Compositions/Fish.mov" ]; then
+        for movie_mode in path descriptor; do
+          log="$work/quicktime-movie-$arch-$movie_mode.log"
+          actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
+            "$root/usr/bin/python2.5" -c "$(cat "$here/guest/quicktime-movie.py")" \
+            "$movie_mode" 2>"$log")
+          status=$?
+          if [ "$status" -eq 0 ] && [ "$actual" = "QuickTime movie ok" ]; then
+            echo "ok    $arch QuickTime movie frames ($movie_mode)"
+            pass=$((pass + 1))
+          else
+            echo "FAIL  $arch QuickTime movie frames ($movie_mode): $actual"
+            drop_noise "$log"
+            cat "$log"
+            fail=$((fail + 1))
+          fi
+        done
+      else
+        echo "skip  $arch QuickTime movie frames (Fish.mov not installed)"
+        skip=$((skip + 1))
       fi
       # Several permission questions in one system call, as Carbon asks them.
       log="$work/access-extended-$arch.log"

@@ -13,6 +13,7 @@
 #include "common.h"
 #include "cpu/ppc/ppc.h"
 #include "cpu/x86/x86.h"
+#include "kernel/aio.h"
 #include "kernel/paths.h"
 #include "macho/macho.h"
 #include "mem/guest_memory.h"
@@ -205,7 +206,12 @@ class Process {
   int run_ppc(Thread& t);
   int run_x86(Thread& t);
   void report_stats() const;
-  void dump_registers(const Thread& t) const;
+  void dump_registers(const Thread& t, FILE* out = stderr) const;
+  void watch_for_thread_dump();  // SIGINFO writes the guest threads to a file; so does a hang
+  bool write_thread_dump(const std::string& path);
+  // Samples where every thread's host code is for `seconds`, named by guest
+  // instruction (library + offset) or host function, into `path`.
+  bool write_profile(const std::string& path, double seconds);
   // The mapped library holding guest address `pc`, and how far into it, for crash reports.
   const char* image_of(u32 pc, u32& offset) const;
 
@@ -235,9 +241,14 @@ class Process {
   int open_appledouble_fork(const std::string& host, int flags);
   int open_resolver_config(const std::string& host, int flags);
   SysRet sys_socket_call(u32 num, SysArgs& a);
+  SysRet sys_aio(u32 num, SysArgs& a);  // aio.cpp
+  bool aio_finish(AioRequest& request);
+  int aio_release(u32 guest);
+  void aio_fork_child();
   int route_socket(int fd) const;
   SysRet sys_route_io(int fd, u32 buf, u32 len, bool writing);
-  void write_stat(u32 buf, const struct stat& st, bool wide);
+  void write_stat(u32 buf, const struct stat& st, bool wide, bool root_owned = false);
+  bool shown_as_root(const std::string& host) const;
   u32 machdep_call(Thread& t, u32 num, SysArgs& a);
   void ppc_fast_trap(Thread& t, u32 num);
 
@@ -282,6 +293,9 @@ class Process {
   bool read_image(MappedImage& img);
   std::vector<MappedImage> images_;
   mutable std::mutex images_mu_;
+  // guest_symbol's found answers (the menu bridge asks dozens of times a
+  // run-loop turn, and each search walks every library's exports).
+  std::map<std::string, u32> symbol_cache_;
   u32 scratch_at_ = 0, scratch_left_ = 0;
 
   // ---- commpage.cpp ----
@@ -309,6 +323,11 @@ class Process {
   std::vector<u8> display_conversion_;
   std::mutex publish_mu_;
   std::atomic<u64> hook_published_ns_{0};  // when publish_display last ran
+  // The main thread's event loop, for spotting a hang: whether it is waiting
+  // for a message now, and when it last stopped waiting (0: it never has).
+  std::atomic<bool> main_waiting_{false};
+  std::atomic<bool> session_root_{false};  // this process started the session's server
+  std::atomic<u64> main_busy_since_ns_{0};
   bool publish_changed();  // with publish_mu_ held
   u32 map_memory_entry(u32 entry, u64 addr, u64 size, u32 flags, u64 offset, bool copy, u32 prot,
                        u32 max_prot, u32 inherit, u32& at);
@@ -429,6 +448,7 @@ class Process {
   std::string session_name_;  // empty until the session has a server
   std::mutex semaphores_mu_;
   std::set<u32> semaphores_;
+  AioTable aio_;  // asynchronous I/O not yet collected
   std::atomic<uint32_t*> pacing_control_{nullptr};
   // For a guest told it is root: the user and group it has since switched
   // itself to (real and effective of each). A daemon drops to a lesser user

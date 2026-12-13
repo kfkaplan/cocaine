@@ -999,6 +999,44 @@ bool LeopardClassicQuickDraw::set_entries(int16_t start, std::span<const uint8_t
   return true;
 }
 
+bool LeopardClassicQuickDraw::protect_entry(int16_t index, bool protect,
+                                            std::vector<uint8_t>& color_table) {
+  return change_color_entry("ProtectEntry", index, protect, color_table);
+}
+
+bool LeopardClassicQuickDraw::reserve_entry(int16_t index, bool reserve,
+                                            std::vector<uint8_t>& color_table) {
+  return change_color_entry("ReserveEntry", index, reserve, color_table);
+}
+
+bool LeopardClassicQuickDraw::change_color_entry(const char* name, int16_t index, bool enabled,
+                                                 std::vector<uint8_t>& color_table) {
+  const uint32_t routine = process_.guest_symbol(name);
+  if (!routine || color_table.size() != 8 + 256 * 8 ||
+      !select_surface(screen_width_, screen_height_, screen_width_, color_table, true) ||
+      !select_world()) {
+    std::fprintf(stderr, "cocaine: Leopard QuickDraw %s is unavailable\n", name);
+    return false;
+  }
+  GuestMemory& mem = process_.memory();
+  if (!mem.range_ok(palette_handle_, 4, GuestMemory::kRead)) {
+    std::fprintf(stderr, "cocaine: invalid Leopard QuickDraw palette handle\n");
+    return false;
+  }
+  const uint32_t table = mem.r32(palette_handle_);
+  if (!mem.copy_out(table, color_table.data(), color_table.size())) {
+    std::fprintf(stderr, "cocaine: cannot synchronize Leopard QuickDraw entry flags\n");
+    return false;
+  }
+  uint32_t ignored;
+  if (!call(routine, {(uint32_t)(int32_t)index, enabled ? 1u : 0u}, ignored)) return false;
+  if (!mem.copy_in(color_table.data(), table, color_table.size())) {
+    std::fprintf(stderr, "cocaine: cannot read Leopard QuickDraw entry flags\n");
+    return false;
+  }
+  return true;
+}
+
 bool LeopardClassicQuickDraw::set_pixel(int16_t x, int16_t y,
                                        const std::array<uint16_t, 3>& color, uint8_t& index) {
   const int screen_x = (int)x - origin_h_, screen_y = (int)y - origin_v_;
@@ -1136,54 +1174,74 @@ bool LeopardClassicQuickDraw::paint_region(const ClassicClip& region, const Clas
   return true;
 }
 
-bool LeopardClassicQuickDraw::fill_color_region(
-    const ClassicClip& region, const ClassicClip& clip, std::span<const uint8_t> pattern,
-    int16_t pen_width, int16_t pen_height, int16_t pen_mode, bool pen_visible,
-    const std::array<uint16_t, 3>& foreground, const std::array<uint16_t, 3>& background,
-    const std::array<uint8_t, 8>& pen_pattern, const std::array<uint8_t, 8>& background_pattern,
-    std::span<uint8_t> screen) {
-  classic_pixpat::Layout layout;
-  if (!classic_pixpat::layout(pattern, layout)) {
-    std::fprintf(stderr, "cocaine: invalid Classic QuickDraw pixel pattern\n");
+bool LeopardClassicQuickDraw::make_pixel_pattern(
+    const std::array<uint16_t, 3>* color, ClassicPixelPattern& pattern) {
+  const uint32_t allocate = process_.guest_symbol("NewPixPat");
+  const uint32_t make_rgb = process_.guest_symbol("MakeRGBPat");
+  const uint32_t size = process_.guest_symbol("GetHandleSize");
+  const uint32_t dispose = process_.guest_symbol("DisposePixPat");
+  if (!allocate || !size || !dispose || (color && !make_rgb)) {
+    std::fprintf(stderr, "cocaine: Leopard QuickDraw pixel pattern allocation is unavailable\n");
     return false;
   }
-  if (!layout.map) {
-    const uint32_t fill = process_.guest_symbol("FillRgn");
-    if (!fill) {
-      std::fprintf(stderr, "cocaine: Leopard QuickDraw FillRgn is unavailable\n");
-      return false;
-    }
-    if (!make_region(region, paint_region_, 0, 0) || !install_clip(clip) ||
-        !prepare_draw(pen_width, pen_height, pen_mode, pen_visible, foreground, background,
-                      pen_pattern, background_pattern, screen)) return false;
-    if (!process_.memory().copy_out(scratch_ + 48, pattern.data() + 20, 8)) {
-      std::fprintf(stderr, "cocaine: cannot copy Classic monochrome pixel pattern\n");
-      return false;
-    }
-    uint32_t ignored;
-    if (!call(fill, {paint_region_, scratch_ + 48}, ignored) ||
-        !finish_draw(pen_visible, screen)) return false;
-    if (recording_region_) {
-      recording_drew_ = !region.empty() || recording_drew_;
-      for (const auto& rect : region)
-        record_region_bounds(rect[0], rect[1], rect[2], rect[3]);
-    }
-    return true;
+  uint32_t handle = 0, ignored = 0;
+  if (!call(allocate, {}, handle) || !handle) {
+    std::fprintf(stderr, "cocaine: cannot allocate Leopard QuickDraw pixel pattern\n");
+    return false;
+  }
+  GuestMemory& mem = process_.memory();
+  bool ok = true;
+  if (color) {
+    for (unsigned i = 0; i < 3; ++i) mem.w16(scratch_ + i * 2, (*color)[i]);
+    ok = call(make_rgb, {handle, scratch_}, ignored);
+  }
+  auto copy_handle = [&](uint32_t part, std::vector<uint8_t>& bytes, uint32_t minimum) {
+    uint32_t length = 0;
+    if (!part || !call(size, {part}, length) ||
+        length < minimum || length > 16 * 1024 * 1024) return false;
+    bytes.resize(length);
+    return !length || mem.copy_in(bytes.data(), mem.r32(part), length);
+  };
+  if (ok) ok = copy_handle(handle, pattern.record, 28);
+  if (ok) {
+    const uint32_t record = mem.r32(handle), map = mem.r32(record + 2);
+    ok = copy_handle(map, pattern.map, 50) &&
+         copy_handle(mem.r32(record + 6), pattern.pixels, 0) &&
+         copy_handle(mem.r32(mem.r32(map) + 42), pattern.table, 8);
+  }
+  if (!ok) std::fprintf(stderr, "cocaine: cannot snapshot Leopard QuickDraw pixel pattern\n");
+  if (!call(dispose, {handle}, ignored)) ok = false;
+  return ok;
+}
+
+bool LeopardClassicQuickDraw::set_pixel_patterns(
+    std::span<const uint8_t> pen, std::span<const uint8_t> background) {
+  pen_pixel_pattern_.assign(pen.begin(), pen.end());
+  background_pixel_pattern_.assign(background.begin(), background.end());
+  return true;
+}
+
+bool LeopardClassicQuickDraw::load_pixel_pattern(
+    std::span<const uint8_t> pattern, const std::array<uint16_t, 3>& foreground,
+    const std::array<uint16_t, 3>& background, uint32_t& handle) {
+  classic_pixpat::Layout layout;
+  if (!classic_pixpat::layout(pattern, layout) || !layout.map) {
+    std::fprintf(stderr, "cocaine: invalid Classic QuickDraw pixel pattern\n");
+    return false;
   }
   const uint32_t allocate = process_.guest_symbol("NewPixPat");
   const uint32_t resize = process_.guest_symbol("SetHandleSize");
   const uint32_t handle_size = process_.guest_symbol("GetHandleSize");
   const uint32_t dispose_table = process_.guest_symbol("DisposeCTable");
   const uint32_t dispose_pattern = process_.guest_symbol("DisposePixPat");
-  const uint32_t fill = process_.guest_symbol("FillCRgn");
   if (!allocate || !resize || !handle_size ||
-      !dispose_table || !dispose_pattern || !fill) {
+      !dispose_table || !dispose_pattern) {
     std::fprintf(stderr, "cocaine: invalid or unavailable Leopard QuickDraw color region fill\n");
     return false;
   }
   GuestMemory& mem = process_.memory();
   uint32_t ignored = 0;
-  uint32_t handle = 0;
+  handle = 0;
   if (!call(allocate, {}, handle) || !handle) {
     std::fprintf(stderr, "cocaine: cannot allocate Leopard QuickDraw pixel pattern\n");
     return false;
@@ -1252,24 +1310,52 @@ bool LeopardClassicQuickDraw::fill_color_region(
     ok = mem.copy_out(pat + 20, pattern.data() + 20, 8);
   }
   if (!ok) std::fprintf(stderr, "cocaine: cannot prepare Leopard QuickDraw pixel pattern\n");
-  if (ok) {
-    ok = make_region(region, paint_region_, 0, 0) && install_clip(clip) &&
-         prepare_draw(pen_width, pen_height, pen_mode, pen_visible, foreground, background,
-                      pen_pattern, background_pattern, screen) &&
-         call(fill, {paint_region_, handle}, ignored) &&
-         call(qd_error_, {}, ignored);
+  if (!ok) {
+    call(dispose_pattern, {handle}, ignored);
+    handle = 0;
+  }
+  return ok;
+}
+
+bool LeopardClassicQuickDraw::fill_color_region(
+    const ClassicClip& region, const ClassicClip& clip, std::span<const uint8_t> pattern,
+    int16_t pen_width, int16_t pen_height, int16_t pen_mode, bool pen_visible,
+    const std::array<uint16_t, 3>& foreground, const std::array<uint16_t, 3>& background,
+    const std::array<uint8_t, 8>& pen_pattern, const std::array<uint8_t, 8>& background_pattern,
+    std::span<uint8_t> screen) {
+  classic_pixpat::Layout layout;
+  if (!classic_pixpat::layout(pattern, layout)) {
+    std::fprintf(stderr, "cocaine: invalid Classic QuickDraw pixel pattern\n");
+    return false;
+  }
+  const uint32_t fill = process_.guest_symbol(layout.map ? "FillCRgn" : "FillRgn");
+  const uint32_t dispose = process_.guest_symbol("DisposePixPat");
+  if (!fill || !dispose) {
+    std::fprintf(stderr, "cocaine: Leopard QuickDraw pattern fill is unavailable\n");
+    return false;
+  }
+  uint32_t handle = 0, ignored = 0;
+  if (layout.map && !load_pixel_pattern(pattern, foreground, background, handle)) return false;
+  bool ok = make_region(region, paint_region_, 0, 0) && install_clip(clip) &&
+      prepare_draw(pen_width, pen_height, pen_mode, pen_visible, foreground, background,
+                   pen_pattern, background_pattern, screen);
+  if (ok && !layout.map)
+    ok = process_.memory().copy_out(scratch_ + 48, pattern.data() + 20, 8);
+  if (ok) ok = call(fill, {paint_region_, layout.map ? handle : scratch_ + 48}, ignored);
+  if (ok && layout.map) {
+    ok = call(qd_error_, {}, ignored);
     if (ok && (int16_t)ignored != 0) {
       std::fprintf(stderr, "cocaine: Leopard FillCRgn failed: %d\n", (int)(int16_t)ignored);
       ok = false;
     }
-    if (ok) ok = finish_draw(pen_visible, screen);
-    if (ok && recording_region_) {
-      recording_drew_ = !region.empty() || recording_drew_;
-      for (const auto& rect : region)
-        record_region_bounds(rect[0], rect[1], rect[2], rect[3]);
-    }
   }
-  if (!call(dispose_pattern, {handle}, ignored)) ok = false;
+  if (ok) ok = finish_draw(pen_visible, screen);
+  if (ok && recording_region_) {
+    recording_drew_ = !region.empty() || recording_drew_;
+    for (const auto& rect : region)
+      record_region_bounds(rect[0], rect[1], rect[2], rect[3]);
+  }
+  if (handle && !call(dispose, {handle}, ignored)) ok = false;
   return ok;
 }
 
@@ -1341,6 +1427,21 @@ bool LeopardClassicQuickDraw::prepare_draw(int16_t pen_width, int16_t pen_height
       !call(pen_pat, {scratch_ + 32}, ignored) ||
       !call(back_pat, {scratch_ + 40}, ignored) ||
       (!pen_visible && !call(hide_pen, {}, ignored))) return false;
+  for (unsigned index = 0; index < 2; ++index) {
+    const auto& pattern = index ? background_pixel_pattern_ : pen_pixel_pattern_;
+    if (pattern.empty()) continue;
+    const uint32_t install = process_.guest_symbol(index ? "BackPixPat" : "PenPixPat");
+    const uint32_t dispose = process_.guest_symbol("DisposePixPat");
+    if (!install || !dispose) {
+      std::fprintf(stderr, "cocaine: Leopard QuickDraw port patterns are unavailable\n");
+      return false;
+    }
+    uint32_t handle = 0;
+    if (!load_pixel_pattern(pattern, foreground, background, handle)) return false;
+    bool ok = call(install, {handle}, ignored);
+    if (!call(dispose, {handle}, ignored)) ok = false;
+    if (!ok) return false;
+  }
   return true;
 }
 

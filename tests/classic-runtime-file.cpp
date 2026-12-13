@@ -1,6 +1,107 @@
 #include "classic-runtime-support.h"
 
+namespace {
+int eject_test() {
+  struct EjectFileSystem : FakeFileSystem {
+    int16_t volume = 0, lookup_error = 0;
+    bool named = false, bad = false, bridge_failure = false;
+    unsigned lookups = 0;
+    bool call_file_manager(const char* routine, std::span<ClassicFileArgument> args,
+                           uint32_t& result) override {
+      ++lookups;
+      if (std::string(routine) != "PBHGetVInfoSync" || args.size() != (named ? 2u : 1u) ||
+          args[0].bytes.size() != 122 || (int16_t)r16(args[0].bytes, 22) != volume ||
+          (int16_t)r16(args[0].bytes, 28) != (named ? -1 : 0)) {
+        bad = true;
+        return false;
+      }
+      if (named) {
+        if (args[0].links.size() != 1 || args[0].links[0].first != 18 ||
+            args[0].links[0].second != 1 ||
+            args[1].bytes.size() < 32 ||
+            !std::equal(args[1].bytes.begin(), args[1].bytes.begin() + 5, "\4Test")) {
+          bad = true;
+          return false;
+        }
+        args[1].bytes[1] = 'X'; // Lookup output must not overwrite the caller's name.
+      }
+      if (bridge_failure) return false;
+      result = (uint32_t)(int32_t)lookup_error;
+      return true;
+    }
+  };
+  Bytes zero(24);
+  w32(zero, 0, 128); w32(zero, 4, 64); w32(zero, 8, 8); w32(zero, 12, 32);
+  w16(zero, 18, 0x3f3c); w16(zero, 20, 1); w16(zero, 22, 0xa9f0);
+  for (bool named : {false, true})
+    for (bool async : {false, true})
+      for (bool callable : {false, true})
+        for (int16_t lookup_error : {int16_t(0), int16_t(-35), int16_t(-37), int16_t(-50),
+                                    int16_t(-36)}) {
+    if (async && callable) continue;
+    EjectFileSystem fs;
+    fs.named = named;
+    fs.volume = named ? -100 : 0;
+    fs.lookup_error = lookup_error;
+    fs.bridge_failure = lookup_error == -36;
+    const uint16_t expected = (uint16_t)(lookup_error ? lookup_error : -47);
+    Bytes code = words({0, 1});
+    std::vector<unsigned> failures;
+    auto emit = [&](std::initializer_list<unsigned> list) {
+      const Bytes bytes = words(list);
+      code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    auto check = [&] { emit({0x6600, 0}); failures.push_back(code.size() - 2); };
+    emit({0x207c, 0x0010, 0x1000,
+          0x217c, 0x1234, 0x5678, 0, 0x317c, 0x3344, 20 + 4,
+          0x317c, (uint16_t)fs.volume, 22});
+    if (named)
+      emit({0x23fc, 0x0454, 0x6573, 0x0010, 0x1100,
+            0x13fc, 't', 0x0010, 0x1104, 0x217c, 0x0010, 0x1100, 18});
+    unsigned completion_offset = 0;
+    if (async) {
+      emit({0x43fa, 0});
+      completion_offset = code.size() - 2;
+      emit({0x2149, 12});
+    }
+    if (callable)
+      emit({0x303c, 0xa017, 0xa346, 0x2248, 0x207c, 0x0010, 0x1000, 0x4e91});
+    else emit({async ? 0xa417u : 0xa017u});
+    emit({0x0c40, expected}); check();
+    emit({0x0c68, expected, 16}); check();
+    emit({0x0ca8, 0x1234, 0x5678, 0}); check();
+    emit({0x0c68, 0x3344, 24}); check();
+    emit({0x0c68, (uint16_t)fs.volume, 22}); check();
+    if (named) {
+      emit({0x0cb9, 0x0454, 0x6573, 0x0010, 0x1100}); check();
+    }
+    if (async) {
+      emit({0x0c79, 0x55aa, 0x0010, 0x1200}); check();
+    }
+    emit({0x4e75});
+    const unsigned failure = code.size();
+    emit({0xafff});
+    if (async) {
+      w16(code, completion_offset, code.size() - completion_offset);
+      emit({0x0c40, expected}); check();
+      emit({0x0c68, expected, 16}); check();
+      emit({0x33fc, 0x55aa, 0x0010, 0x1200, 0x4e75});
+    }
+    for (unsigned branch : failures) w16(code, branch, failure - branch);
+    const int status = run(zero, code, {}, 400, {}, &fs);
+    if (status != 0 || fs.bad || fs.lookups != 1) {
+      std::fprintf(stderr, "68k Eject: named=%d async=%d callable=%d lookup_error=%d "
+                   "status=%d bad=%d lookups=%u\n",
+                   named, async, callable, lookup_error, status, fs.bad, fs.lookups);
+      return 1;
+    }
+  }
+  return 0;
+}
+}
+
 int standard_file_test() {
+  if (eject_test() != 0) return 1;
   struct FileManager : FakeFileSystem {
     bool cancel = false, replace = false, navigate = false, filtering = false, root = false;
     bool native = false, reject = false, reported = false;

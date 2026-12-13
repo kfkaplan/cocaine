@@ -2171,6 +2171,7 @@ void InterfaceLib_ForeColor(InterfaceLib::Globals* globals, MachineState* state)
   if(NOT classix_quickdraw_text MATCHES "FrameRoundRect only supports patCopy pen mode")
     message(FATAL_ERROR "Could not implement Classix FrameRoundRect")
   endif()
+  if(NOT classix_quickdraw_text MATCHES "Classix SetPortBits guest bitmap backing")
   classix_replace(
     "void InterfaceLib_SetPortBits(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tthrow PPCVM::NotImplementedException(__func__);\n}"
     [=[void InterfaceLib_SetPortBits(InterfaceLib::Globals* globals, MachineState* state)
@@ -2197,8 +2198,24 @@ void InterfaceLib_ForeColor(InterfaceLib::Globals* globals, MachineState* state)
 	}
 }]=]
     classix_quickdraw_text "${classix_quickdraw_text}")
+  endif()
   if(NOT classix_quickdraw_text MATCHES "SetPortBits received an invalid bitmap")
     message(FATAL_ERROR "Could not patch Classix SetPortBits")
+  endif()
+  # Older configured dependencies rejected guest-owned screen-port bitmaps.
+  # ClassixPortDrawing now synchronizes each drawing operation through them.
+  if(NOT classix_quickdraw_text MATCHES "Classix SetPortBits guest bitmap backing")
+    classix_replace(
+      [=[		if (globals->grafPorts.IsScreenGrayGrafPort(port) &&
+				std::memcmp(&bitmap, &globals->screenBits, sizeof(bitmap)) != 0)
+			throw std::runtime_error("SetPortBits to an offscreen bitmap is unsupported");
+		port.gray.portBits = bitmap;]=]
+      [=[		// Classix SetPortBits guest bitmap backing
+		port.gray.portBits = bitmap;]=]
+      classix_quickdraw_text "${classix_quickdraw_text}")
+  endif()
+  if(NOT classix_quickdraw_text MATCHES "Classix SetPortBits guest bitmap backing")
+    message(FATAL_ERROR "Could not enable Classix SetPortBits guest bitmap backing")
   endif()
   classix_replace(
     "void InterfaceLib_AddPt(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tthrow PPCVM::NotImplementedException(__func__);\n}"

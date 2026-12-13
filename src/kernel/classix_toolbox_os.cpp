@@ -431,7 +431,15 @@ namespace {
 constexpr int16_t kGestaltUndefSelectorErr = -5551;
 constexpr int16_t kGestaltDupSelectorErr = -5552;
 constexpr uint32_t kGestaltQuickdrawVersion = 0x71642020;  // 'qd  '
+constexpr uint32_t kGestaltQuickdrawFeatures = 0x71647277; // 'qdrw'
 constexpr int32_t kClassixQuickdrawVersion = 0x0220;       // Color QuickDraw 1.2
+constexpr uint32_t kClassixQuickdrawFeatures = 0x3;        // color and deep GWorlds
+bool builtin_quickdraw_gestalt(uint32_t selector, uint32_t& value) {
+  if (selector == kGestaltQuickdrawVersion) value = kClassixQuickdrawVersion;
+  else if (selector == kGestaltQuickdrawFeatures) value = kClassixQuickdrawFeatures;
+  else return false;
+  return true;
+}
 struct GestaltEntry {
   enum Kind { Value, Procedure, Deleted } kind;
   uint32_t data;
@@ -445,7 +453,8 @@ thread_local std::vector<uint32_t> gestalt_running;
 bool gestalt_exists(Globals* g, uint32_t selector) {
   const auto found = gestalt_table().find(selector);
   if (found != gestalt_table().end()) return found->second.kind != GestaltEntry::Deleted;
-  if (selector == kGestaltQuickdrawVersion) return true;
+  uint32_t builtin = 0;
+  if (builtin_quickdraw_gestalt(selector, builtin)) return true;
   int32_t value = 0;
   return g->managers.Gestalt().GetValue(selector, value);
 }
@@ -454,15 +463,16 @@ bool gestalt_exists(Globals* g, uint32_t selector) {
 bool classix_toolbox_gestalt(InterfaceLib::Globals* globals, PPCVM::MachineState* state) {
   const uint32_t selector = state->r3, response = state->r4;
   const auto found = gestalt_table().find(selector);
+  uint32_t builtin = 0;
   if (found == gestalt_table().end()) {
-    if (selector != kGestaltQuickdrawVersion) return false;
-    out32(globals, response, static_cast<uint32_t>(kClassixQuickdrawVersion));
+    if (!builtin_quickdraw_gestalt(selector, builtin)) return false;
+    out32(globals, response, builtin);
     answer(state, 0);
     return true;
   }
   if (std::find(gestalt_running.begin(), gestalt_running.end(), selector) != gestalt_running.end()) {
-    if (selector == kGestaltQuickdrawVersion) {
-      out32(globals, response, static_cast<uint32_t>(kClassixQuickdrawVersion));
+    if (builtin_quickdraw_gestalt(selector, builtin)) {
+      out32(globals, response, builtin);
       answer(state, 0);
       return true;
     }

@@ -80,6 +80,9 @@ int16_t classix_open_data_fork(InterfaceLib::Globals*, uint32_t directory,
                               const std::string& name, uint8_t permission,
                               uint32_t output, ClassixOpenRoot, bool resource = false);
 int16_t classix_close_data_fork(InterfaceLib::Globals*, int16_t reference);
+// Open an FSSpec through the same sandbox and sharing rules as the File Manager.
+int16_t classix_open_spec_data_fork(InterfaceLib::Globals*, uint32_t spec,
+                                    uint8_t permission, uint32_t reference_out);
 int16_t classix_delete_file(InterfaceLib::Globals*, uint32_t directory,
                             const std::string& name, ClassixOpenRoot);
 void classix_get_eof(InterfaceLib::Globals*, PPCVM::MachineState*);

@@ -3,6 +3,7 @@
 #include "InterfaceLib.h"
 #include "Interpreter.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 void put16(uint8_t* bytes, uint32_t offset, uint16_t value) {
@@ -61,6 +63,11 @@ int main(int argc, char** argv) {
   const auto set_sound_volume = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_SetSoundVol"));
   const auto get_sound_volume = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetSoundVol"));
   const auto get_handle_size = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetHandleSize"));
+  const auto get_handle_state = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_HGetState"));
+  const auto new_handle = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_NewHandle"));
+  const auto dispose_handle = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_DisposeHandle"));
+  const auto get_main_device = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetMainDevice"));
+  const auto gestalt = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_Gestalt"));
   const auto service = reinterpret_cast<Call>(dlsym(
       library, "_Z30classix_service_mixed_mode_vblPN12InterfaceLib7GlobalsEPN5PPCVM12MachineStateE"));
   const auto before_native_call = reinterpret_cast<PPCVM::Execution::NativeCallback*>(
@@ -70,7 +77,8 @@ int main(int argc, char** argv) {
       !bit_shift || !delay || !tick_count ||
       !get_toolbox_trap || !get_tool_trap || !set_toolbox_trap ||
       !set_tool_trap || !nget_trap || !nset_trap || !set_sound_volume || !get_sound_volume ||
-      !get_handle_size || !service || !before_native_call || !unload) {
+      !get_handle_size || !get_handle_state || !new_handle || !dispose_handle || !get_main_device ||
+      !gestalt || !service || !before_native_call || !unload) {
     std::fprintf(stderr, "InterfaceLib is missing a Mixed Mode entry point\n");
     return 1;
   }
@@ -331,6 +339,31 @@ int main(int argc, char** argv) {
     call(globals, &state);
     return state.r3;
   };
+  {
+    uint32_t device = 0;
+    for (bool stub : {false, true}) {
+      put16(code, 0, 0x598f);
+      if (stub) {
+        put16(code, 2, 0x4eb9);
+        put16(code, 4, 0xff00);
+        put16(code, 6, 0xaa2a);
+      } else {
+        put16(code, 2, 0xaa2a);
+      }
+      const uint32_t tail = stub ? 8 : 4;
+      put16(code, tail, 0x201f);
+      put16(code, tail + 2, 0x4e75);
+      const uint32_t result = invoke(0, 0);
+      PPCVM::MachineState device_state{};
+      get_main_device(globals, &device_state);
+      if (!result || (device && result != device) || result != device_state.r3 ||
+          !memory.r32(result)) {
+        std::fprintf(stderr, "68k GetMainDevice did not return the PPC main device\n");
+        return 1;
+      }
+      device = result;
+    }
+  }
   put16(code, 0, 0x7000);
   put16(code, 2, 0x1038);
   put16(code, 4, 0x0260);
@@ -360,6 +393,7 @@ int main(int argc, char** argv) {
     invalid_volume_pointer = true;
   }
   ok &= invalid_volume_pointer;
+  if (!ok) { std::fprintf(stderr, "volume checks failed\n"); return 1; }
   allocator.Deallocate(volume_output);
   volume_state.r3 = 7;
   set_sound_volume(globals, &volume_state);
@@ -379,6 +413,7 @@ int main(int argc, char** argv) {
   ok &= invoke(0x1234000d, 0x5678000e) == 0x5678000e;
   put16(code, 2, 8);
   ok &= invoke(0x1234000d, 0x5678000e) == 0x1234000d;
+  if (!ok) { std::fprintf(stderr, "callback argument checks failed\n"); return 1; }
   rd->routineRecords[0].procInfo.Set(0x3f1);
 
   // Mapped device and sound-buffer addresses must not be treated as sentinels.
@@ -410,6 +445,7 @@ int main(int argc, char** argv) {
   memory.unmap(mappedAddress, 0x2000);
   ok &= read_low_memory_long(0x01d4) == initialVia;
   ok &= read_low_memory_long(0x0266) == initialSoundBase;
+  if (!ok) { std::fprintf(stderr, "mapped sound address checks failed\n"); return 1; }
 
   auto* data = allocator.Allocate(Common::AllocationDetails("mapped test data", 7), 7);
   const uint32_t data_address = allocator.ToIntPtr(data);
@@ -447,6 +483,7 @@ int main(int argc, char** argv) {
     rejected_unmapped = true;
   }
   ok &= rejected_unmapped;
+  if (!ok) { std::fprintf(stderr, "mapped data checks failed\n"); return 1; }
 
   constexpr uint32_t alias = 0x005fd020;
   constexpr uint32_t firstAliasPage = 0x015fd000;
@@ -472,8 +509,68 @@ int main(int argc, char** argv) {
   }
   ok &= rejected_alias;
   memory.unmap(secondAliasPage, aliasPageSize);
-  ok &= invoke(0, 0) == 0x1234;
+  const auto alias_result = invoke(0, 0);
+  ok &= alias_result == 0x1234;
+  if (!ok) {
+    std::fprintf(stderr, "alias checks failed: rejected=%d result=%08x\n", rejected_alias, alias_result);
+    return 1;
+  }
   memory.unmap(firstAliasPage, aliasPageSize);
+
+  {
+    // A native-created Classic block can overlap a callback stack's low alias.
+    constexpr uint32_t fixture_size = 1024 * 1024;
+    PPCVM::MachineState handle{};
+    handle.r3 = fixture_size;
+    new_handle(globals, &handle);
+    const uint32_t fixture = handle.r3;
+    const uint32_t payload = allocator.ToPointer<Common::UInt32>(fixture)->Get();
+    std::vector<uint8_t*> blockers;
+    uint8_t* probe = nullptr;
+    uint32_t collision = 0;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+      auto* block = allocator.Allocate(
+          Common::AllocationDetails("callback stack alias collision probe", fixture_size),
+          fixture_size);
+      const uint32_t address = allocator.ToIntPtr(block);
+      const uint32_t stack_alias = address & 0x00ffffff;
+      const uint32_t candidate = std::max(stack_alias, payload) + 16;
+      if (address >= 0x01000000 && candidate + 32 <= payload + fixture_size &&
+          candidate + 32 <= stack_alias + fixture_size) {
+        probe = block;
+        collision = candidate;
+        break;
+      }
+      blockers.push_back(block);
+    }
+    if (!probe) {
+      std::fprintf(stderr, "cannot arrange a real allocation/stack alias collision\n");
+      return 1;
+    }
+    allocator.Deallocate(probe);
+    memory.w32(collision, 0x13579bdf);
+    put16(code, 0, 0x247c); // movea.l #collision,a2
+    put32(code, 2, collision);
+    put16(code, 6, 0x2012); // move.l (a2),d0
+    put16(code, 8, 0x5292); // addq.l #1,(a2)
+    put16(code, 10, 0x4e75);
+    if (invoke(0, 0) != 0x13579bdf || memory.r32(collision) != 0x13579be0) {
+      std::fprintf(stderr, "24-bit stack alias shadowed a live native-created block\n");
+      return 1;
+    }
+    auto* native_code = allocator.ToPointer<uint8_t>(collision + 16);
+    put16(native_code, 0, 0x7025); // moveq #37,d0
+    put16(native_code, 2, 0x4e75);
+    rd->routineRecords[0].procDescriptor = collision + 16;
+    if (invoke(0, 0) != 37) {
+      std::fprintf(stderr, "24-bit stack alias shadowed live callback instructions\n");
+      return 1;
+    }
+    rd->routineRecords[0].procDescriptor = code_address;
+    handle.r3 = fixture;
+    dispose_handle(globals, &handle);
+    for (auto* block : blockers) allocator.Deallocate(block);
+  }
 
   // Install a task that counts VBLs and reschedules itself.
   const uint32_t task_address = code_address + 0x40;
@@ -555,6 +652,117 @@ int main(int argc, char** argv) {
   ok &= invoke(4, 0x12345678) == 0x12345678;
   ok &= invoke_raw(0x3c0, 4, 0x12345678) == 4;
   if (!ok) std::fprintf(stderr, "Mixed Mode callback arguments or results were changed\n");
+
+  for (uint16_t trap : {0xa122, 0xa322, 0xa522, 0xa722}) {
+    for (uint32_t size : {0u, 13u}) {
+      put16(code, 0, 0x203c);  // move.l #size,d0
+      put32(code, 2, size);
+      put16(code, 6, trap);
+      put16(code, 8, 0x2008);  // move.l a0,d0
+      put16(code, 10, 0x4e75);
+      const uint32_t allocated = invoke(0, 0);
+      if (!allocated || !allocator.GetDetails(allocated)) return 1;
+      const uint32_t contents = allocator.ToPointer<Common::UInt32>(allocated)->Get();
+      PPCVM::MachineState size_state{};
+      size_state.r3 = allocated;
+      get_handle_size(globals, &size_state);
+      if (size_state.r3 != size || (size && !allocator.IsGuestMemoryAccessible(contents, size)))
+        return 1;
+      if (trap & 0x0200) {
+        const auto* bytes = allocator.ToPointer<const uint8_t>(contents);
+        for (unsigned i = 0; i < size; ++i)
+          if (bytes[i] != 0) return 1;
+      }
+      put16(code, 0, 0x206f);  // movea.l 4(sp),a0
+      put16(code, 2, 4);
+      put16(code, 4, 0x2010);  // move.l (a0),d0
+      put16(code, 6, 0x4e75);
+      if (invoke(allocated, 0) != contents) return 1;
+      put16(code, 4, 0xa025);  // GetHandleSize
+      if (invoke(allocated, 0) != size) return 1;
+      for (const auto& operation : {
+               std::pair<uint16_t, uint8_t>{0xa049, 0x40}, {0xa029, 0xc0},
+               {0xa04a, 0x80}, {0xa02a, 0}, {0xa067, 0x20}, {0xa068, 0}}) {
+        put16(code, 4, operation.first);
+        if (invoke(allocated, 0) != 0) return 1;
+        size_state.r3 = allocated;
+        get_handle_state(globals, &size_state);
+        if (static_cast<uint8_t>(size_state.r3) != operation.second) {
+          std::fprintf(stderr, "68k handle-state trap %04x did not update PPC state\n",
+                       operation.first);
+          return 1;
+        }
+      }
+      put16(code, 4, 0x202f);  // move.l 8(sp),d0
+      put16(code, 6, 8);
+      put16(code, 8, 0xa06a);  // HSetState
+      put16(code, 10, 0xa069); // HGetState
+      put16(code, 12, 0x4e75);
+      if (invoke(allocated, 0xc0) != uint32_t(-64)) return 1;
+      size_state.r3 = allocated;
+      get_handle_state(globals, &size_state);
+      if (size_state.r3 != uint32_t(-64)) return 1;
+      put16(code, 4, 0xa023);  // DisposeHandle
+      put16(code, 6, 0x4e75);
+      if (invoke(allocated, 0) != 0 || allocator.GetDetails(allocated)) return 1;
+    }
+  }
+  put16(code, 0, 0x70ff);  // moveq #-1,d0
+  put16(code, 2, 0xa122);
+  put16(code, 4, 0x4e75);
+  if (invoke(0, 0) != static_cast<uint32_t>(-108)) return 1;
+
+  auto* gestalt_result = allocator.Allocate(
+      Common::AllocationDetails("68k Gestalt result", 8), 8);
+  const uint32_t gestalt_result_address = allocator.ToIntPtr(gestalt_result);
+  for (uint32_t selector : {0x71647277u, 0xdeadbeefu}) {
+    PPCVM::MachineState native{};
+    native.r3 = selector;
+    native.r4 = gestalt_result_address;
+    gestalt(globals, &native);
+    const uint32_t expected = get32(gestalt_result, 0);
+    for (bool stub : {false, true}) {
+      put16(code, 0, 0x203c); // move.l #selector,d0
+      put32(code, 2, selector);
+      size_t offset = 6;
+      if (stub) {
+        put16(code, offset, 0x4eb9);
+        put32(code, offset + 2, 0xff00a1ad);
+        offset += 6;
+      } else {
+        put16(code, offset, 0xa1ad);
+        offset += 2;
+      }
+      put16(code, offset, 0x40f9); // move.w sr,result+4
+      put32(code, offset + 2, gestalt_result_address + 4);
+      put16(code, offset + 6, 0x23c8); // move.l a0,result
+      put32(code, offset + 8, gestalt_result_address);
+      put16(code, offset + 12, 0x4e75);
+      std::memset(gestalt_result, 0xff, 8);
+      if (invoke(0, 0) != native.r3 || get32(gestalt_result, 0) != expected ||
+          (gestalt_result[5] & 15) != (native.r3 ? 8 : 4)) {
+        std::fprintf(stderr, "68k Gestalt did not preserve the PPC response, error, and flags\n");
+        return 1;
+      }
+    }
+  }
+  allocator.Deallocate(gestalt_result);
+
+  const uint16_t nested_frames[] = {
+      0x4e56, 0xf800,                  // link a6,#-2048
+      0x2d7c, 0x1357, 0x9bdf, 0xf800, // move.l #$13579bdf,-2048(a6)
+      0x6100, 0x000a,                  // bsr.w nested
+      0x202e, 0xf800,                  // move.l -2048(a6),d0
+      0x4e5e, 0x4e75,                  // unlk a6; rts
+      0x4e56, 0xf000,                  // nested: link a6,#-4096
+      0x2d7c, 0x2468, 0xace0, 0xf000, // move.l #$2468ace0,-4096(a6)
+      0x4e5e, 0x4e75};                 // unlk a6; rts
+  for (size_t i = 0; i < std::size(nested_frames); ++i)
+    put16(code, i * 2, nested_frames[i]);
+  if (invoke(0, 0) != 0x13579bdf) {
+    std::fprintf(stderr, "Mixed Mode callback did not preserve nested stack frames\n");
+    return 1;
+  }
 
   unload(globals);
   ok &= !allocator.GetDetails(set_rect) && !allocator.GetDetails(offset_rect) &&

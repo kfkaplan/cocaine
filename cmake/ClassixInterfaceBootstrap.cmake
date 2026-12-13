@@ -179,6 +179,19 @@
   if(NOT classix_interface_lib_text MATCHES "classix_release_color_manager\\(\\)")
     message(FATAL_ERROR "Could not patch Classix ColorPicker helper cleanup")
   endif()
+  if(NOT classix_interface_lib_text MATCHES "classix_quicktime_release\\(context\\)")
+    classix_replace(
+      "#include \"InterfaceLib.h\""
+      "#include \"InterfaceLib.h\"\nextern \"C\" void classix_quicktime_release(InterfaceLib::Globals*);"
+      classix_interface_lib_text "${classix_interface_lib_text}")
+    classix_replace(
+      "\tclassix_release_mixed_mode_state(context);"
+      "\tclassix_quicktime_release(context);\n\tclassix_release_mixed_mode_state(context);"
+      classix_interface_lib_text "${classix_interface_lib_text}")
+    if(NOT classix_interface_lib_text MATCHES "classix_quicktime_release\\(context\\)")
+      message(FATAL_ERROR "Could not patch Classix QuickTime cleanup")
+    endif()
+  endif()
   if(NOT classix_interface_lib_text MATCHES "classix_release_window_pixels\\(context\\)")
     classix_replace( "#include \"InterfaceLib.h\""
       "#include \"InterfaceLib.h\"\n#include \"kernel/classix_screen_pixels.h\""

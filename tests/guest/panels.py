@@ -116,6 +116,9 @@ os.mkdir(folder)
 
 # ---- fifty of each, made and let go: nothing on the screen, nothing dies ----
 step[0] = "making panels"
+# Intel's AppKit puts a window of its own on the screen a moment after
+# starting, panels or not: count once it has.
+NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.5))
 before = windows()
 inner = NSAutoreleasePool.alloc().init()
 for i in range(50):

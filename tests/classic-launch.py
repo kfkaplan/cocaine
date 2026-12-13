@@ -2415,6 +2415,68 @@ with tempfile.TemporaryDirectory(prefix="cocaine-classic-launch-", dir="/tmp") a
             else:
                 assert table_world.returncode == 0, table_world.stderr  # depth 0 ignores cTable
 
+        for callable_protection in (False, True):
+            protection_words = [0x486d, 0xffc0, 0xa86e,
+                                0x598f, 0xaa2a, 0x205f, 0x2050, 0x2068, 22,
+                                0x2050, 0x2468, 42, 0x2452,
+                                0x3c2a, 48, 0x282a, 50, 0x3a2a, 54, 0x2e0f]
+            protection_failures = []
+
+            def protection_equal(*words):
+                protection_words.extend(words)
+                protection_failures.append(len(protection_words))
+                protection_words.extend((0x6600, 0))
+
+            def protect(index, enabled, trap=0xaa3d):
+                protection_words.extend((0x3f3c, index, 0x3f3c, enabled))
+                if callable_protection:
+                    protection_words.extend((0x303c, trap, 0xa746, 0x4e90))
+                else:
+                    protection_words.append(trap)
+                protection_equal(0xbfc7)
+
+            protect(5, 0x0100)
+            protection_equal(0x3006, 0x0040, 0x8000, 0xb06a, 48)
+            protect(5, 0x0100)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x0c40, 0xff66)
+            protect(5, 0)
+            protection_equal(0xbc6a, 48)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x0c40, 0xff66)
+            protection_equal(0xb8aa, 50)
+            protection_equal(0xba6a, 54)
+            protect(256, 0x0100)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x0c40, 0xff67)
+            protect(0xffff, 0x0100)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x0c40, 0xff67)
+            protection_words.extend((0x2612,))
+            protect(5, 0x0100, 0xaa3e)
+            protection_equal(0x302a, 48, 0x0240, 0x4000, 0x0c40, 0x4000)
+            protection_words.extend((0xb692,))
+            protection_failures.append(len(protection_words))
+            protection_words.extend((0x6700, 0))
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x4a40)
+            protect(5, 0x0100, 0xaa3e)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x0c40, 0xff66)
+            protect(5, 0, 0xaa3e)
+            protection_equal(0x302a, 48, 0x0240, 0x4000, 0x4a40)
+            protection_equal(0x554f, 0xaa40, 0x301f, 0x4a40)
+            protection_equal(0xb8aa, 50)
+            protection_equal(0xba6a, 54)
+            protection_words.append(0xa9f4)
+            protection_failure = len(protection_words)
+            protection_words.append(0xafff)
+            for branch in protection_failures:
+                protection_words[branch + 1] = (protection_failure - branch - 1) * 2
+            with open(program + "/..namedfork/rsrc", "wb") as resource_fork:
+                resource_fork.write(fork(code1_body=struct.pack(
+                    ">%dH" % len(protection_words), *protection_words)))
+            for jit in ("1", "0"):
+                env["COCAINE_JIT"] = jit
+                protected = subprocess.run(
+                    [exe, "--sysroot", sysroot, "--max-insns", "1000", program],
+                    env=env, capture_output=True, text=True, timeout=180)
+                assert protected.returncode == 0, protected.stderr
+
         port_words = []
         port_failures = []
 
@@ -2639,6 +2701,37 @@ with tempfile.TemporaryDirectory(prefix="cocaine-classic-launch-", dir="/tmp") a
         port_emit(0x4879, 0x0010, 0x1510, 0x4879, 0x0010, 0x1560, 0xa8a5)
         port_emit(0x3f3c, 10, 0x3f3c, 10, 0x4879, 0x0010, 0x1030, 0xaa17)
         port_emit(0x0c79, 0xffff, 0x0010, 0x1030); port_equal()
+        # Leopard RGB patterns survive copying, installation and source disposal.
+        port_emit(0x23fc, 0xffff, 0xffff, 0x0010, 0x1570,
+                  0x33fc, 0xffff, 0x0010, 0x1574,
+                  0x598f, 0xaa07, 0x23df, 0x0010, 0x1590,
+                  0x2f39, 0x0010, 0x1590, 0x4879, 0x0010, 0x1570, 0xaa0d,
+                  0x598f, 0xaa07, 0x23df, 0x0010, 0x1594,
+                  0x2f39, 0x0010, 0x1590, 0x2f39, 0x0010, 0x1594, 0xaa09,
+                  0x2f39, 0x0010, 0x1590, 0xaa08)
+        port_emit(0x4879, 0x0010, 0x1510, 0x2f39, 0x0010, 0x1594, 0xaa0e)
+        for offset in (0, 2, 4):
+            port_emit(0x3f3c, 11, 0x3f3c, 11, 0x4879, 0x0010, 0x1030, 0xaa17,
+                      0x0c79, 0xffff, 0x0010, 0x1030 + offset); port_equal()
+        port_emit(0x3f3c, 9, 0x3f3c, 9, 0x4879, 0x0010, 0x1030, 0xaa17,
+                  0x0c79, 0, 0x0010, 0x1030); port_equal()
+        port_emit(0x2f39, 0x0010, 0x1594, 0xaa0a,
+                  0x2f39, 0x0010, 0x1594, 0xaa0b,
+                  0x2f39, 0x0010, 0x1594, 0xaa08)
+        for operation in (0xa8a2, 0xa8a3):
+            port_emit(0x4879, 0x0010, 0x1510, operation,
+                      0x3f3c, 11, 0x3f3c, 11, 0x4879, 0x0010, 0x1030, 0xaa17)
+            for offset in (0, 2, 4):
+                port_emit(0x0c79, 0xffff, 0x0010, 0x1030 + offset); port_equal()
+        port_emit(0xa89e, 0x42b9, 0x0010, 0x1568, 0x42b9, 0x0010, 0x156c,
+                  0x4879, 0x0010, 0x1568, 0xa87c,
+                  0x4879, 0x0010, 0x1510, 0xa8a2,
+                  0x3f3c, 11, 0x3f3c, 11, 0x4879, 0x0010, 0x1030, 0xaa17,
+                  0x0c79, 0xffff, 0x0010, 0x1030); port_equal()
+        port_emit(0x4879, 0x0010, 0x1510, 0xa8a3,
+                  0x3f3c, 11, 0x3f3c, 11, 0x4879, 0x0010, 0x1030, 0xaa17,
+                  0x0c79, 0, 0x0010, 0x1030); port_equal()
+        port_emit(0x4879, 0x0010, 0x1510, 0x4879, 0x0010, 0x1560, 0xa8a5)
         # Oval, rounded-rectangle and arc traps use Leopard's shape geometry.
         port_emit(0x23fc, 40, 40, 0x0010, 0x1510, 0x23fc, 60, 60, 0x0010, 0x1514)
         port_emit(0x4879, 0x0010, 0x1510, 0xa8a3, 0x4879, 0x0010, 0x1510, 0xa8b8)

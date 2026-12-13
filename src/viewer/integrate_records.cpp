@@ -71,7 +71,8 @@ std::string integrated_menu_records(const IntegratedMenus& menus) {
     return result;
   };
   std::ostringstream out;
-  out << "S " << menus.revision << ' ' << menus.active << '\n';
+  out << "S " << menus.revision << ' ' << menus.active << ' ' << menus.ui_mode << ' '
+      << menus.ui_options << '\n';
   for (const auto& item : menus.items)
     out << "M " << item.id << ' ' << item.parent << ' ' << item.flags << ' '
         << item.key << ' ' << item.modifiers << ' ' << encode(item.title) << '\n';
@@ -89,9 +90,17 @@ bool parse_integrated_menus(const std::string& text, IntegratedMenus& out) {
   if (!std::getline(input, line)) return false;
   std::istringstream header(line);
   if (!(header >> kind >> revision >> active) || kind != "S" || !revision ||
-      revision > UINT32_MAX || (active != 0 && active != 1) || header >> extra) return false;
+      revision > UINT32_MAX || (active != 0 && active != 1)) return false;
+  uint64_t ui_mode = 0, ui_options = 0;
+  if (header >> ui_mode) {
+    if (!(header >> ui_options) || ui_mode > 255 || ui_options > UINT32_MAX) return false;
+  }
+  header.clear();
+  if (header >> extra) return false;
   next.revision = (uint32_t)revision;
   next.active = active != 0;
+  next.ui_mode = (uint32_t)ui_mode;
+  next.ui_options = (uint32_t)ui_options;
   while (std::getline(input, line)) {
     if (line == "E") {
       if (std::getline(input, line)) return false;

@@ -9,6 +9,7 @@
 // so tests can check them without AppKit.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,9 @@ struct IntegratedMenuItem {
 struct IntegratedMenus {
   uint32_t revision = 0;
   bool active = false;
+  // The program's system UI mode and options, as HIToolbox's GetSystemUIMode
+  // gives them (kUIModeNormal is 0): what Leopard's full screen hides.
+  uint32_t ui_mode = 0, ui_options = 0;
   std::vector<IntegratedMenuItem> items;
 };
 std::string integrated_menu_records(const IntegratedMenus& menus);
@@ -106,6 +110,29 @@ struct IntegratedSurfaceHeader {
 };
 static_assert(sizeof(IntegratedSurfaceHeader) == 64);
 std::string integrated_surface_path(const std::string& session, uint32_t window);
+
+// Copies `bytes` of 32-bit pixels, turning a PowerPC guest's A R G B bytes
+// into B G R A. Core Animation converts a picture on the CPU when its pixels
+// aren't in a form it can show as they are: a colour space other than the
+// window's (the viewer's windows are sRGB for that reason) or, more cheaply,
+// the big-endian byte order. Both together cost the viewer a fifth of a core
+// while iMovie HD sat still; a 1280x800 picture went from 3.2 ms to 0.55 ms.
+// Images made from the copy say kCGBitmapByteOrder32Little whatever the
+// guest's order.
+inline void copy_guest_pixels(void* to, const void* from, size_t bytes, bool big_endian) {
+  if (!big_endian) {
+    std::memcpy(to, from, bytes);
+    return;
+  }
+  auto* d = static_cast<uint8_t*>(to);
+  auto* s = static_cast<const uint8_t*>(from);
+  for (size_t i = 0; i + 4 <= bytes; i += 4) {
+    uint32_t v;
+    std::memcpy(&v, s + i, 4);
+    v = __builtin_bswap32(v);
+    std::memcpy(d + i, &v, 4);
+  }
+}
 
 // Shows the display file's guest windows as native macOS windows until the
 // writer goes away or the user quits. The arguments are run_viewer's.

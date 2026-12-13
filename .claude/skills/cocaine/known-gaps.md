@@ -235,7 +235,8 @@ compatibility.
 
 - Classix supports the observed PPC C-stack `procInfo` `0xC1` callback, not
   other PPC signatures or relative descriptors. Handle disposal only frees
-  handles detached through the bridge, and `RecoverHandle` only supports the
+  handles detached through the bridge or created by callback `NewHandle`
+  variants, and `RecoverHandle` only supports the
   adjacent master pointer used by catalog allocations. Reads into unmapped
   guest pages still fault; API null pointers and PPC stores through zero
   remain invalid.
@@ -341,6 +342,8 @@ compatibility.
   guest process, so they see the guest's file system with its home privacy.
   68k `HFSDispatch` working directories are local to the 68k runtime; indexed
   `PBGetWDInfo` does not enumerate working directories from other processes.
+  68k `Eject`/`PBEject` cannot eject virtual or host media: a resolved volume
+  returns `fBsyErr`, and no host disk is ejected or unmounted.
   Virtual references are checked against mounted volumes when allocated, but
   a volume mounted later could collide with an existing virtual reference.
   Leopard CarbonCore does not export the working-directory routines, so
@@ -383,10 +386,12 @@ compatibility.
   no dialog control renderer or modal interaction backend. Unsupported calls
   fail explicitly rather than returning an invented item selection.
   Resource-backed 68k alerts require integrated presentation and support
-  buttons, static text, ICON and PICT items; modal filter callbacks are not
-  supported. Default alerts request the host system sound, but repeated
+  buttons, static text, ICON and PICT items. Alert modal filters use the dialog
+  callback path for pending updates and native item activations, not the full
+  Classic event stream. Default alerts request the host system sound, but repeated
   requests may overlap. Other 68k Dialog Manager operations remain incomplete.
-  Standalone resource-backed 68k dialogs support push buttons, checkboxes,
+  Standalone 68k dialogs created through `GetNewDialog` or `NewDialog` support
+  push buttons, checkboxes,
   radios, static/edit text, PICTs, monochrome/color ICON items and direct Pascal
   user-item drawing callbacks. Their modal filters receive native item
   activations only, not idle events or the full Classic keyboard/mouse stream.
@@ -395,6 +400,8 @@ compatibility.
   `ParamText` changes do not update existing text. Dialog TextEdit records and
   native fields synchronize at selection/modal boundaries, not after arbitrary
   guest TextEdit edits.
+  `ProtectEntry` and `ReserveEntry` use Leopard for the modeled screen device;
+  applying them to application-owned graphics devices remains unsupported.
   `PortSize` changes any valid current port record without resizing its
   backing surface; supported drawing clips to the port rectangle. Drawing on
   unmanaged ports remains unsupported.
@@ -475,6 +482,8 @@ compatibility.
   Without the bridge, `InitFonts` has no system font or font rendering.
   With the bridge, font lookup, metrics, style changes, `StringWidth`,
   `DrawString`, raw-buffer `DrawText` and application PICT drawing use Leopard's implementations.
+  Leopard text drawing does not provide a guest `FOutFontHandle`; `SetFontLock`
+  stops unless it names an actual guest font resource.
   ScriptUtil supports `StyledLineBreak` and `DrawJust` using Leopard text layout
   and justified drawing, including raw buffers longer than Pascal strings.
   Other ScriptUtil selectors remain unsupported and stop explicitly.
@@ -627,6 +636,50 @@ guarantees; the limitations above remain applicable.
   File dialog hooks explicitly cancel; custom dialogs remain
   unimplemented. Alias records now use Leopard, but gameplay remains unverified.
 
+#### Additional local application startup checks
+
+- Crystal Quest 2.2.5M (68k) passes dialog/palette initialization,
+  `NewPixPat`, `MakeRGBPat`, `MovePortTo`, `FillCRect` and `SetPortBits`.
+  It uses a 180-pixel-wide monochrome bitmap with a 22-byte stride, so adjacent
+  rows overlap. `EraseRect` and black-on-white `srcOr`/`srcBic` text support
+  that layout; other drawing operations remain limited. It next reaches
+  `SetFontLock` (`0xa903`), but the Leopard font bridge does not expose a font
+  handle whose purge state can be controlled. This is not a boot
+  claim.
+- Crystal Crazy 1.0.3 reaches `DrawDialog` in desktop mode, which requires
+  integrated presentation; an integrated launch previously reached `Eject`
+  (`0xa017`). The trap now refuses to eject host-backed volumes, but the
+  application has not been rechecked. There is no removable-media backend.
+  Mario Teaches Typing 1.3.1's Alert filter now has a shared callback
+  implementation, but its integrated interaction remains unverified.
+- PPC SimTower passes offscreen `SetPortBits` and several shared WDEF drawing
+  operations. Classix models the auxiliary window list using System 7's default
+  color table; the original system's user-selected table is unavailable.
+  `SetWinColor` updates the shared table and content color, but native standard
+  frames do not yet render its frame colors. A headless rerun passes WDEF
+  callback `GetMainDevice` (`0xaa2a`), a window-title access, `RectInRgn` and
+  `PenSize`. A corrected PPC stack argument and support for a nil dialog item
+  list also let it pass a failed `NewDialog`. It remained alive in a 20-second
+  headless run; interactive use has not been verified.
+  Leopard's PPC HIToolbox exports `GetWindowContentColor` and theme color APIs,
+  but not `GetAuxWin` or `SetWinColor`; these APIs do not expose a Classic
+  window color table. Broader WDEF compatibility remains incomplete. Terminal
+  Velocity Demo's QuickTimeLib imports now have a bridge to the persistent Leopard
+  helper, including FSSpec access, movie/controller lifetime and GWorld frame
+  publication to the captured Classix port. Real-movie helper and bridge tests
+  exercise advancing frames; the application has not been rechecked and its
+  staged copy lacks its movie directory. Controller event/actions and QuickTime
+  exports beyond the implemented subset remain unsupported, rather than stubs.
+- PPC Wolfenstein 3D 1.0.2 advances past a null-window `CalcVis` host crash
+  and the callback allocation, stack-overflow, handle-state and resource-release
+  blockers. Bounded runs stay alive, but usable UI/input is not verified.
+- A local Spaceway 2000 copy exits after a failed resource-file open and a
+  missing alert. Its source resource map is zero-filled, so this damaged
+  input is not evidence of a working launch or a newly identified runtime bug.
+- SimCity 2000 also passes a callback alias collision that shadowed live driver
+  code with zero-filled stack memory. Bounded PPC Snood and SimCity launches stay alive, but main-window
+  usability and input were not verified in this sweep.
+
 #### Movod II (standalone 68k)
 
 - Movod II's resource map contains both empty `DREL` 0 references and a first
@@ -730,6 +783,16 @@ guarantees; the limitations above remain applicable.
 
 ## Other gaps
 
+- About one run in a hundred, the Intel Python threads test
+  (tests/guest/threads.py) hangs with four threads contending for one
+  `threading.Lock`. Leopard's pthread mutex hands itself on through
+  "owner switching": `pthread_cond_wait` marks the owner -1 and signals
+  the mutex's semaphore, which it reads only after releasing the mutex's
+  spin lock. In the hang, the next locker waits, spin lock held, on the
+  mutex's semaphore (0x5b03), while the thread that released it signalled
+  another (0x7203): a wake-up went to the wrong semaphore. Whether a
+  translator ordering problem or Leopard's own race, it is not settled.
+  `COCAINE_FAULT_MEM=esp:64,@<mutex>:48` with `kill -INFO` shows it.
 - Network reachability lookups work for the tested IPv4 and IPv6 addresses
   on both CPUs, but PowerPC route translation only supports lookup writes
   and ordinary reads and writes; other routing messages and APIs are not

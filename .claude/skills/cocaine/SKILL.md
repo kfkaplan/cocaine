@@ -49,7 +49,11 @@ every command's output. The suite runs each guest test translated and
 interpreted; `t_x87`/`t_sse` compare against Rosetta, and if Rosetta's
 `oahd` hangs they get stuck: count stuck processes with
 `ps -ax -o stat,command | grep '\.host' | grep -c '^U'`. `tests/run.sh` sets
-`COCAINE_DISPLAY=1280x1024`. Look at `build/Testing/Temporary/LastTest.log`
+`COCAINE_DISPLAY=1280x1024`. A checkout in `~/Library` (the launcher's
+default) is hidden from guests like the rest of that folder, so there
+`tests/run.sh` copies `tests/` and its work folder into `$TMPDIR` and runs
+from the copy; other tests that hand a guest a file from the checkout fail
+there the same way. Look at `build/Testing/Temporary/LastTest.log`
 for the per-test lines (`149 passed, 0 failed`).
 
 ## Running guests without looking at them

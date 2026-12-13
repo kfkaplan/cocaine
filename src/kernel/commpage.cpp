@@ -281,23 +281,30 @@ bool Process::setup_commpage(std::string& err) {
 
 // Every lock a guest thread can hold while running guest code. The forking
 // thread holds them all across the fork, so that in the child, where it is the
-// only thread, none is left taken by a thread that no longer exists.
+// only thread, none is left taken by a thread that no longer exists. In the
+// order the others take them: a translator holds its own lock while it asks
+// guest memory where a region is (and guest memory tells the translators of a
+// change before taking its own), so the translators' come first. Taking guest
+// memory's first left a fork waiting for a translator that was waiting for
+// guest memory: Python's threads test hung that way about one run in eight.
 void Process::lock_for_fork(bool take) {
   if (take) {
     g_wide_atomics.lock();
-    mem_.fork_lock(true);
     x86_bus_lock(true);
     ppc_jit_fork_lock(true);
     x86_jit_fork_lock(true);
+    mem_.fork_lock(true);
     semaphores_mu_.lock();
+    aio_.mu.lock();
     panel_fork_lock(true);
   } else {
     panel_fork_lock(false);
+    aio_.mu.unlock();
     semaphores_mu_.unlock();
+    mem_.fork_lock(false);
     x86_jit_fork_lock(false);
     ppc_jit_fork_lock(false);
     x86_bus_lock(false);
-    mem_.fork_lock(false);
     g_wide_atomics.unlock();
   }
 }

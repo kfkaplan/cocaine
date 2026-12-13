@@ -4,6 +4,7 @@ int sound_manager_version_callback_test();
 int sound_input_test();
 int sound_recording_test();
 int dialog_residency_hints_test();
+int new_dialog_test();
 int alert_trace_test();
 int grow_zone_test();
 int resource_disk_size_test();

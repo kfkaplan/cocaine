@@ -366,7 +366,10 @@ static bool viewer_kept_from_guest(uint32_t kind) {
   const uint64_t bytes64 = (uint64_t)w * h * 4;
   if (!w || !h || bytes64 > pixelCapacity) return;
   const size_t bytes = (size_t)bytes64;
-  CFDataRef copy = CFDataCreate(NULL, pixels, (CFIndex)bytes);
+  CFMutableDataRef copy = CFDataCreateMutable(NULL, (CFIndex)bytes);
+  if (!copy) return;
+  CFDataSetLength(copy, (CFIndex)bytes);
+  copy_guest_pixels(CFDataGetMutableBytePtr(copy), pixels, bytes, bigEndian);
   // The copy's reads must be done before the number is read again. An
   // acquire load alone only holds back what comes after it, and this Mac's
   // CPU may otherwise finish the copy's reads later.
@@ -385,8 +388,7 @@ static bool viewer_kept_from_guest(uint32_t kind) {
   CGDataProviderRef data = CGDataProviderCreateWithCFData(copy);
   CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
   CGImageRef image = CGImageCreate(width, height, 8, 32, (size_t)width * 4, space,
-                                   (CGBitmapInfo)kCGImageAlphaNoneSkipFirst |
-                                       (bigEndian ? kCGBitmapByteOrder32Big : kCGBitmapByteOrder32Little),
+                                   (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
                                    data, NULL, false, kCGRenderingIntentDefault);
   [CATransaction begin];
   [CATransaction setDisableActions:YES];  // no cross-fade between pictures
@@ -631,6 +633,9 @@ int run_viewer(const char* path, const std::string& session,
                     backing:NSBackingStoreBuffered
                       defer:NO];
     window.title = @"cocaine: Mac OS X 10.5";
+    // Sparing Core Animation a CPU colour match of every frame: see
+    // copy_guest_pixels.
+    window.colorSpace = NSColorSpace.sRGBColorSpace;
     CocaineDisplayView* view = [[CocaineDisplayView alloc] initWithFrame:frame];
     view->pixels = map + sizeof *head;
     view->header = head;

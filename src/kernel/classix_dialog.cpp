@@ -136,6 +136,7 @@ DialogItems dialog_items(InterfaceLib::Globals* globals, uint32_t dialog,
     if (readable_kind) error << " (window kind " << std::dec << kind.Get() << ")";
     throw std::invalid_argument(error.str());
   }
+  if (!list.Get()) return {0, nullptr, {}};
   Common::UInt32 data;
   if (!allocator.GetDetails(list.Get()) || allocator.GetAllocationOffset(list.Get()) != 0 ||
       !allocator.ReadGuestMemory(list.Get(), &data, sizeof(data)) ||

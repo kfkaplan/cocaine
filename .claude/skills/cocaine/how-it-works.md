@@ -146,6 +146,10 @@ The [known gaps](known-gaps.md) describe limitations, and the
   checkbox, radio button, static-text and edit-text views, plus resource-backed
   PICT and monochrome ICON items and PPC user-drawn items; `DisposeDialog` releases owned allocations
   without disposing image resources. Missing images are logged and left empty.
+  PPC `NewDialog` and `NewColorDialog` read their ninth parameter from stack
+  offset 56, after the eight register home slots. A nil item-list handle creates
+  a real empty dialog and remains nil in its record; counting, drawing and
+  disposal accept it, matching the historical Dialog Manager.
   `DrawDialog` and `UpdateDialog` redraw the images and refresh the native
   views, invokes installed user-item callbacks in the dialog port, and item lookup
   and counting use the private DITL. `SetDialogItem` installs user-item callbacks
@@ -242,9 +246,22 @@ The [known gaps](known-gaps.md) describe limitations, and the
   32-bit guest code and stack addresses are not truncated to 24 bits. It
   reads the standard 20-byte `0xAAFE` routine records and dispatches 68k
   entries while preserving the callback stack. All 68k callbacks use the
-  same bounded 20-million-instruction budget. Callback `NewPtr` allocations
-  remain owned by the guest across callbacks, with their logical sizes preserved
-  for `GetPtrSize`; remaining allocations are released when the guest unloads.
+  same bounded 20-million-instruction budget. Callback `NewPtr`, `NewHandle`
+  and `NewHandleClear` allocations use the caller's memory manager and remain
+  owned by the guest across callbacks, with pointer logical sizes preserved
+  for `GetPtrSize`. Handle allocation supports application/system variants,
+  zero-byte handles and real allocation errors; disposal frees owned handles.
+  Callback-created handles retain direct guest-address precedence over 24-bit
+  aliases. Remaining allocations are released when the guest unloads.
+  The callback stack is a bounded 1 MiB allocation, not a 256-byte frame.
+  Live PPC allocations and the actual callback stack are resolved before
+  24-bit alias fallbacks, preventing an alias from shadowing driver code.
+  Handle-state traps forward to the PPC Memory Manager. `ReleaseResource`
+  clears released resource data while retaining catalog bytes for a genuine
+  reload. WDEF callbacks can use the shared main graphics-device handle and
+  manager color port, pen/background
+  patterns and foreground/background colors; the rest of the Toolbox remains
+  limited rather than silently succeeding.
   The callback bridge also resolves read/write guest pages beyond logical
   allocation boundaries, without fabricating their contents; unmapped pages
   remain inaccessible.
@@ -255,7 +272,32 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Mixed Mode 68k Sound Manager callbacks use the same channels and mixer as
   Classix's PPC Sound Manager, including double-buffer playback.
   Classix `FindWindow` runs application 68k WDEF `wCalcRgns` and `wHit` messages
-  against a temporary Classic window record for the host-selected candidate.
+  against a complete temporary Classic window record for the host-selected
+  candidate. Its title handle and window data refer to the persistent backing
+  record, not workspace region bytes; title contents and metadata changed by
+  callbacks survive. Window titles are real Memory Manager handles with their
+  logical Pascal-string size; `SetWTitle` resizes the data while retaining the
+  master pointer, then redraws the definition. Owned title handles are disposed
+  with their windows.
+  WDEF `RectInRgn` queries decode the actual shared region handle and use
+  `classic_region` intersection semantics, including holes and empty rectangles;
+  direct traps and callable trap stubs preserve Pascal Boolean result slots.
+  WDEF `PenSize` updates the selected port's real `pnSize`, including both
+  Window Manager ports through PPC QuickDraw. Window-workspace changes persist
+  to the backing port; frame drawing reads that shared size. Zero sizes are
+  accepted and negative sizes are rejected.
+  PPC windows own persistent, linked auxiliary-window handles shared with
+  68k WDEF callbacks. `InitWindows` installs the default record; a nil window
+  returns it with true. `SetWinColor` uses the caller's table handle and
+  applies its content color; non-resource window tables are disposed when
+  resetting to the default or disposing the record. A matching `wctb` resource
+  is applied to resource-created windows. Leopard contains no Classic system
+  `wctb` 0, so the initial 13-entry table uses the System 7 resource defaults,
+  not the user's Classic preferences. The values and handle behavior are
+  documented in the historical System 7 sources `Resources/Sys.r` and
+  `Toolbox/WindowMgr/WindowMgr.a`.
+  Window-specific records are unlinked and disposed on CloseWindow or
+  DisposeWindow; the default survives until the library unloads.
   The Pascal stack and QuickDraw region operations are separate from the
   ordinary C-stack callback path. For supported 68k WDEFs, `wDraw` renders
   into a separate frame IOSurface using a limited QuickDraw canvas with a
@@ -647,6 +689,8 @@ The [known gaps](known-gaps.md) describe limitations, and the
   full Window Manager desktop or the color `GetCWMgrPort`.
   `HiliteWindow` updates the WindowRecord hilite byte; Cocoa remains
   responsible for native key-window and title-bar appearance.
+  PPC `ShowWindow` rejects nil or inaccessible window pointers before reading
+  the visibility flag; already-visible windows remain a no-op.
   PPC `GetWRefCon` and `SetWRefCon` access the guest WindowRecord's refCon field,
   including direct guest changes; creation initializes it from its arguments
   or `WIND` resource. WindowRecord `nextWindow` is not yet synchronized with
@@ -844,11 +888,21 @@ The [known gaps](known-gaps.md) describe limitations, and the
   low-memory globals, so inline stage queries and resets work. Suppressed stages
   return without showing a window. Default alert sounds and `SysBeep` request the host system alert
   sound; repeated requests may overlap. `ErrorSound` can install a 68k Pascal
-  sound procedure or disable the sound with nil; Mixed Mode descriptors, modal
-  filters and other item types are unsupported.
+  sound procedure or disable the sound with nil. Modal filters use a live,
+  temporary DialogRecord and the existing dialog callback continuation.
+  Pending updates and native activations supply real EventRecords; a false
+  filter result permits default handling. Callback completion disposes the
+  dialog and its owned handles, restores the port/device and balances direct
+  and callable Pascal stacks. Mixed Mode descriptors and other item types
+  remain unsupported.
   The standalone 68k Dialog Manager also loads `DLOG`/`DITL` through
   `GetNewDialog` (`0xa97c`), keeping a private item-list copy, owned text/control
-  handles and a real `DialogRecord` with a TextEdit handle. Item lookup,
+  handles and a real `DialogRecord` with a TextEdit handle. `NewDialog`
+  (`0xa97d`) uses the same item initialization with caller-provided bounds,
+  title, window attributes and item-list handle. It takes ownership of that
+  handle, detaching resource-backed lists before replacing their template
+  entries with live item handles; disposal releases the list and its owned
+  items. Caller-supplied DialogRecord storage remains unsupported. Item lookup,
   replacement, text transfer, edit selection, control title/value/highlight and
   disposal use these guest records. DITL icon items load a matching `cicn` when
   available, otherwise a 128-byte monochrome `ICON`, using the same application-
@@ -1185,6 +1239,11 @@ The [known gaps](known-gaps.md) describe limitations, and the
   It accepts direct edits to the entries being updated. `GetCTSeed` and
   `QDError` call Leopard; `MakeITable(nil, nil, 0)` synchronizes the guest
   device table and rebuilds the current Leopard device's inverse table.
+  `ProtectEntry` and `ReserveEntry` call Leopard on the modeled screen device
+  and copy the resulting entry flags and table seed back to 68k memory.
+  Leopard retains responsibility for client/reservation bits and `QDError`,
+  including preserving an earlier error after successful protection changes.
+  Other current graphics devices are rejected explicitly for these operations.
   Explicit color tables and inverse-table handles are also supported for
   resolutions 3 through 5, using Leopard to generate the inverse table.
   Application-owned GDevices can be selected and their attributes queried or
@@ -1329,7 +1388,9 @@ The [known gaps](known-gaps.md) describe limitations, and the
   `GetFNum`, `RealFont`, `GetFontInfo`, `StringWidth`, `TextWidth`, `DrawString` and `DrawText` use Leopard's
   Font Manager and QuickDraw. `TextFont`, `TextSize`, `TextFace` and `TextMode`
   preserve style in each guest port; metrics and drawing install that style on
-  the native GWorld. Text drawing restores clipping and updates the guest pen
+  the native GWorld. `SetFontLock` loads and changes the purge state of a valid
+  guest `FONT`, `NFNT` or `sfnt` resource named by `FOutFontHandle`, and updates
+  `FondState`. Text drawing restores clipping and updates the guest pen
   to the native final position. `DrawText` and `TextWidth` validate their raw
   buffer, signed byte offset and count, then pass the selected bytes to Leopard
   without a Pascal-string length limit.
@@ -1390,6 +1451,9 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Synchronization copies only active bytes per row and preserves padding and
   unused low bits of an odd-width final byte. CopyBits and text readback merge
   individual clipped bits, so non-byte-aligned clips cannot overwrite neighbors.
+  When rows overlap, `EraseRect` processes them in top-down order. Black-on-white
+  `srcOr` and `srcBic` text merges the rendered bit changes across aliased rows;
+  other drawing operations and text modes still reject this layout.
   The cached offscreen GWorld is keyed by depth as well as size; switching back
   to 8-bit surfaces restores their palette. Guest pixel addresses are never
   retained across operations. SetOrigin shifts bitmap bounds, portRect and
@@ -1401,17 +1465,27 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Leopard (both PPC interpreter and JIT), checking packed pixels, odd widths,
   padding, clips, origin changes, overlapping copies, color/mono conversion and
   pixel access without launching a real application or creating a display.
+  `SetPortBits` copies a monochrome BitMap without changing portRect or regions;
+  subsequent drawing still validates the complete live backing range and stride.
+  `MovePortTo` changes bitmap/PixMap bounds relative to portRect, preserving map
+  dimensions and leaving portRect and regions untouched.
   `GetPixPat` resolves application and Leopard system `ppat` resources and
   reconstructs the pattern, pixel map, pixel data and optional color table as
   independent guest handles; `DisposePixPat` releases them. Type 0 and
-  uncompressed type 1 patterns in the supported Classix formats are accepted;
+  uncompressed type 1/2 patterns in the supported formats are accepted;
   malformed or unsupported resources stop explicitly. The owned handles are
-  pinned and cannot be disposed, emptied or resized individually. `FillCRgn`
+  pinned and cannot be disposed, emptied or resized individually. `NewPixPat`
+  and `MakeRGBPat` snapshot Leopard's actual pattern, map, data and table;
+  RGB patterns retain the extra requested-color entry after the dither palette.
+  `CopyPixPat` preserves destination handle identity. Pen/background installation
+  owns copied child handles, so disposing the source cannot invalidate drawing.
+  Resetting or closing the port releases these children. `FillCRgn` and `FillCRect`
   reconstructs the live pixel pattern in Leopard QuickDraw and preserves region
   clipping; monochrome patterns use Leopard `FillRgn`. Indexed patterns without
   a color table use the foreground/background gradient, rejecting unspecified
-  8-bit rounding. `PenPixPat`, `BackPixPat`, other color-pattern drawing and
-  highlighting modes stop explicitly. `OpenRgn` and `CloseRgn`
+  8-bit rounding. `PenPixPat` and `BackPixPat` reconstruct and install the copied
+  patterns in Leopard before drawing; monochrome restoration clears them.
+  Highlighting modes remain unsupported. `OpenRgn` and `CloseRgn`
   use Leopard's QuickDraw recorder; if it reports an empty region after
   drawing, recordings made exclusively from `FrameRect` use the exclusive-or
   of the framed rectangles. Nested outlines preserve holes, disjoint outlines
@@ -1784,6 +1858,11 @@ The [known gaps](known-gaps.md) describe limitations, and the
   a working directory's valence from its catalog entry. `SetVol` and
   `HSetVol` update Leopard's default directory, and
   `GetVol` and `HGetVol` retain their different working-directory results.
+  `_Eject` (`PBEject`, including the `Eject` interface's parameter-block
+  trap) resolves the volume through `PBHGetVInfoSync` but never forwards an
+  eject or unmount to the host. A resolved host-backed volume returns
+  `fBsyErr`; lookup errors are returned unchanged, and a bridge failure
+  returns `ioErr`. Async calls still run their completion routine.
   The synthetic `classic-working-directory` test uses real Leopard catalog
   and fork operations in both translated and interpreted modes.
   Paths go through the normal guest path translation, including home privacy.
@@ -2003,8 +2082,8 @@ The [known gaps](known-gaps.md) describe limitations, and the
 - **The translator.** PowerPC code doesn't normally go through the
   interpreter: it is translated to ARM64, a block at a time, the first time
   it runs (`src/cpu/ppc/ppc_jit.cpp`). A block is a straight run of guest
-  instructions, each turned into a few host ones. The seventeen busiest
-  guest registers (r0 to r12, r29 to r31 and the condition register) live
+  instructions, each turned into a few host ones. The nineteen busiest
+  guest registers (r0 to r12, r27 to r31 and the condition register) live
   in host registers while translated code runs, and are put back in the
   CPU state on every way out, so the rest of cocaine never sees the
   difference. Blocks jump straight to each other once both exist; a
@@ -2017,7 +2096,97 @@ The [known gaps](known-gaps.md) describe limitations, and the
   only what cares where an element sits is renumbered (`vperm` is a `TBL`
   over {b, a} with index `~c & 31`, `lvx` a load and a 16-byte reverse).
   Vector float ops check the FPSCR rounds to nearest, since AltiVec always
-  does, and leave the rare other case to the interpreter. The common FPSCR
+  does, and leave the rare other case to the interpreter. The saturating
+  adds, subtracts and packs and `vmhaddshs`/`vmhraddshs`/`vmladduhm` (DV and other
+  video decoders) are NEON too (`SQADD`/`UQADD`..., the multiply-high ones
+  widened to words); each compares its result with the wrapped one to set
+  VSCR's SAT bit as the interpreter does (a pack instead widens its result
+  back and compares with the source: -256 packed unsigned wraps to the
+  same 0 it saturates to). The indexed float update forms
+  (`lfsux`, `lfdux`, `stfsux`, `stfdux`), which QuickTime's sample-rate
+  converter loops on, are translated: left to the interpreter they kept
+  the audio thread busy full time playing DV (48 kHz) movies, and the
+  movie clock, which follows the audio, made the video stutter. iMovie HD's
+  DV work (thumbnails, preview, export) added `vmsumshm`/`vmsumuhm`
+  (`SMULL`/`UMULL` then `ADDP`: a word's two halves are neighbours in host
+  order too), `vsro`/`vslo` (a one-register `TBL` over host indexes j ± n;
+  indexes past 15 give the zeros shifted in), `vsl`/`vsr` (a guest vector
+  read big-endian is the same 128-bit number as its host copy read
+  little-endian: each doubleword shifted, plus the other shifted by
+  64 - n), the arithmetic shifts, min/max, averages (`URHADD`/`SRHADD`),
+  signed unpacks, unsigned compares, and the element stores
+  `stvebx`/`stvehx`/`stvewx` (the element at guest offset k is at host
+  offset 16 - size - k); before, those went to the interpreter about a
+  hundred million times in a minute and a half. `lfs` of an infinity or
+  NaN is widened bit by bit in place rather than by the interpreter. Exporting
+  a movie showed a different set: the encoder's motion search ran `vsum4ubs`
+  through the interpreter about 34 million times a second, with `vsumsws`,
+  `vmsummbm`/`vmsumubm`, `vaddcuw`, `vrlw` and the element loads behind it.
+  Those are translated too: the sums with pairwise widening adds
+  (`UADDLP`/`SADDLP`) and a saturating add, SAT set where the wrapped sum
+  differs; `vmsumubm` is one `UDOT`; the rotates are two `USHL`s, the
+  right one by n - width. Every other AltiVec instruction followed, since
+  any one left to the interpreter costs about fifty times a translated
+  one: `mfvscr`/`mtvscr`, `vcmpbfp`, `vmsumuhs`/`vmsumshs` (summed in
+  doublewords, then narrowed saturating), the 1-5-5-5 pixel pack and
+  unpacks, and `vlogefp`/`vexptefp`. Those two are estimates (the
+  architecture promises 1/32), so both the interpreter and the
+  translator evaluate the same polynomials (`kVlogCoefficients`,
+  `kVexpCoefficients` in ppc.h, fused multiply-adds in the same order),
+  within 1.5 ulp of log2 and 1 ulp of exp2; a lane holding a NaN (or for
+  log a negative, infinity or denormal) sends the instruction to the
+  interpreter. No AltiVec instruction reaches the interpreter now except
+  through those rare lanes and the vector float instructions when the
+  FPSCR isn't rounding to nearest (the data-stream hints are translated
+  as nothing). Floating-point and vector registers live in the PPCState,
+  but each block keeps a write-back cache of them in host v7-v31 (the
+  entry stub saves d8-d15, the low halves the caller keeps): a
+  result goes only to its host register, marked dirty, and is stored when
+  the block leaves (`flush()` in `site`, `indirect`, `leave`; `settle()`
+  before any call into cocaine), when its slot is taken for another
+  register, or before code that uses the PPCState's copy itself
+  (`clean()`: element loads and stores, `stfiwx`, `mtfsf`). Pending SAT
+  is ORed into v5 and folded into VSCR the same way (and before
+  `mfvscr`/`mtvscr`). A rare case's trip to the interpreter stores what
+  was dirty at its branch, then reloads the cache on the way back. A
+  fault finds the dirty registers from `Block::notes` (where each slot's
+  register was dirty, by host code offset) and the fault's NEON state, in
+  `ppc_jit_fault`. Instructions read their operands from the cache
+  registers and make their results in place (`vsrc`/`vdst`, sources first
+  since vd may be one of them; `two()` re-aims an ARM instruction's
+  register fields), so `vminub` is one `UMIN`; slots an instruction is
+  using are pinned so taking a slot for another register can't evict
+  them. `lvx`/`stvx` turn a vector round with one `TBL` against
+  `kDescending15`, kept in v6 once a block needs it. Blocks run to 128
+  guest instructions, so the cache lasts through the encoder's long
+  unrolled loops. The encoder's 16x16 SAD routine went from 44 to 27 ns a
+  call; vImage's blur and scaling ran a third faster than with no cache,
+  and a scalar float chain like Core Audio's converter 22% (against 6-10%
+  for vImage and 1.4 times for the float chain with the earlier
+  write-through cache, which stored every result). `COCAINE_JIT_CACHE=0`
+  turns the cache off (every read loads, every write stores).
+  A block that branches back to its own start is translated a second
+  time as a loop (`loop_plan`, `loop_head`, `back_edge`): the registers
+  the first translation cached are loaded once before the loop's head,
+  those it wrote counted dirty from the start, and the branch back takes
+  its length off the countdown and goes round with the cache as it was,
+  storing only what the head doesn't count dirty; with the countdown gone
+  it stores everything and leaves. A scalar float filter loop like Core
+  Audio's ran 35% faster; vImage's hot conversion loop uses about 30
+  vector registers and is longer than a block, so it isn't helped.
+  `COCAINE_JIT_LOOPS=0` turns this off.
+  `COCAINE_JIT_DUMP` writes the ARM code made for a guest range; random
+  AltiVec and float sequences, some in counted `bdnz` loops, run
+  translated and interpreted and compared, are how this was checked.
+  r27 and r28 have x22 and x21 (a branch through a register reads the
+  block table's address from `PPCState::jit_table` and makes the code
+  address with `adrp`; Python's interpreter ran 3% faster). r13-r26 have
+  no host registers (none are left), and are loaded and stored by every
+  instruction (before r27/r28 were mapped, r13-r28 were a third of the
+  integer operands in iMovie's export, r28 and r27 among the busiest). Measure with `COCAINE_JIT_STATS=<seconds>` before
+  adding more, or, in a launcher-run session, with `kill -INFO`: the
+  always-on counts of instructions handed to the interpreter go to stderr
+  and are appended to the thread dump. The common FPSCR
   save and restore instructions are translated too; a restore that changes
   rounding goes through the interpreter to update the host's rounding mode.
   Anything else rare (the remaining AltiVec, the odder floating point, traps) is done by
@@ -2107,6 +2276,11 @@ The [known gaps](known-gaps.md) describe limitations, and the
     configuration wins; other operations never redirect to the host file.
     The named CPU, bus and time-base frequency sysctls return 64-bit values,
     while their legacy numeric MIBs return 32-bit values, as on Leopard.
+    An int asked for into an 8-byte buffer comes back as 64 bits, as the
+    kernel's `sysctl_io_number` does: QuickTime's AltiVec H.264 decoder
+    reads `hw.cachelinesize` so, and given 4 bytes it read the zero high
+    half on PowerPC, aligned its buffers to 0 and crashed on every H.264
+    movie.
     Waiting for the main thread to notice an exit flag left GameRanger's Quit
     hung when its main thread was blocked in a Mach receive.
     `F_PREALLOCATE` translates the guest's 32-bit
@@ -2382,7 +2556,16 @@ The [known gaps](known-gaps.md) describe limitations, and the
   hands the drag to macOS with `performWindowDragWithEvent:`; guest moves
   are ignored until the guest window is back (1.5 s at most), then the
   native window's new place is sent. Moves the guest makes itself
-  (centring a dialog) move the native window as far.
+  (centring a dialog) move the native window as far. The guest's position
+  arrives from both the published pixels (at once) and the window list (a
+  guest helper, a tenth of a second or more behind a busy program), so
+  every place asked of the guest in the last two seconds is remembered: a
+  report of any of them, from either source in any order, only means the
+  guest did as asked, and it is taken to be at the last place asked. While
+  the person is moving the native window (half a second since its last
+  move) guest reports don't move it. Before, the lagging list's older places
+  looked like the guest moving back, and QuickTime Player's window jumped
+  back and forth while dragged.
   Because the native arrangement can differ from the guest's, a click whose
   guest point another same-or-lower-level guest window covers first sends
   the owner `{kIntegratedOrderFront, window, 0}` on its menu input socket
@@ -2395,7 +2578,15 @@ The [known gaps](known-gaps.md) describe limitations, and the
   covers the whole guest display (the shield window of `CGDisplayCapture`,
   `integrated_display_captured`), the viewer hides the guest's windows and
   shows the composed display aspect-fit in a borderless window over the main
-  screen, with the Dock and menu bar hidden, until it goes. While the
+  screen, with the Dock and menu bar hidden, until it goes. Full screen
+  without capture (QuickTime's, Cocoa's `enterFullScreenMode:`) goes through
+  Carbon's `SetSystemUIMode`: the menu bridge reads `GetSystemUIMode` with
+  each walk and publishes mode and options on the menu snapshot's `S` line
+  (`S revision active mode options`; the last two may be missing), and the
+  viewer's `updatePresentation` maps the active program's mode to
+  `NSApp.presentationOptions` (content modes hide the Dock, all modes the
+  menu bar too, "suppressed" ones and `kUIOptionAutoShowMenuBar` as
+  auto-hide). Process-switch and force-quit options are not passed on. While the
   display file's `pointer_held` is recent and a guest window is key, the
   Mac pointer is hidden, held still and dissociated, as in the desktop
   viewer, and `kViewerCaptureChanged` tells the guest.
@@ -2406,7 +2597,14 @@ The [known gaps](known-gaps.md) describe limitations, and the
   and `NSMenu` tree through guest Objective-C calls, or Carbon's documented
   `GetMenuBar` handle layout and menu query APIs. Data exports such as
   `NSApp` and `kCFRunLoopCommonModes` are resolved separately from function
-  exports, so they are never patched as code. Cocoa `update` performs normal
+  exports, so they are never patched as code. The observer fires every
+  run-loop turn (every frame during QuickTime playback), so it describes
+  windows at most every 100 ms and walks the menus no sooner than 50 times
+  the last walk took (100 ms to 2 s: Cocoa's walk validates every item and
+  costs QuickTime tens of milliseconds); viewer requests are still handled
+  every turn, and a request walks both at once. `guest_symbol` caches
+  found names: before both, the walk's linear export searches took about 97%
+  of QuickTime's main thread, where it also decodes video. Cocoa `update` performs normal
   item validation. Labels, enabled state, marks, separators, command keys
   and hierarchical menus are published atomically in session-scoped
   `menus-<pid>` files with revision numbers and base64 UTF-8 titles. The
@@ -2617,6 +2815,21 @@ The [known gaps](known-gaps.md) describe limitations, and the
   through its CoreGraphics window context. Leopard's private CGL parameter
   1236 holds an opaque guest word per context, so Preview can retrieve it
   without passing a synthetic context handle into Leopard's CGL code.
+  A guest context's handle is a real `CGLContextObj` in guest memory: the
+  renderer word (the handle again), then the whole `GLIFunctionDispatch`
+  table (`src/gl/gli_dispatch.h`, generated from the SDK's `gliDispatch.h`;
+  Apple only appended to it, so Leopard's table is its start), then two
+  zero private words. Code built with CGLMacro.h calls through that table
+  without a current context: QuickTime's video output (QTKit's visual
+  context) asks `get_string` for the vendor of each virtual screen. Each
+  entry is a native function that drops the renderer argument, makes that
+  context current for the call, and runs the handler of the gl function of
+  the same name (with `ARB`/`EXT` tried after), or says once that it isn't
+  done. Objects of destroyed contexts are reused. Because Leopard's own CGL
+  functions would read the missing private part, the remaining context
+  calls are taken over too: virtual screen (only screen 0), lock/unlock,
+  enable/disable/is-enabled (options ignored), retain count and pixel
+  format (0 once the format is destroyed: contexts don't retain theirs).
   GL Golf uses this path and GLU's
   quadrics, mipmaps, and perspective functions. Chess also uses GLU's camera
   and disk functions: these run on the host because Leopard's `gluLookAt`
@@ -2675,7 +2888,15 @@ The [known gaps](known-gaps.md) describe limitations, and the
   running a native function cocaine plants for it) calls the guest's IO
   procedures a buffer at a time and puts what they write into a ring, which
   a native output unit plays; the ring is kept a few buffers ahead, which
-  paces the guest. The guest's Component Manager finds no components under
+  paces the guest. Three buffers (about 35 ms) at first, for games' sake;
+  each time the speakers run dry the native side counts the frames they
+  went without, and the worker adds enough buffers to have covered that
+  gap, up to about 150 ms, dropping one again after a minute without.
+  QuickTime's own output never had a gap; its thread just stalls for up to
+  50 ms now and then (decoders starting, video), and with 35 ms queued that
+  was heard as choppy sound. The worker's host thread runs at
+  user-interactive QoS. The times the guest is told count what is queued,
+  so a longer lead doesn't upset audio-video sync. The guest's Component Manager finds no components under
   cocaine either, so the output units (AUHAL, default and system output)
   are done the same way, on the same thread: their render callbacks are
   called for the format the guest set (16- or 32-bit, either byte order,
@@ -2684,7 +2905,13 @@ The [known gaps](known-gaps.md) describe limitations, and the
   it with the guest's `AudioUnitRender` in the source's output format.
   Leopard's speech synthesizer uses this path; without it speech stayed busy
   forever and Chess could spin waiting for an announcement. Requests for any
-  other kind of component go on to the guest's own Component Manager. The
+  other kind of component go on to the guest's own Component Manager. Calls
+  on those other units (QuickTime's matrix mixer and time-pitch unit) go
+  to their own code, `AudioUnitSetParameter` included: its float argument
+  is passed on with `call_guest_args`. Swallowing it left QuickTime's mixer
+  at zero volume, so movies played in silence. Like AUHAL, the output unit
+  answers a property it doesn't have with its device's (QuickTime asks the
+  unit for the device's latency, safety offset and buffer size). The
   times the guest is told are what matters most: a sample's host time is
   when it will really be heard, measured on the guest's clock (which ticks
   in nanoseconds), from an anchor moved every turn. Get that wrong and VLC,
@@ -2710,6 +2937,15 @@ The [known gaps](known-gaps.md) describe limitations, and the
   process-wide lock, so a plain store landing in the middle, such as a
   spinlock's release, was lost; faster translated code made that common
   enough to crash Intel VLC about one run in three.)
+- **Security's module directory.** `/var/tmp/mds` is kept in the system
+  root, not this Mac's `/var/tmp`: securityd (told it is root) builds the
+  system databases in `mds/system`, and each user's program copies them to
+  `mds/<uid>`. Leopard's MDS client refuses system databases not owned by
+  root ("MDS Error: bad system DB file"), loads no certificate modules,
+  and code-signature checks then crash (QuickTime Player's DRM helper,
+  calling `CFRetain` on a missing `SecTrust`). So `stat`, `lstat` and
+  `fstat` show files the user owns under `mds/system` as root's to every
+  guest (`Process::shown_as_root`), as they already are to root daemons.
 - **The person running cocaine.** The system root has its own list of
   users, which doesn't include you. The first time a session starts, the
   server adds a record for the current user (name, numbers, home folder) to
@@ -2730,3 +2966,57 @@ Named POSIX semaphores pass through to the host with names hashed from the
 guest system root, user and guest name, keeping them separate from native
 applications. Guest semaphore handles are tracked before operations are
 forwarded, including after descriptor duplication and fork.
+
+# Asynchronous file I/O
+
+`aio_read`, `aio_write`, `aio_fsync`, `aio_error`, `aio_return`,
+`aio_suspend`, `aio_cancel` and `lio_listio` (BSD 313-320, 421) pass through
+to the host's (src/kernel/aio.cpp). QuickTime reads movie data this way, and
+got ENOSYS before. The host kernel never gets guest memory: each guest
+48-byte control block gets a host `aiocb` and a bounce buffer owned by the
+process's `AioTable` (src/kernel/aio.h), keyed by guest address. A write's
+data is copied in at submission; a read's is copied out when the guest is
+first told the request finished (`aio_error`, `aio_return`, `aio_suspend`,
+`lio_listio`'s wait), with the guest buffer checked again then, so a buffer
+unmapped meanwhile gives EFAULT. Finishing collects the host request at once.
+Submission and bookkeeping happen under the table's lock (also taken across
+fork); only waits happen outside it, in 50 ms slices, on requests kept alive
+by `shared_ptr`. `lio_listio` submits with `LIO_NOWAIT` under the lock and
+waits itself for `LIO_WAIT`; a block listed twice, or resubmitted while
+running, is EINVAL. Notification by signal is refused with ENOTSUP, since the
+host would signal before the data reached the guest. A forked child drops its
+parent's requests; destroying the table cancels and waits for running ones,
+and host `_exit`/`execve` do the same in the host kernel. Up to 256 MB of
+bounce buffers may be outstanding (EAGAIN beyond, unless nothing else is);
+they are allocated with `malloc` only after that check, under the lock
+(the kernel builds without exceptions), and a failed allocation is EAGAIN
+with nothing submitted or replaced.
+Tested by `tests/guest/aio.py`.
+
+# Classix QuickTime helper
+
+QuickTime uses a dedicated persistent instance of the Leopard filesystem
+helper (`classix_quicktime_guest.py`, embedded in `classic_filesystem_guest.py`).
+`ClassixFilesystemClient::quicktime_request` uses its framed,
+descriptor-passing transport. Its file, movie and controller identifiers name
+objects held by the helper, not guest or host pointers. It opens a duplicate of
+an authorized descriptor via `/dev/fd` and retains it until both the movie file
+and every movie made from it are closed. It creates a 32-bit GWorld for each
+movie. A frame is snapshotted and then read in bounded chunks.
+`tests/classix-quicktime-helper.py`
+exercises a real movie, descriptor lifetime, controllers, errors and advancing
+pixels without modifying the media.
+
+The CFM resolver gives QuickTimeLib the same InterfaceLib globals as the
+application. `classix_quicktime.cpp` opens FSSpecs using File Manager's
+sandbox and sharing rules, maps guest movie/controller tokens to helper IDs,
+captures the current destination port, and snapshots and draws the helper's
+GWorld when `MoviesTask` or `UpdateMovie` runs. Drawing uses
+`ClassixPortDrawing` and the normal dirty-region publication. Explicit
+`SetMovieGWorld` supports registered ports and a null device; a non-null
+device returns unimplemented. At resolver teardown controllers, movies,
+files and their tokens are released in order; a failed teardown destroys the
+dedicated helper without affecting the filesystem service. Unsupported exports
+are not advertised. `tests/classix-quicktime-bridge.cpp` exercises FSSpec access,
+early file closure, controller lifetime, offscreen drawing, image orientation,
+advancing pixels on an offset port and helper-failure cleanup.

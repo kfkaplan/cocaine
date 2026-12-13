@@ -218,6 +218,7 @@
 
 	void GrafPortManager::SetCurrentPort(UGrafPort &port)]=]
     classix_graf_port_text "${classix_graf_port_text}")
+  if(NOT classix_graf_port_text MATCHES "Classix preserve guest bitmap on screen resize")
   classix_replace(
     "\tvoid GrafPortManager::SetGrafPortPalette(UGrafPort& port, const Palette& palette)"
     [=[	bool GrafPortManager::ResizeScreenGrafPorts(const Rect& bounds, bool (*publish)(void*, IOSurfaceID), void* context)
@@ -349,6 +350,18 @@
 
 	void GrafPortManager::SetGrafPortPalette(UGrafPort& port, const Palette& palette)]=]
     classix_graf_port_text "${classix_graf_port_text}")
+  classix_replace(
+    [=[			} else {
+				port->gray.portBits.bounds = rect;
+				port->gray.portBits.rowBytes = static_cast<int16_t>((width + 7) / 8);
+			}]=]
+    [=[			} else if (!port->gray.portBits.baseAddr.Get()) {
+				// Classix preserve guest bitmap on screen resize
+				port->gray.portBits.bounds = rect;
+				port->gray.portBits.rowBytes = static_cast<int16_t>((width + 7) / 8);
+			}]=]
+    classix_graf_port_text "${classix_graf_port_text}")
+  endif()
   classix_replace(
     "\t\t\t// white background\n\t\t\tCGContextSetRGBFillColor(drawingContext, 1, 1, 1, 1);\n\t\t\tCGContextSetRGBStrokeColor(drawingContext, 1, 1, 1, 1);\n\t\t\tif (!sharedScreenSurface)\n\t\t\t\tCGContextFillRect(drawingContext, CGRectMake(0, 0, width, height));"
     [=[			// white background
@@ -966,6 +979,11 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
     if(NOT classix_interface_header_text MATCHES "windowManagerPortAddress")
       message(FATAL_ERROR "Could not add the Classix window manager port")
     endif()
+    if(NOT classix_interface_header_text MATCHES "colorWindowManagerPortAddress")
+      classix_replace( "uint32_t windowManagerPortAddress = 0;"
+        "uint32_t windowManagerPortAddress = 0;\n\t\tuint32_t colorWindowManagerPortAddress = 0;"
+        classix_interface_header_text "${classix_interface_header_text}")
+    endif()
     if(NOT classix_interface_header_text MATCHES "resourceFileWritable")
       classix_replace( "std::array<std::string, 4> dialogParams;"
         "std::unordered_map<int16_t, bool> resourceFileWritable;\n\t\tstd::array<std::string, 4> dialogParams;"
@@ -1152,6 +1170,13 @@ void InterfaceLib_GetToolboxTrapAddress(InterfaceLib::Globals* globals, MachineS
   file(WRITE ${classix_lowmem_cpp} "${classix_lowmem_text}")
   set(classix_interface_cpp "${classix_compat_dir}/InterfaceLib/InterfaceLib.cpp")
   file(READ ${classix_interface_cpp} classix_interface_cpp_text)
+  if(NOT classix_interface_cpp_text MATCHES "classix_release_aux_windows\\(this\\)")
+    classix_prepend_once(classix_interface_cpp_text "${classix_interface_cpp_text}" "#include \"kernel/classix_window_def.h\"\n")
+    classix_replace(
+      "\t\tdelete uiChannel;"
+      "\t\tclassix_release_aux_windows(this);\n\t\tdelete uiChannel;"
+      classix_interface_cpp_text "${classix_interface_cpp_text}")
+  endif()
   if(NOT classix_interface_cpp_text MATCHES "defaultToolTraps")
     classix_replace(
       "\t\tdelete uiChannel;"

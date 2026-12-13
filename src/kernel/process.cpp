@@ -1,6 +1,9 @@
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <algorithm>
 #include <execinfo.h>
 #include <thread>
+#include <sys/event.h>
 #include <climits>
 #include "cpu/ppc/ppc_jit.h"
 #include "kernel/process.h"
@@ -239,14 +242,165 @@ const char* Process::image_of(u32 pc, u32& offset) const {
   return found;
 }
 
-void Process::dump_registers(const Thread& t) const {
+// For working on cocaine: `kill -INFO <pid>` writes every guest thread's
+// registers and calls to $TMPDIR/cocaine-threads-<pid>.txt, without stopping
+// anything: the way to see where a program that hangs is waiting. The
+// registers are those saved when the thread last left translated code (at a
+// system call, where a waiting thread is).
+//
+// The program the session was started for also watches itself: when its main
+// thread has been away from its event loop (a mach_msg receive) for five
+// seconds, the threads go to $TMPDIR/cocaine-hang-<pid>.txt, once a stall,
+// and the session log says so and, later, how long the stall lasted. A
+// freeze seen only in the launcher's window is caught that way.
+bool Process::write_thread_dump(const std::string& path) {
+  FILE* out = fopen(path.c_str(), "w");
+  if (!out) return false;
+  std::vector<const Thread*> all = {&main_};
+  {
+    std::lock_guard<std::mutex> lk(kmu_);
+    for (const auto& t : threads_) all.push_back(t.get());
+  }
+  std::fprintf(out, "%s, %zu threads\n", exe_path_.c_str(), all.size());
+  for (const Thread* t : all) {
+    std::fprintf(out, "\nthread %d%s\n", t->number, t->done ? " (ended)" : "");
+    if (!t->done) dump_registers(*t, out);
+  }
+  fclose(out);
+  return true;
+}
+
+void Process::watch_for_thread_dump() {
+  sigset_t everything, before;
+  sigfillset(&everything);
+  pthread_sigmask(SIG_SETMASK, &everything, &before);
+  std::thread([this] {
+    const int kq = kqueue();
+    if (kq < 0) return;
+    struct kevent ev;
+    EV_SET(&ev, SIGINFO, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
+    if (kevent(kq, &ev, 1, nullptr, 0, nullptr) < 0) return;
+    char tmp[PATH_MAX] = "/tmp/";
+    confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
+    const std::string pid = std::to_string(getpid());
+    constexpr u64 kStall = 5000000000ull;
+    u64 reported = 0;  // the stall already written, by when it began
+    for (;;) {
+      struct kevent got;
+      const timespec second = {1, 0};
+      const int n = kevent(kq, nullptr, 0, &got, 1, &second);
+      if (n > 0) {
+        const std::string path = std::string(tmp) + "cocaine-threads-" + pid + ".txt";
+        if (write_thread_dump(path)) log_warn("wrote the guest threads to %s", path.c_str());
+        if (arch_ == Arch::PPC) {
+          ppc_jit_slow_report(stderr);
+          // also appended to the dump, since a launcher-run guest's stderr is the launcher's window
+          if (FILE* f = std::fopen(path.c_str(), "a")) {
+            ppc_jit_slow_report(f);
+            std::fclose(f);
+          }
+        }
+        report_stats();  // with COCAINE_JIT_STATS, the translator's counts so far
+        if (arch_ == Arch::PPC) {
+          const std::string prof = std::string(tmp) + "cocaine-profile-" + pid + ".txt";
+          if (write_profile(prof, 3)) log_warn("wrote a 3 s profile to %s", prof.c_str());
+        }
+        continue;
+      }
+      if (!session_root_.load(std::memory_order_acquire)) continue;
+      const bool waiting = main_waiting_.load(std::memory_order_acquire);
+      const u64 since = main_busy_since_ns_.load(std::memory_order_relaxed);
+      const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (reported && (waiting || since != reported)) {
+        log_warn("the main thread is back in its event loop after %.1f s",
+                 (double)((waiting ? now : since) - reported) / 1e9);
+        reported = 0;
+      }
+      if (waiting || !since || reported || now - since < kStall) continue;
+      reported = since;
+      const std::string path = std::string(tmp) + "cocaine-hang-" + pid + ".txt";
+      if (write_thread_dump(path))
+        log_warn("the main thread has been away from its event loop for %.0f s; threads written to %s",
+                 (double)(now - since) / 1e9, path.c_str());
+    }
+  }).detach();
+  pthread_sigmask(SIG_SETMASK, &before, nullptr);
+}
+
+bool Process::write_profile(const std::string& path, double seconds) {
+  std::map<u32, u32> guest;            // guest instruction -> samples
+  std::map<std::string, u32> host;     // host function -> samples
+  std::map<int, std::pair<u32, u32>> by_thread;  // thread -> samples in guest code, all samples
+  u32 total = 0;
+  const u64 end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (u64)(seconds * 1e9);
+  while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end) {
+    std::vector<std::pair<int, u32>> ports = {{main_.number, main_.host_port}};
+    {
+      std::lock_guard<std::mutex> lk(kmu_);
+      for (const auto& t : threads_)
+        if (!t->done && t->host_port) ports.push_back({t->number, t->host_port});
+    }
+    for (const auto& [number, port] : ports) {
+      arm_thread_state64_t st;
+      mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+      if (!port || thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &count) != KERN_SUCCESS) continue;
+      const u64 pc = (u64)__darwin_arm_thread_state64_get_pc(st);
+      total++;
+      by_thread[number].second++;
+      u32 gpc = 0;
+      if (ppc_jit_guest_pc(pc, gpc)) {
+        guest[gpc]++;
+        by_thread[number].first++;
+        continue;
+      }
+      Dl_info info{};
+      host[dladdr((const void*)pc, &info) && info.dli_sname ? info.dli_sname : "(unknown host code)"]++;
+    }
+    usleep(1000);
+  }
+  FILE* out = fopen(path.c_str(), "w");
+  if (!out) return false;
+  std::fprintf(out, "%s: %u samples over %.0f s, about 1 ms apart, of every thread\n\nthreads (in guest code / all):\n",
+               exe_path_.c_str(), total, seconds);
+  for (const auto& [number, n] : by_thread) std::fprintf(out, "  thread %d  %u / %u\n", number, n.first, n.second);
+  std::vector<std::pair<u32, u32>> g(guest.begin(), guest.end());
+  std::map<std::string, u32> libs;
+  for (const auto& [pc, n] : g) {
+    u32 off = 0;
+    const char* lib = image_of(pc, off);
+    if (const char* slash = lib ? strrchr(lib, '/') : nullptr) lib = slash + 1;
+    libs[lib ? lib : "?"] += n;
+  }
+  std::vector<std::pair<u32, std::string>> lib_order;
+  for (const auto& [name, n] : libs) lib_order.push_back({n, name});
+  std::sort(lib_order.rbegin(), lib_order.rend());
+  std::fprintf(out, "\nguest code by library:\n");
+  for (const auto& [n, name] : lib_order) std::fprintf(out, "  %6u  %s\n", n, name.c_str());
+  std::sort(g.begin(), g.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  std::fprintf(out, "\nguest instructions:\n");
+  for (size_t i = 0; i < g.size() && i < 300; i++) {
+    u32 off = 0;
+    const char* lib = image_of(g[i].first, off);
+    if (const char* slash = lib ? strrchr(lib, '/') : nullptr) lib = slash + 1;
+    std::fprintf(out, "  %6u  %08x  %s + 0x%x\n", g[i].second, g[i].first, lib ? lib : "?", off);
+  }
+  std::vector<std::pair<u32, std::string>> h;
+  for (const auto& [name, n] : host) h.push_back({n, name});
+  std::sort(h.rbegin(), h.rend());
+  std::fprintf(out, "\nhost code (cocaine's own, system calls, waiting):\n");
+  for (size_t i = 0; i < h.size() && i < 40; i++) std::fprintf(out, "  %6u  %s\n", h[i].first, h[i].second.c_str());
+  fclose(out);
+  return true;
+}
+
+void Process::dump_registers(const Thread& t, FILE* out) const {
   if (arch_ == Arch::PPC) {
     const PPCState& s = t.ppc;
     for (int i = 0; i < 32; i += 4) {
-      std::fprintf(stderr, "  r%-2d %08x  r%-2d %08x  r%-2d %08x  r%-2d %08x\n", i, s.gpr[i], i + 1,
+      std::fprintf(out, "  r%-2d %08x  r%-2d %08x  r%-2d %08x  r%-2d %08x\n", i, s.gpr[i], i + 1,
                    s.gpr[i + 1], i + 2, s.gpr[i + 2], i + 3, s.gpr[i + 3]);
     }
-    std::fprintf(stderr, "  pc  %08x  lr  %08x  ctr %08x  cr  %08x  xer %08x\n", s.pc, s.lr, s.ctr,
+    std::fprintf(out, "  pc  %08x  lr  %08x  ctr %08x  cr  %08x  xer %08x\n", s.pc, s.lr, s.ctr,
                  s.cr, s.xer);
     // The calls that led here: each stack frame starts with a pointer to
     // the one before, and the return address sits two words into that one.
@@ -256,7 +410,7 @@ void Process::dump_registers(const Thread& t) const {
       v = (u32)b[0] << 24 | (u32)b[1] << 16 | (u32)b[2] << 8 | b[3];
       return true;
     };
-    std::fprintf(stderr, "  called from:");
+    std::fprintf(out, "  called from:");
     u32 frame = s.gpr[1];
     for (int depth = 0; depth < 16; depth++) {
       u32 back = 0, ret = 0;
@@ -264,11 +418,11 @@ void Process::dump_registers(const Thread& t) const {
       u32 off = 0;
       const char* lib = image_of(ret, off);
       if (const char* slash = lib ? strrchr(lib, '/') : nullptr) lib = slash + 1;
-      std::fprintf(stderr, "\n    %08x", ret);
-      if (lib) std::fprintf(stderr, "  %s + 0x%x", lib, off);
+      std::fprintf(out, "\n    %08x", ret);
+      if (lib) std::fprintf(out, "  %s + 0x%x", lib, off);
       frame = back;
     }
-    std::fprintf(stderr, "\n");
+    std::fprintf(out, "\n");
     // COCAINE_FAULT_MEM=r6:160,@2eebd0:16: memory at those registers or addresses, for working on cocaine.
     if (const char* spec = getenv("COCAINE_FAULT_MEM")) {
       for (const char* q = spec; *q;) {
@@ -277,17 +431,17 @@ void Process::dump_registers(const Thread& t) const {
         const bool absolute = std::sscanf(q, "@%x:%d", &fixed, &bytes) >= 1;  // @address:bytes
         if (absolute || (std::sscanf(q, "r%d:%d", &r, &bytes) >= 1 && r >= 0 && r < 32)) {
           const u32 at = (absolute ? fixed : s.gpr[r]) & ~3u;
-          std::fprintf(stderr, "  %s%d -> %08x:", absolute ? "@" : "r", absolute ? 0 : r, at);
+          std::fprintf(out, "  %s%d -> %08x:", absolute ? "@" : "r", absolute ? 0 : r, at);
           for (int k = 0; k < bytes; k += 4) {
             u32 v = 0;
-            if (k % 32 == 0) std::fprintf(stderr, "\n    +%03x", k);
+            if (k % 32 == 0) std::fprintf(out, "\n    +%03x", k);
             if (word(at + (u32)k, v)) {
-              std::fprintf(stderr, " %08x", v);
+              std::fprintf(out, " %08x", v);
             } else {
-              std::fprintf(stderr, " ????????");
+              std::fprintf(out, " ????????");
             }
           }
-          std::fprintf(stderr, "\n");
+          std::fprintf(out, "\n");
         }
         while (*q && *q != ',') q++;
         if (*q) q++;
@@ -295,18 +449,51 @@ void Process::dump_registers(const Thread& t) const {
     }
   } else {
     const X86State& s = t.x86;
-    std::fprintf(stderr, "  eax %08x  ecx %08x  edx %08x  ebx %08x\n", s.reg[0], s.reg[1], s.reg[2],
+    std::fprintf(out, "  eax %08x  ecx %08x  edx %08x  ebx %08x\n", s.reg[0], s.reg[1], s.reg[2],
                  s.reg[3]);
     if (getenv("COCAINE_FAULT_CODE")) {  // for working on cocaine: the code around the instruction
-      std::fprintf(stderr, "  code from %08x:", s.eip - 256);
+      std::fprintf(out, "  code from %08x:", s.eip - 256);
       for (u32 a = s.eip - 256; a < s.eip + 32; a++) {
-        if (guest_readable(a)) std::fprintf(stderr, "%s%02x", (a - s.eip) % 32 == 0 ? "\n    " : " ", mem_.r8(a));
+        if (guest_readable(a)) std::fprintf(out, "%s%02x", (a - s.eip) % 32 == 0 ? "\n    " : " ", mem_.r8(a));
       }
-      std::fprintf(stderr, "\n");
+      std::fprintf(out, "\n");
     }
-    std::fprintf(stderr, "  esp %08x  ebp %08x  esi %08x  edi %08x\n", s.reg[4], s.reg[5], s.reg[6],
+    std::fprintf(out, "  esp %08x  ebp %08x  esi %08x  edi %08x\n", s.reg[4], s.reg[5], s.reg[6],
                  s.reg[7]);
-    std::fprintf(stderr, "  eip %08x  eflags %08x\n", s.eip, s.eflags);
+    std::fprintf(out, "  eip %08x  eflags %08x\n", s.eip, s.eflags);
+    // COCAINE_FAULT_MEM=esp:64,@505210:64: memory at those registers or
+    // addresses, as little-endian words.
+    if (const char* spec = getenv("COCAINE_FAULT_MEM")) {
+      static const char* const kNames[] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+      for (const char* q = spec; *q;) {
+        u32 at = 0;
+        int bytes = 64, reg = -1;
+        for (int i = 0; i < 8; i++) {
+          if (std::strncmp(q, kNames[i], 3) == 0) reg = i;
+        }
+        if (reg >= 0) {
+          std::sscanf(q + 3, ":%d", &bytes);
+          at = s.reg[reg];
+        }
+        if (reg >= 0 || std::sscanf(q, "@%x:%d", &at, &bytes) >= 1) {
+          at &= ~3u;
+          std::fprintf(out, "  %s -> %08x:", reg >= 0 ? kNames[reg] : "@", at);
+          for (int k = 0; k < bytes; k += 4) {
+            if (k % 32 == 0) std::fprintf(out, "\n    +%03x", k);
+            const u32 a = at + (u32)k;
+            if (guest_readable(a) && guest_readable(a + 3)) {
+              std::fprintf(out, " %08x", (u32)mem_.r8(a) | (u32)mem_.r8(a + 1) << 8 |
+                                             (u32)mem_.r8(a + 2) << 16 | (u32)mem_.r8(a + 3) << 24);
+            } else {
+              std::fprintf(out, " ????????");
+            }
+          }
+          std::fprintf(out, "\n");
+        }
+        while (*q && *q != ',') q++;
+        if (*q) q++;
+      }
+    }
   }
 }
 
@@ -401,6 +588,7 @@ int Process::run() {
     }
   }
 
+  watch_for_thread_dump();
   run_started_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   int rc = run_thread(main_);
   {

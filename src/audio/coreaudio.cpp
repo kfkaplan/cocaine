@@ -21,6 +21,7 @@
 // code serves PowerPC and Intel guests.
 
 #include <AudioUnit/AudioUnit.h>
+#include <pthread.h>
 #include <time.h>
 
 #include <algorithm>
@@ -48,6 +49,9 @@ constexpr u32 kSystem = 1, kDevice = 0x100, kStream = 0x200;
 constexpr double kRate = 44100.0;
 constexpr u32 kChannels = 2;
 constexpr u32 kRingFrames = 16384;
+// The worker's lead, in buffers: where it starts and how far it may grow
+// (in frames: about 150 ms).
+constexpr u32 kMinLead = 3, kMaxLeadFrames = 6615;
 static_assert((kRingFrames & (kRingFrames - 1)) == 0);
 
 // Errors, as Core Audio spells them.
@@ -97,6 +101,10 @@ struct Device {
   u32 hog = 0xFFFFFFFFu;  // nobody
   float volume = 1.0f;
   bool worker = false, running = false, stopping = false;
+  // How many buffers the worker keeps queued ahead of the speakers. Few, for
+  // games' sake, until the speakers run dry: then more (see worker_main).
+  u32 lead = kMinLead;
+  std::atomic<u32> missed{0};  // frames the speakers went without since the worker last looked
 
   // The ring between the guest's IO procedures and the native output.
   std::vector<float> ring = std::vector<float>((size_t)kRingFrames * kChannels);
@@ -133,6 +141,9 @@ OSStatus render(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt3
         g_dev.tail++;
       } else {
         dst[2 * f] = dst[2 * f + 1] = 0;
+        // Ran dry while playing: the worker was late. (Not before its first
+        // buffer, which every start waits for.)
+        if (g_dev.running && g_dev.head) g_dev.missed++;
       }
     }
   }
@@ -586,6 +597,10 @@ void worker_main(GuestCall& c) {
   std::vector<float> mix;
   std::vector<Proc> procs;
   std::vector<Unit> units;
+  // This thread's lateness is what the speakers hear: it comes before the
+  // program's drawing and decoding threads.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  u64 last_starved = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   for (;;) {
     procs.clear();
     units.clear();
@@ -595,15 +610,31 @@ void worker_main(GuestCall& c) {
       std::unique_lock<std::mutex> lk(g_dev.mu);
       const auto ahead = [&] { return g_dev.head - g_dev.tail; };
       // A few buffers queued rides out a late turn and the host's own larger
-      // slices; the times the guest is told account for them.
+      // slices; the times the guest is told account for them. When the
+      // speakers ran dry anyway (the guest stalled longer: QuickTime starting
+      // its decoders, a busy drawing thread), enough more to have covered
+      // that gap, up to about 150 ms; after a minute without, one fewer.
+      const u32 most = std::max(kMinLead, std::min(kMaxLeadFrames, kRingFrames / 2) / g_dev.frames);
+      const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (const u32 missed = g_dev.missed.exchange(0)) {
+        last_starved = now;
+        if (g_dev.lead < most) {
+          g_dev.lead = std::min(most, g_dev.lead + (missed + g_dev.frames - 1) / g_dev.frames + 1);
+          log_info("Core Audio: the guest fell behind; keeping %u buffers ahead", g_dev.lead);
+        }
+      } else if (g_dev.lead > kMinLead && now - last_starved > 60000000000ull) {
+        last_starved = now;
+        g_dev.lead--;
+      }
+      const u32 lead = std::min(g_dev.lead, most);
       g_dev.cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
-        return g_dev.stopping || ahead() + g_dev.frames <= 3 * g_dev.frames;
+        return g_dev.stopping || ahead() + g_dev.frames <= lead * g_dev.frames;
       });
       if (g_dev.stopping || !data) {
         g_dev.worker = false;  // from here a new start makes a new worker (see start_worker)
         break;
       }
-      if (ahead() + g_dev.frames > 3 * g_dev.frames) continue;
+      if (ahead() + g_dev.frames > lead * g_dev.frames) continue;
       queued = ahead();
       for (const Proc& p : g_dev.procs) {
         if (p.started) procs.push_back(p);
@@ -1062,7 +1093,8 @@ void AudioUnitGetPropertyInfo_(GuestCall& c) {
   Unit copy = *u;
   lk.unlock();
   Bytes o(c.powerpc);
-  if (!unit_property(c, copy, id, scope, element, o)) return c.ret((u32)kInvalidProperty);
+  if (!unit_property(c, copy, id, scope, element, o) && !property(c, kDevice, id, fourcc("outp"), o, true))
+    return c.ret((u32)kInvalidProperty);
   if (out_size) c.mem.w32(out_size, (u32)o.b.size());
   if (out_writable) c.mem.w8(out_writable, 1);
   c.ret(0);
@@ -1076,7 +1108,9 @@ void AudioUnitGetProperty_(GuestCall& c) {
   Unit copy = *u;
   lk.unlock();
   Bytes o(c.powerpc);
-  if (!unit_property(c, copy, id, scope, element, o)) {
+  // Like AUHAL, a property the unit doesn't have is asked of its device
+  // (QuickTime reads the device's latency, safety offset and buffer size so).
+  if (!unit_property(c, copy, id, scope, element, o) && !property(c, kDevice, id, fourcc("outp"), o)) {
     unknown(inst, id, scope);
     return c.ret((u32)kInvalidProperty);
   }
@@ -1176,16 +1210,22 @@ void AudioUnitGetParameter_(GuestCall& c) {
   c.ret(0);
 }
 void AudioUnitSetParameter_(GuestCall& c) {
-  const u32 inst = c.i(), id = c.i();
-  c.i();  // scope
-  c.i();  // element
+  const u32 inst = c.i(), id = c.i(), scope = c.i(), element = c.i();
   const float v = c.f();
+  const u32 offset = c.i();  // inBufferOffsetInFrames
   std::unique_lock<std::mutex> lk(g_dev.mu);
   Unit* u = unit_of(inst);
   if (u && id == 14) g_dev.volume = v;
   lk.unlock();
-  if (!u) {  // the float went in a register or on the stack; the guest's own code wants it back the same way
-    c.ret(c.original() ? (u32)kBadInstance : (u32)kBadInstance);
+  if (!u) {
+    // Someone else's unit (a mixer's volumes, a converter's settings): its
+    // own code, given the float the way the guest passes floats. Swallowing
+    // these left QuickTime's matrix mixer at zero volume, playing silence.
+    if (!c.original()) return c.ret((u32)kBadInstance);
+    u32 bits;
+    memcpy(&bits, &v, 4);
+    c.ret(c.process.call_guest_args(c.thread, c.original(),
+                                    {{inst}, {id}, {scope}, {element}, {bits, true}, {offset}}));
     return;
   }
   c.ret(0);

@@ -417,6 +417,8 @@ def dispatch(operation, payload):
     return -4, ""
 
 
+# CLASSIX_QUICKTIME_SERVICE
+
 while True:
     operation, descriptor = read_operation()
     if not operation:
@@ -426,7 +428,15 @@ while True:
         if size > MAX_PAYLOAD:
             raise RuntimeError("Classic filesystem request is too large")
         payload = read_exact(size)
-        if operation == "V":
+        if operation == "x":
+            if quicktime_service is None:
+                try:
+                    quicktime_service = QuickTimeService()
+                except (OSError, AttributeError):
+                    error, response = -4, ""
+            if quicktime_service is not None:
+                error, response = quicktime_service.request(payload, descriptor)
+        elif operation == "V":
             if descriptor < 0 or len(payload) != 12:
                 error, response = -50, ""
             else:

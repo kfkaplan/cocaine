@@ -122,6 +122,8 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
       OnLoad = load_function<OnLoadFunction>(CFSTR("LibraryLoad"));
       Lookup = load_function<LookupFunction>(CFSTR("LibraryLookup"));
       display_lookup_ = load_function<DisplayLookup>(CFSTR("classix_display_library_lookup"));
+      quicktime_lookup_ = load_function<DisplayLookup>(CFSTR("classix_quicktime_library_lookup"));
+      quicktime_release_ = load_function<void (*)(void*)>(CFSTR("classix_quicktime_release"));
       OnUnload = load_function<OnUnloadFunction>(CFSTR("LibraryUnload"));
       BeforeCall = load_function<ExportedFunction>(CFSTR("classix_before_native_call"));
       auto configure_color = load_function<void (*)(const char*, const char*)>(
@@ -161,6 +163,8 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
   }
 
   DisplayLookup display_lookup() const { return display_lookup_; }
+  DisplayLookup quicktime_lookup() const { return quicktime_lookup_; }
+  void release_quicktime(void* globals) const { quicktime_release_(globals); }
 
  private:
   template <typename T>
@@ -179,6 +183,8 @@ class LoadedInterfaceLibrary final : public ClassixCore::NativeLibrary {
 
   CFBundleRef bundle_ = nullptr;
   DisplayLookup display_lookup_ = nullptr;
+  DisplayLookup quicktime_lookup_ = nullptr;
+  void (*quicktime_release_)(void*) = nullptr;
 };
 
 class LoadedMathLibrary final : public ClassixCore::NativeLibrary {
@@ -328,6 +334,38 @@ class LoadedDisplayLibrary final : public ClassixCore::NativeLibrary {
   static inline LoadedInterfaceLibrary::DisplayLookup display_lookup_ = nullptr;
 };
 
+class LoadedQuickTimeLibrary final : public ClassixCore::NativeLibrary {
+ public:
+  LoadedQuickTimeLibrary(void* globals, LoadedInterfaceLibrary::DisplayLookup lookup)
+      : globals_(globals) {
+    quicktime_lookup_ = lookup;
+    Name = "QuickTimeLib";
+    Path = "QuickTimeLib (Leopard bridge)";
+    OnLoad = [](Common::Allocator*, OSEnvironment::Managers*) -> void* {
+      return pending_globals_;
+    };
+    Lookup = [](void*, const char* name, void** result) {
+      return quicktime_lookup_(name, result);
+    };
+    OnUnload = [](void*) {};
+    static const char* code[] = {
+        "EnterMovies", "ExitMovies", "GetMoviesError", "OpenMovieFile", "CloseMovieFile",
+        "NewMovieFromFile", "DisposeMovie", "GetMovieBox", "StartMovie", "StopMovie",
+        "MoviesTask", "IsMovieDone", "NewMovieController", "DisposeMovieController",
+        "SetMovieGWorld", "UpdateMovie", "GetMoviePreferredRate", "PrerollMovie",
+        "GoToBeginningOfMovie", nullptr};
+    static const char* data[] = {nullptr};
+    CodeSymbols = code;
+    DataSymbols = data;
+  }
+  void prepare() const { pending_globals_ = globals_; }
+
+ private:
+  void* globals_;
+  static inline thread_local void* pending_globals_ = nullptr;
+  static inline LoadedInterfaceLibrary::DisplayLookup quicktime_lookup_ = nullptr;
+};
+
 class SysrootPefResolver final : public CFM::LibraryResolver {
  public:
   // Libraries beside the application (Warcraft II's Storm, for example) are
@@ -344,6 +382,11 @@ class SysrootPefResolver final : public CFM::LibraryResolver {
         managers_(managers),
         sysroot_(std::move(sysroot)),
         interface_library_path_(std::move(interface_library_path)) {}
+
+  ~SysrootPefResolver() override {
+    if (quicktime_library_ && interface_resolver_)
+      interface_library_->release_quicktime(interface_resolver_->GetGlobals());
+  }
 
   CFM::SymbolResolver* ResolveLibrary(const std::string& name) override {
     if (name == "InterfaceLib" && interface_resolver_) return interface_resolver_;
@@ -408,6 +451,21 @@ class SysrootPefResolver final : public CFM::LibraryResolver {
       return result;
     }
 
+    if (bare_name == "QuickTimeLib" && find_library(name).empty()) {
+      ResolveLibrary("InterfaceLib");
+      if (!interface_resolver_) return nullptr;
+      if (!quicktime_library_)
+        quicktime_library_ = std::make_unique<LoadedQuickTimeLibrary>(
+            interface_resolver_->GetGlobals(), interface_library_->quicktime_lookup());
+      quicktime_library_->prepare();
+      auto resolver = std::make_unique<ClassixCore::NativeSymbolResolver>(
+          allocator_, managers_, *quicktime_library_);
+      CFM::SymbolResolver* result = resolver.get();
+      loaded_.push_back(name + " (Leopard bridge)");
+      native_resolvers_.push_back(std::move(resolver));
+      return result;
+    }
+
     if (const ClassixStubLibrary* stub = classix_stub_library(name)) {
       // A library beside the application or in the system takes precedence.
       std::string found = find_library(name);
@@ -462,6 +520,7 @@ class SysrootPefResolver final : public CFM::LibraryResolver {
   std::unique_ptr<LoadedThreadsLibrary> threads_library_;
   std::unique_ptr<LoadedPrivateInterfaceLibrary> private_library_;
   std::unique_ptr<LoadedDisplayLibrary> display_library_;
+  std::unique_ptr<LoadedQuickTimeLibrary> quicktime_library_;
   std::deque<LoadedStubLibrary> stub_libraries_;
   std::string application_directory_;
   ClassixCore::NativeSymbolResolver* interface_resolver_ = nullptr;

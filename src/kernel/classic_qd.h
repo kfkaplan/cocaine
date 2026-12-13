@@ -23,6 +23,8 @@ class LeopardClassicQuickDraw final : public ClassicQuickDraw {
   bool real_color(const std::array<uint16_t, 3>& color, bool& real) override;
   bool set_entries(int16_t start, std::span<const uint8_t> entries,
                    std::vector<uint8_t>& color_table) override;
+  bool protect_entry(int16_t index, bool protect, std::vector<uint8_t>& color_table) override;
+  bool reserve_entry(int16_t index, bool reserve, std::vector<uint8_t>& color_table) override;
   bool color_table_seed(uint32_t& seed) override;
   bool quickdraw_error(int16_t& error) override;
   bool rebuild_device_inverse_table(std::span<const uint8_t> color_table) override;
@@ -79,6 +81,10 @@ class LeopardClassicQuickDraw final : public ClassicQuickDraw {
                     const std::array<uint8_t, 8>& pen_pattern,
                     const std::array<uint8_t, 8>& background_pattern,
                     std::span<uint8_t> screen) override;
+  bool make_pixel_pattern(const std::array<uint16_t, 3>* color,
+                          ClassicPixelPattern& pattern) override;
+  bool set_pixel_patterns(std::span<const uint8_t> pen,
+                           std::span<const uint8_t> background) override;
   bool fill_color_region(const ClassicClip& region, const ClassicClip& clip,
                          std::span<const uint8_t> pattern, int16_t pen_width,
                          int16_t pen_height, int16_t pen_mode, bool pen_visible,
@@ -138,6 +144,11 @@ class LeopardClassicQuickDraw final : public ClassicQuickDraw {
  private:
   bool call(uint32_t function, std::initializer_list<uint32_t> args, uint32_t& result);
   bool select_world();
+  bool change_color_entry(const char* routine, int16_t index, bool enabled,
+                          std::vector<uint8_t>& color_table);
+  bool load_pixel_pattern(std::span<const uint8_t> pattern,
+                           const std::array<uint16_t, 3>& foreground,
+                           const std::array<uint16_t, 3>& background, uint32_t& handle);
   bool init_presentation();
   bool init_cursor_control();
   bool make_clip(const ClassicClip& clip);
@@ -198,6 +209,7 @@ class LeopardClassicQuickDraw final : public ClassicQuickDraw {
   uint32_t recording_region_ = 0;
   std::vector<uint8_t> presented_screen_, presented_table_, presentation_rgb_;
   std::vector<uint8_t> offscreen_table_;
+  std::vector<uint8_t> pen_pixel_pattern_, background_pixel_pattern_;
   std::chrono::steady_clock::time_point last_present_{};
   bool presentation_enabled_ = false;
   bool cursor_inverse_warning_ = false;

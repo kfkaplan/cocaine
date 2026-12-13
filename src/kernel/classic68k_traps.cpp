@@ -7,7 +7,7 @@ bool file_trap(uint32_t number) {
   switch (number) {
     case 0x00: case 0x01: case 0x02: case 0x03: case 0x07: case 0x08: case 0x09: case 0x0a:
     case 0x0b: case 0x0c: case 0x0d: case 0x10: case 0x11: case 0x12: case 0x13: case 0x15:
-    case 0x18: case 0x41: case 0x42: case 0x44: case 0x45:
+    case 0x17: case 0x18: case 0x41: case 0x42: case 0x44: case 0x45:
       return true;
     default:
       return false;
@@ -59,7 +59,7 @@ uint32_t address(uint32_t number, bool toolbox, std::span<const TrapStub> entrie
        ((number & mask) >= (0xa89a & mask) && (number & mask) <= (0xa89d & mask)) ||
        (number & mask) == (0xa89e & mask) ||
        ((number & mask) >= (0xaa00 & mask) && (number & mask) <= (0xaa02 & mask)) ||
-       (number & mask) == (0xaa08 & mask) || (number & mask) == (0xaa0c & mask) ||
+       ((number & mask) >= (0xaa07 & mask) && (number & mask) <= (0xaa0e & mask)) ||
        (number & mask) == (0xaa12 & mask) ||
        ((number & mask) >= (0xaa14 & mask) && (number & mask) <= (0xaa18 & mask)) ||
        ((number & mask) >= (0xaa19 & mask) && (number & mask) <= (0xaa1c & mask)) ||

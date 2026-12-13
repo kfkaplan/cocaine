@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <algorithm>
+#include <chrono>
 #include <set>
 #include <string>
 #include <vector>
@@ -37,6 +39,7 @@ struct Bridge {
     u32 key = 0, frame = 0, parent = 0;
   };
   std::map<u32, Described> described;
+  std::chrono::steady_clock::time_point walked{}, menus_due{};
 };
 Bridge bridge;
 
@@ -190,9 +193,22 @@ void publish(GuestCall& c) {
       c.call(c.symbol("DisposeHandle"), {handle});
     }
   }
+  // Full screen in Leopard (Carbon's SetSystemUIMode, which Cocoa's full
+  // screen uses too) hides the menu bar and Dock: the viewer does the same
+  // on the Mac while this program is the active one.
+  if (const u32 get = c.symbol("GetSystemUIMode")) {
+    const u32 at = bridge.scratch + 4096;
+    c.mem.w32(at, 0);
+    c.mem.w32(at + 4, 0);
+    c.call(get, {at, at + 4});
+    next.ui_mode = c.mem.r32(at);
+    next.ui_options = c.mem.r32(at + 4);
+    if (next.ui_mode > 255) next.ui_mode = 0;
+  }
   if (next.items.empty() && bridge.published.items.empty()) return;
   if (next.items == bridge.published.items && next.active == bridge.published.active &&
-      selections == bridge.selections) return;
+      next.ui_mode == bridge.published.ui_mode &&
+      next.ui_options == bridge.published.ui_options && selections == bridge.selections) return;
   next.revision = bridge.published.revision + 1;
   if (!next.revision) next.revision = 1;
   const std::string text = integrated_menu_records(next);
@@ -429,13 +445,30 @@ void resize_window(GuestCall& c, u32 window, u32 width, u32 height) {
   c.call(c.symbol("SetWindowBounds"), {ref, 32, at});
 }
 
-void observe(GuestCall& c) {
+void observe_now(GuestCall& c, bool walk) {
   if (bridge.busy) return;
   bridge.busy = true;
-  publish(c);
-  std::set<u32> cocoa;
-  if (bridge.app) describe_cocoa(c, cocoa);
-  describe_carbon(c, cocoa);
+  // Walking the menus and windows costs guest calls, and the observer runs
+  // every run-loop turn: during movie playback that is every frame. Windows
+  // are described at most every tenth of a second. The menus (Cocoa's
+  // validates every item: a big menu bar costs tens of milliseconds) are
+  // walked at most every tenth of a second too, but then no sooner than 50
+  // times the last walk took, so they never take more than about 2% of the
+  // main thread. A request from the viewer (a menu chosen, a window moved)
+  // walks them at once.
+  const auto now = std::chrono::steady_clock::now();
+  if (walk || now - bridge.walked >= std::chrono::milliseconds(100)) {
+    bridge.walked = now;
+    if (walk || now >= bridge.menus_due) {
+      publish(c);
+      const auto took = std::chrono::steady_clock::now() - now;
+      bridge.menus_due = now + std::clamp<std::chrono::steady_clock::duration>(
+                                   took * 50, std::chrono::milliseconds(100), std::chrono::seconds(2));
+    }
+    std::set<u32> cocoa;
+    if (bridge.app) describe_cocoa(c, cocoa);
+    describe_carbon(c, cocoa);
+  }
   u32 request[3];
   for (;;) {
     const ssize_t n = recv(bridge.socket, request, sizeof request, MSG_DONTWAIT);
@@ -490,8 +523,10 @@ void observe(GuestCall& c) {
   bridge.busy = false;
 }
 
+void observe(GuestCall& c) { observe_now(c, false); }
+
 void menu_input_ready(GuestCall& c) {
-  observe(c);
+  observe_now(c, true);
   c.call(c.symbol("CFFileDescriptorEnableCallBacks"), {bridge.descriptor, 1});
 }
 

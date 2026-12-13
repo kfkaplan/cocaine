@@ -20,6 +20,7 @@
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_dialog.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_file_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_filesystem_client.cpp
+    ${CMAKE_SOURCE_DIR}/src/kernel/classix_quicktime.cpp
     ${CMAKE_SOURCE_DIR}/src/kernel/classix_standard_file.cpp
     ${CMAKE_SOURCE_DIR}/src/audio/classic_sound.cpp
     ${CMAKE_SOURCE_DIR}/src/audio/classic_sound_file.cpp

@@ -622,10 +622,15 @@ void display_mode_selected(GuestCall& c) {
   if (!r && !found) log_warn("cannot read the virtual display's selected mode");
   c.ret(r);
 }
+// Programs such as iMovie HD ask CoreGraphics whether the display is Quartz
+// Extreme (OpenGL accelerated) and warn when it says no. The virtual display
+// has no such answer of its own, but the host's GPU draws every OpenGL call.
+void display_accelerated(GuestCall& c) { c.ret(1); }
 const HookSpec kDisplay[] = {{"CGXUpdateDisplay", display_updated, true},
-                             {"VFBSelectMode", display_mode_selected, true}};
+                             {"VFBSelectMode", display_mode_selected, true},
+                             {"CGDisplayUsesOpenGLAcceleration", display_accelerated, false}};
 const HookLibrary kDisplayLibraries[] = {
-    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kDisplay, 2, true},
+    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kDisplay, 3, true},
 };
 }  // namespace
 const HookLibrary* display_hook_libraries(size_t& n) {
@@ -657,16 +662,21 @@ bool Process::read_image(MappedImage& img) {
 
 u32 Process::guest_symbol(const std::string& name) {
   std::lock_guard<std::mutex> lk(images_mu_);
+  if (auto hit = symbol_cache_.find(name); hit != symbol_cache_.end()) return hit->second;
+  u32 found = 0;
   for (MappedImage& img : images_) {
     if (!read_image(img)) continue;
     for (const auto& [n, addr] : img.exports) {
-      if (n == name) return addr + img.slide;
+      if (n == name) { found = addr + img.slide; break; }
     }
+    if (found) break;
     for (const auto& [n, addr] : img.data_exports) {
-      if (n == name) return addr + img.slide;
+      if (n == name) { found = addr + img.slide; break; }
     }
+    if (found) break;
   }
-  return 0;
+  if (found) symbol_cache_[name] = found;
+  return found;
 }
 
 u32 Process::guest_scratch(u32 bytes) {

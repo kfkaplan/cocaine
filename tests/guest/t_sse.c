@@ -11,6 +11,33 @@
 
 #include "rt.h"
 
+#ifdef RT_HOST
+/* The subtracting lanes of hsub and addsub: an Intel CPU passes a NaN
+ * operand through as it is, as subps does, but newer Rosetta flips its
+ * sign there (seen December 2026). The reference builds them from shuffles and plain
+ * adds and subtracts, which Rosetta gets right. */
+static __m128 ref_hsub_ps(__m128 a, __m128 b) {
+  __m128 even = _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+  __m128 odd = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+  __asm__("" : "+x"(even), "+x"(odd));  // or the compiler makes it hsubps again
+  return _mm_sub_ps(even, odd);
+}
+static __m128 ref_addsub_ps(__m128 a, __m128 b) {
+  const __m128 odd = _mm_castsi128_ps(_mm_set_epi32(-1, 0, -1, 0));
+  return _mm_or_ps(_mm_and_ps(odd, _mm_add_ps(a, b)), _mm_andnot_ps(odd, _mm_sub_ps(a, b)));
+}
+static __m128d ref_hsub_pd(__m128d a, __m128d b) {
+  return _mm_sub_pd(_mm_unpacklo_pd(a, b), _mm_unpackhi_pd(a, b));
+}
+static __m128d ref_addsub_pd(__m128d a, __m128d b) {
+  return _mm_move_sd(_mm_add_pd(a, b), _mm_sub_pd(a, b));
+}
+#define _mm_hsub_ps ref_hsub_ps
+#define _mm_addsub_ps ref_addsub_ps
+#define _mm_hsub_pd ref_hsub_pd
+#define _mm_addsub_pd ref_addsub_pd
+#endif
+
 static volatile u32 g_seed = 0x9E3779B9u;
 static u32 rng;
 

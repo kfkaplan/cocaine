@@ -15,7 +15,7 @@ int main() {
       pixel_pattern_test() != 0)
     return 1;
 #elif defined(COCAINE_TEST_CLASSIC_WINDOW_DIALOG)
-  if (dialog_residency_hints_test() != 0 || new_control_test() != 0 ||
+  if (dialog_residency_hints_test() != 0 || new_dialog_test() != 0 || new_control_test() != 0 ||
       new_window_storage_test() != 0 || new_window_test() != 0 ||
       dialog_backend_test() != 0)
     return 1;

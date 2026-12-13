@@ -118,8 +118,9 @@ resizable Classic window styles.
 Native close buttons send a Classic close-box event for the guest to handle. Resource-backed
 68k alerts, including stop, note and caution alerts, can show pictures, icons, static
 text and buttons, use the host system alert sound or call a 68k sound routine.
-Alert modal filters are not supported.
-Resource-backed 68k dialogs support buttons, checkboxes, radio buttons, flat
+Alert modal filters receive pending updates and native item activations through
+the same callback path as modal dialogs.
+68k dialogs created from resources or item lists support buttons, checkboxes, radio buttons, flat
 pop-up controls, text entry, pictures, monochrome/color icons and guest-drawn items. Their modal filters receive
 pending dialog updates and native item activations, not a full Classic event
 stream. 68k sound input and recording use the Mac's default microphone,
@@ -144,8 +145,9 @@ close, minimize, zoom and resize go to the guest app, and moving a window
 anywhere on your Mac tells the guest, so its dialogs and pop-up menus open
 over it. The guest display is sized to your main screen. Sheets ride on
 their windows. Games that take the whole screen fill your main screen with
-the Dock and menu bar hidden, and games that hold the mouse get it held
-just as in the desktop viewer. Standard guest
+the Dock and menu bar hidden, apps that go full screen (QuickTime Player's
+movies) hide the Dock and menu bar as they did in Leopard, and games that
+hold the mouse get it held just as in the desktop viewer. Standard guest
 menus appear in the macOS menu bar, including submenus, shortcuts and check
 marks; selections run the guest's own actions. Apps without a supported menu
 tree get only the host Quit command.
@@ -181,7 +183,9 @@ It still needs the build tools below. You can build it yourself with `gui/build.
 - **Classic PowerPC (Classix) -** An opt-in build can execute some PEF/CFM
   applications in Classix's own VM and partial InterfaceLib. Its guest
   addresses are mapped into cocaine's `GuestMemory`; it is not the standalone
-  68k runtime or a Mac OS 9 installation. PPC
+  68k runtime or a Mac OS 9 installation. Selected Mixed Mode 68k callbacks
+  can allocate guest pointers and handles; full Mixed Mode support remains
+  incomplete. PPC
   `MaxMem` estimates free guest address space without Classic heap purging or
   compaction. PEF imports of MathLib use a partial implementation with scalar math and decimal
   conversions; long-double and floating-point environments remain incomplete.
@@ -223,6 +227,9 @@ It still needs the build tools below. You can build it yourself with `gui/build.
   driver, menu-definition and window-definition code, but it does not provide
   the standalone 68k Toolbox. Callback signatures, reentrancy and nested
   callbacks remain limited.
+  Callback stacks accommodate larger driver frames; handle-state changes and
+  resource release/reload use the PPC managers. Live guest allocations take
+  precedence over 24-bit aliases.
 - **Standalone Classic 68k -** `--info` recognizes `CODE` resources in native
   resource forks of files with empty data forks. The launcher runs them in a
   separate Musashi runtime with a private 16 MiB address space; this is not
@@ -243,8 +250,11 @@ It still needs the build tools below. You can build it yourself with `gui/build.
   interaction is not implemented. Standard File supports standard and legacy
   open/save selectors, but custom hooks remain unavailable and file-type or
   filter checks happen after selection.
-  68k `GetPixPat` loads supported pixel-pattern resources, but pixel-pattern
-  drawing and `PenPixPat`/`BackPixPat` are not yet supported.
+  68k `Eject` refuses to eject host-backed volumes; it never unmounts host disks.
+  68k pixel-pattern allocation, RGB conversion, copying, region/rectangle fills
+  and pen/background installation use Leopard QuickDraw. Installed patterns own
+  their copies; broader color QuickDraw remains incomplete. `MovePortTo` and
+  monochrome `SetPortBits` preserve the port's separate rectangle and regions.
   SANE Pack4 supports core arithmetic and conversions with 80-bit precision;
   the full numerics package remains incomplete.
   Classic printing reports an unavailable printer; it cannot produce output.
@@ -394,6 +404,8 @@ The monochrome Window Manager port also supports patterned drawing through
 the same bridge, using its own pen, background and legacy colors.
 Application-owned 1-bit bitmaps in managed monochrome ports draw through
 packed Leopard surfaces, preserving padded rows, clipping and unused bits.
+Overlapping rows support `EraseRect` and black-on-white `srcOr`/`srcBic` text;
+other drawing on such bitmaps remains unsupported.
 `PortSize` changes the current port rectangle without resizing its
 pixels or changing its visible and clipping regions.
 An 8-bit offscreen `GWorld` has independent pixels, port state and palette;
@@ -508,7 +520,7 @@ and apps are tested on both CPUs too.
 
 ## Not yet
 
-- QuickTime, and video in VLC.
+- Classix QuickTime playback (the bridge is experimental and unverified in an app), and video in VLC.
 - File dialogs in Carbon apps - they answer cancel. iCloud Drive can't be picked from.
 - The Dock and Finder - apps can't yet start other apps.
 - Copy and paste of RTFD attachments and other clipboard formats beyond plain

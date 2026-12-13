@@ -35,6 +35,7 @@ static_assert(offsetof(ClassixWindowRecord, strucRgn) == 114);
 static_assert(offsetof(ClassixWindowRecord, contRgn) == 118);
 static_assert(offsetof(ClassixWindowRecord, updateRgn) == 122);
 static_assert(offsetof(ClassixWindowRecord, dataHandle) == 130);
+static_assert(offsetof(ClassixWindowRecord, titleHandle) == 134);
 static_assert(offsetof(ClassixWindowRecord, nextWindow) == 144);
 static_assert(offsetof(ClassixWindowRecord, refCon) == 152);
 static_assert(sizeof(ClassixWindowRecord) == 156);

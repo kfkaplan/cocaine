@@ -1,5 +1,71 @@
 #include "classic-runtime-support.h"
 
+int new_dialog_test() {
+  Bytes zero(32);
+  w32(zero, 0, 128); w32(zero, 4, 1024); w32(zero, 8, 16); w32(zero, 12, 32);
+  w16(zero, 18, 0x3f3c); w16(zero, 20, 1); w16(zero, 22, 0xa9f0);
+  w16(zero, 26, 0x3f3c); w16(zero, 28, 2); w16(zero, 30, 0xa9f0);
+  Bytes items(34);
+  w16(items, 0, 1);
+  w16(items, 6, 10); w16(items, 8, 10);
+  w16(items, 10, 30); w16(items, 12, 100);
+  items[14] = 8; items[15] = 3;
+  items[16] = 'a'; items[17] = 'b'; items[18] = 'c';
+  w32(items, 20, 0x4820);
+  w16(items, 24, 40); w16(items, 26, 10);
+  w16(items, 28, 60); w16(items, 30, 100);
+  for (bool callable : {false, true}) for (bool resource : {false, true}) {
+    Bytes code = words({0, 1});
+    std::vector<unsigned> failures;
+    auto emit = [&](std::initializer_list<unsigned> list) {
+      const Bytes bytes = words(list);
+      code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    auto fail = [&](unsigned branch = 0x6600) {
+      emit({branch}); failures.push_back(code.size()); emit({0});
+    };
+    emit({0x486d, 0xffc0, 0xa86e, 0xa8fe, 0xa912, 0xa9cc, 0x42a7, 0xa97b,
+          0x598f, 0x2f3c, 0x4449, 0x544c, 0x3f3c, 1, 0xa9a0, 0x245f});
+    if (!resource) emit({0x2f0a, 0xa992});
+    emit({0x23fc, 30, 40, 0, 0x4800, 0x23fc, 130, 240, 0, 0x4804,
+          0x23fc, 0x0354, 0x6573, 0, 0x4810, 0x31fc, 0x4e75, 0x4820,
+          0x2e0f, 0x598f, 0x42a7, 0x4878, 0x4800, 0x4878, 0x4810,
+          0x4267, 0x3f3c, 1, 0x2f3c, 0xffff, 0xffff, 0x3f3c, 0x0100,
+          0x2f3c, 0x1234, 0x5678, 0x2f0a});
+    if (callable) emit({0x303c, 0xa97d, 0xa746, 0x4e90});
+    else emit({0xa97d});
+    emit({0x285f, 0x200c}); fail(0x6700);
+    emit({0xbfc7}); fail();
+    emit({0x206c, 156, 0xb1ca}); fail();
+    emit({0x0c6c, 2, 108}); fail();
+    emit({0x0cac, 0x1234, 0x5678, 152}); fail();
+    emit({0x2052, 0x0ca8, 0, 0x4820, 20}); fail();
+    emit({0x2052, 0x2068, 2, 0x2008}); fail(0x6700);
+    emit({0x2050, 0x0c10, 0x0061}); fail();
+    emit({0x2f0c, 0xa983,
+          0x598f, 0x2f3c, 0x4449, 0x544c, 0x3f3c, 1, 0xa9a0, 0x205f,
+          0x2050, 0x4aa8, 2}); fail();
+    emit({0x4e75});
+    const unsigned failure = code.size();
+    emit({0xafff});
+    for (unsigned branch : failures) w16(code, branch, failure - branch);
+    TextQuickDraw qd;
+    if (run(zero, code, words({8, 1, 0x4e75}), 1000,
+            {{0x4449544c, 1, items}}, nullptr, {}, nullptr, {}, &qd) != 0) {
+      std::fprintf(stderr, "68k NewDialog failed: callable=%d resource=%d\n", callable, resource);
+      return 1;
+    }
+    if (!resource) {
+      Bytes invalid = items;
+      w32(invalid, 20, 0x4821);
+      if (run(zero, code, words({8, 1, 0x4e75}), 1000,
+              {{0x4449544c, 1, invalid}}, nullptr, {}, nullptr, {}, &qd) != 126) return 1;
+    }
+  }
+  std::puts("68k NewDialog item-list ownership and Pascal ABI checks passed");
+  return 0;
+}
+
 int dialog_residency_hints_test() {
   Bytes zero(32);
   w32(zero, 0, 128); w32(zero, 4, 32); w32(zero, 8, 16); w32(zero, 12, 32);

@@ -868,18 +868,21 @@ namespace {
     "void InterfaceLib_CalcVis(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tthrow PPCVM::NotImplementedException(__func__);\n}"
     [=[void InterfaceLib_CalcVis(InterfaceLib::Globals* globals, MachineState* state)
 {
-	UGrafPort& port = *globals->allocator.ToPointer<UGrafPort>(state->r3);
+	if (!state->r3) return;
+	UGrafPort port;
+	if (!globals->allocator.ReadGuestMemory(state->r3, &port, sizeof(port)))
+		throw std::invalid_argument("CalcVis received an invalid window port");
 	if (!port.IsColor())
 		throw std::invalid_argument("CalcVis requires a color window port");
 	const uint32_t visibleRegionHandle = port.color.visRgn.Get();
-	if (visibleRegionHandle == 0)
-		throw std::invalid_argument("CalcVis found no visible-region handle");
-	Common::UInt32* visibleRegionData =
-		globals->allocator.ToPointer<Common::UInt32>(visibleRegionHandle);
-	MacRegion* visibleRegion =
-		globals->allocator.ToPointer<MacRegion>(visibleRegionData->Get());
-	visibleRegion->rgnSize = sizeof(MacRegion);
-	visibleRegion->rgnBBox = port.color.portRect;
+	Common::UInt32 visibleRegionData;
+	if (!globals->allocator.ReadGuestMemory(visibleRegionHandle, &visibleRegionData, sizeof(visibleRegionData)))
+		throw std::invalid_argument("CalcVis found an invalid visible-region handle");
+	MacRegion visibleRegion{};
+	visibleRegion.rgnSize = sizeof(MacRegion);
+	visibleRegion.rgnBBox = port.color.portRect;
+	if (!globals->allocator.WriteGuestMemory(visibleRegionData.Get(), &visibleRegion, sizeof(visibleRegion)))
+		throw std::invalid_argument("CalcVis found an invalid visible region");
 }]=]
     classix_mac_windows_text "${classix_mac_windows_text}")
   classix_replace(

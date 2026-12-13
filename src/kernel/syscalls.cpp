@@ -114,6 +114,15 @@ const char* bsd_name(u32 n) {
     case 343: return "fstat64_extended";
     case 294: return "shared_region_check_np";
     case 327: return "issetugid";
+    case 313: return "aio_fsync";
+    case 314: return "aio_return";
+    case 315: return "aio_suspend";
+    case 316: return "aio_cancel";
+    case 317: return "aio_error";
+    case 318: return "aio_read";
+    case 319: return "aio_write";
+    case 320: return "lio_listio";
+    case 421: return "aio_suspend_nocancel";
     case 338: return "stat64";
     case 339: return "fstat64";
     case 340: return "lstat64";
@@ -362,7 +371,27 @@ SysRet Process::sys_mmap(u32 addr, u32 len, u32 prot, u32 flags, s32 fd, u64 off
 
 // The 32-bit layouts of struct stat: the original one, and the "64-bit inode"
 // one that the stat64 calls return.
-void Process::write_stat(u32 buf, const struct stat& st, bool wide) {
+// Files that every guest, not only one told it is root, must find owned by
+// root. Security's module directory: securityd (root) makes the system
+// databases, and a user's program won't read them unless root owns them
+// ("MDS Error: bad system DB file"), so it can't load the modules that check
+// certificates; QuickTime Player then crashed checking its own signature.
+bool Process::shown_as_root(const std::string& host) const {
+  if (opt_.sysroot.empty()) return false;
+  // fstat's path comes from the host kernel, with links resolved.
+  static const std::string real_root = [this] {
+    char real[PATH_MAX];
+    return std::string(realpath(opt_.sysroot.c_str(), real) ? real : opt_.sysroot);
+  }();
+  for (const std::string& root : {opt_.sysroot, real_root}) {
+    const std::string dir = root + "/private/var/tmp/mds/system";
+    if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/'))
+      return true;
+  }
+  return false;
+}
+
+void Process::write_stat(u32 buf, const struct stat& st, bool wide, bool root_owned) {
   GuestWriter w(mem_, buf);
   w.u32_((u32)st.st_dev);
   if (wide) {
@@ -376,7 +405,7 @@ void Process::write_stat(u32 buf, const struct stat& st, bool wide) {
   }
   // A daemon told it is root finds the files it made (really ours) to be
   // root's, as it expects of them.
-  const bool ours = opt_.as_root && st.st_uid == getuid();
+  const bool ours = (opt_.as_root || root_owned) && st.st_uid == getuid();
   w.u32_(ours ? 0 : st.st_uid);
   w.u32_(ours ? 0 : st.st_gid);
   w.u32_((u32)st.st_rdev);
@@ -403,7 +432,7 @@ SysRet Process::sys_stat(const std::string& path, u32 buf, bool follow, bool wid
   const std::string host = host_path(path, follow);
   if ((follow ? stat(host.c_str(), &st) : lstat(host.c_str(), &st)) != 0) return SysRet::err(errno);
   if (!mem_.range_ok(buf, wide ? 108 : 96)) return SysRet::err(EFAULT);
-  write_stat(buf, st, wide);
+  write_stat(buf, st, wide, shown_as_root(host));
   return SysRet::ok();
 }
 
@@ -411,7 +440,9 @@ SysRet Process::sys_fstat(int fd, u32 buf, bool wide) {
   struct stat st;
   if (fstat(fd, &st) != 0) return SysRet::err(errno);
   if (!mem_.range_ok(buf, wide ? 108 : 96)) return SysRet::err(EFAULT);
-  write_stat(buf, st, wide);
+  char path[PATH_MAX];
+  const bool root_owned = S_ISREG(st.st_mode) && fcntl(fd, F_GETPATH, path) == 0 && shown_as_root(path);
+  write_stat(buf, st, wide, root_owned);
   return SysRet::ok();
 }
 
@@ -1173,6 +1204,11 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
     case 106: case 118: case 133: case 134: case 135: case 401: case 402: case 403: case 404:
     case 409: case 413:
       r = sys_socket_call(num, a);
+      break;
+
+    // ---- asynchronous I/O (aio.cpp) ----
+    case 313: case 314: case 315: case 316: case 317: case 318: case 319: case 320: case 421:
+      r = sys_aio(num, a);
       break;
 
     // Extended attributes: descriptor-based Finder and resource metadata only.

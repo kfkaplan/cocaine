@@ -146,6 +146,15 @@ SysRet Process::sys_sysctl(u32 name, u32 namelen, u32 oldp, u32 oldlenp, u32 new
       if (mem_.big_endian()) v = __builtin_bswap64(v);
       return answer(&v, 8);
     }
+    // Like the kernel's sysctl_io_number: asked into a 64-bit buffer, an int
+    // comes back as a 64-bit number. QuickTime's H.264 decoder reads
+    // hw.cachelinesize so; given four bytes it read 0 on PowerPC (the high
+    // half), aligned its buffers to 0 and crashed opening any H.264 movie.
+    if (oldp && oldlenp && mem_.range_ok(oldlenp, 4, GuestMemory::kRead) && mem_.r32(oldlenp) == 8) {
+      u64 v = (u64)(s64)(s32)(u32)e.value;
+      if (mem_.big_endian()) v = __builtin_bswap64(v);
+      return answer(&v, 8);
+    }
     u32 v = (u32)e.value;
     if (mem_.big_endian()) v = __builtin_bswap32(v);
     return answer(&v, 4);

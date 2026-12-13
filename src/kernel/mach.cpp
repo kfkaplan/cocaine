@@ -664,7 +664,11 @@ void Process::share_display(u32 addr, u64 shared_bytes) {
     // the fallback when the hook is missing or stops receiving updates.
     // Some programs update the display without calling CGXUpdateDisplay.
     (void)map;
+    // Each look compares the whole display (5 MB at 1280x1024): every 4 ms
+    // while it is changing, but once a frame when it has been still for a
+    // while, or a still screen costs the window server a sixth of a core.
     const size_t picture = (size_t)kWidth * 4 * kHeight;
+    u32 still = 0;
     while (mem_.range_ok(addr + kPixelsAt, picture)) {
       const u64 last_hook = hook_published_ns_.load();
       const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -672,11 +676,13 @@ void Process::share_display(u32 addr, u64 shared_bytes) {
         usleep(20000);
         continue;
       }
+      bool changed;
       {
         std::lock_guard<std::mutex> lk(publish_mu_);
-        publish_changed();
+        changed = publish_changed();
       }
-      usleep(4000);
+      still = changed ? 0 : std::min(still + 1, 100u);
+      usleep(still < 25 ? 4000 : 16000);
     }
     log_warn("the display copier stopped: the display's memory went away");
   }).detach();
@@ -725,7 +731,15 @@ u32 Process::mach_trap(Thread& t, u32 num, SysArgs& a) {
                 timeout = a.u();
       a.u();  // notify
       const u32 rcv_msg = num == 32 ? a.u() : 0;
+      // A main thread waiting for a message is idle, not hung (see
+      // watch_for_thread_dump).
+      const bool idle = &t == &main_ && (option & MACH_RCV_MSG);
+      if (idle) main_waiting_.store(true, std::memory_order_relaxed);
       r = guest_mach_msg(t, msg, option, send_size, rcv_size, rcv_name, timeout, rcv_msg);
+      if (idle) {
+        main_busy_since_ns_.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+        main_waiting_.store(false, std::memory_order_release);
+      }
       break;
     }
 
@@ -1174,6 +1188,28 @@ bool Process::kernel_rpc(Thread& t, u32 name, const KPort& port, u32 msg, u32 si
             for (u32 v : pri) m.put(v);
           } else {
             m.put(kInvalidArgument);
+          }
+          reply = m.finish();
+          return true;
+        }
+        case 216: {  // host_statistics(flavor): load, VM and CPU tick counts, as the Mac counts them
+          const u32 flavor = arg(0), want = arg(1);
+          integer_t data[32] = {};
+          mach_msg_type_number_t count = want < 32 ? want : 32;
+          if (flavor != HOST_LOAD_INFO && flavor != HOST_VM_INFO && flavor != HOST_CPU_LOAD_INFO) {
+            Message bad(be, local, id + 100, false, 40);
+            bad.ndr();
+            bad.put(kInvalidArgument);
+            reply = bad.finish();
+            return true;
+          }
+          const kern_return_t kr = host_statistics(mach_host_self(), (host_flavor_t)flavor, data, &count);
+          Message m(be, local, id + 100, false, 40 + 4 * (size_t)count);
+          m.ndr();
+          m.put((u32)kr);
+          if (kr == KERN_SUCCESS) {
+            m.put(count);
+            for (mach_msg_type_number_t i = 0; i < count; i++) m.put((u32)data[i]);
           }
           reply = m.finish();
           return true;

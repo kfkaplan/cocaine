@@ -34,6 +34,9 @@
 #include <sys/ucontext.h>
 
 #include <algorithm>
+#include <set>
+#include <array>
+#include <atomic>
 #include <cfenv>
 #include <cstddef>
 #include <cstdio>
@@ -55,14 +58,12 @@ using namespace a64;
 
 constexpr u32 kRegionSize = 128u << 20;  // every branch within it reaches
 constexpr u32 kTableBits = 16;
-constexpr int kMaxBlock = 48;  // guest instructions
+constexpr int kMaxBlock = 128;  // guest instructions
 
 // Registers with a fixed job while translated code runs. The rest of the
 // callee-saved ones are untouched; w0-w17 are scratch.
 constexpr int ST = 19;      // the PPCState
 constexpr int MEM = 20;     // host address of guest address 0
-constexpr int TBL = 21;     // the table of blocks, for branches through a register
-constexpr int BASE = 22;    // where translated code starts
 constexpr int BUDGET = 24;  // guest instructions left before going back
 
 // Why translated code came back.
@@ -82,6 +83,20 @@ struct Site {
   u32 target;  // guest address
 };
 
+// The register cache's host registers: v7-v31 (v0-v4 are scratch, v5 and
+// v6 kept for SAT and a constant).
+constexpr int kCacheBase = 7, kCacheSize = 25;
+
+// Which cached registers only the host registers have (Translator's
+// cache), from host code offset `offset` on: slot i's guest register as
+// kind << 5 | number (0 for none), and whether v5 holds SAT to be set.
+struct DirtyNote {
+  u32 offset = 0;
+  u8 slot[kCacheSize] = {};
+  bool sat = false;
+  bool same(const DirtyNote& o) const { return sat == o.sat && !memcmp(slot, o.slot, sizeof slot); }
+};
+
 struct Block {
   u32 pc = 0;
   u32 count = 0;  // guest instructions
@@ -89,6 +104,7 @@ struct Block {
   bool dead = false;
   std::vector<u32> incoming;  // sites rewritten to jump here
   std::vector<u32> at;        // where each guest instruction's code starts
+  std::vector<DirtyNote> notes;
 };
 
 struct Jit {
@@ -111,6 +127,18 @@ Jit g;
 // reversed (see PPCState::Vec), so guest byte i is host byte 15 - i.
 alignas(16) const u8 kDescending15[16] = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
 alignas(16) const u8 kDescending31[16] = {31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16};
+alignas(16) const u8 kAscending15[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+// The vlogefp and vexptefp coefficients (ppc.h), each in all four words.
+template <size_t N>
+struct Splatted {
+  alignas(16) u32 v[N][4];
+  constexpr explicit Splatted(const u32 (&c)[N]) : v{} {
+    for (size_t i = 0; i < N; i++)
+      for (u32& w : v[i]) w = c[i];
+  }
+};
+constexpr Splatted kVlogSplatted(kVlogCoefficients);
+constexpr Splatted kVexpSplatted(kVexpCoefficients);
 
 thread_local PPCStop tl_stop;
 
@@ -128,7 +156,7 @@ struct Ret {
   u64 reason;
   s64 left;
 };
-using Enter = Ret (*)(PPCState*, u8* mem, void* code, s64 budget, u64* table, u8* base);
+using Enter = Ret (*)(PPCState*, u8* mem, void* code, s64 budget, u64* table);
 
 struct Writing {  // this thread may write translated code, and not run it
   Writing() { pthread_jit_write_protect_np(0); }
@@ -143,10 +171,31 @@ inline u32 guest32(const u8* mem, u32 a) {
 
 // ---- what translated code calls ----------------------------------------------
 
+// Always counted, cheaply, whatever COCAINE_JIT_STATS says: which
+// instructions translated code hands to the interpreter, by opcode and
+// extended opcode (AltiVec's as count_altivec numbers them). Counts are
+// approximate (threads may race on one), which is all a profile needs.
+// SIGINFO writes the busiest to the session log: the way to see what a
+// program launched from the launcher spends its slow path on.
+constexpr u32 kSlowKeys = 64u << 11;
+std::atomic<u32> g_slow[kSlowKeys];
+inline u32 slow_key(u32 insn) {
+  const u32 op = insn >> 26;
+  u32 sub = 0;
+  if (op == 4) sub = (insn & 0x3F) >= 32 ? insn & 0x3F : insn & 0x7FF;
+  else if (op == 31 || op == 19 || op == 63 || op == 59) sub = (insn >> 1) & 0x3FF;
+  return op << 11 | sub;
+}
+inline void count_slow(u32 insn) {
+  std::atomic<u32>& c = g_slow[slow_key(insn)];
+  c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 // One instruction, done by the interpreter. Returns nonzero if it stopped
 // for the kernel layer's attention instead (or as well).
 u32 helper_step(PPCState* s, u32 pc) {
   s->pc = pc;
+  count_slow(guest32(s->mem, pc));
   if (__builtin_expect(g_stats.on, 0)) {
     const u32 insn = guest32(s->mem, pc);
     const u32 op = insn >> 26;
@@ -178,6 +227,7 @@ void count_altivec(u32 insn) {
 }
 
 u32 helper_altivec(PPCState* s, u32 insn, u32 pc) {
+  count_slow(insn);
   if (__builtin_expect(g_stats.on, 0)) count_altivec(insn);
   if (altivec_exec(*s, insn)) return 0;
   s->pc = pc;
@@ -186,6 +236,7 @@ u32 helper_altivec(PPCState* s, u32 insn, u32 pc) {
 }
 
 u32 helper_altivec_mem(PPCState* s, u32 insn, u32 pc) {
+  count_slow(insn);
   if (__builtin_expect(g_stats.on, 0)) count_altivec(insn);
   if (altivec_memory(*s, insn)) return 0;
   s->pc = pc;
@@ -207,7 +258,7 @@ constexpr int kMap[32] = {
     0,  27, 1,  2,  3,  4,  5,  6,   // r0, r1 (the stack pointer), r2-r7
     7,  8,  9,  10, 11, -1, -1, -1,  // r8-r12
     -1, -1, -1, -1, -1, -1, -1, -1,
-    -1, -1, -1, -1, -1, 23, 25, 26,  // r29-r31
+    -1, -1, -1, 22, 21, 23, 25, 26,  // r27-r31
 };
 constexpr int CRREG = 28;  // the condition register
 // Scratch: values being worked on, and two for the shared sequences below.
@@ -275,11 +326,15 @@ void emit_common() {
   m.e(ldp_at(23, 24, SP, 48));
   m.e(ldp_at(25, 26, SP, 64));
   m.e(ldp_at(27, 28, SP, 80));
-  m.e(ldp_post(29, 30, SP, 96));
+  for (int d = 8; d < 16; d += 2) m.e(ldpd_at(d, d + 1, SP, 96 + 8 * (d - 8)));
+  m.e(ldp_post(29, 30, SP, 160));
   m.e(ret());
 
-  g.t_enter = m.here();  // x0 state, x1 memory, x2 code, x3 budget, x4 table, x5 base
-  m.e(stp_pre(29, 30, SP, -96));
+  g.t_enter = m.here();  // x0 state, x1 memory, x2 code, x3 budget, x4 table
+  // d8-d15 too: translated code uses v7-v15 for its register cache, and
+  // the low halves of v8-v15 are the caller's to keep.
+  m.e(stp_pre(29, 30, SP, -160));
+  for (int d = 8; d < 16; d += 2) m.e(stpd_at(d, d + 1, SP, 96 + 8 * (d - 8)));
   m.e(stp_at(19, 20, SP, 16));
   m.e(stp_at(21, 22, SP, 32));
   m.e(stp_at(23, 24, SP, 48));
@@ -288,8 +343,7 @@ void emit_common() {
   m.e(movx(ST, 0));
   m.e(movx(MEM, 1));
   m.e(movx(BUDGET, 3));
-  m.e(movx(TBL, 4));
-  m.e(movx(BASE, 5));
+  m.e(strx_at(4, ST, OFF(jit_table)));
   m.e(movx(S0, 2));
   m.fill();
   m.e(br(S0));
@@ -359,9 +413,30 @@ bool start() {  // with the lock held
 
 // ---- translating one block ---------------------------------------------------
 
+// A block that branches back to its own start, translated a second time to
+// keep its registers in the cache from one time round to the next: these
+// are loaded before the loop's head, in these slots.
+struct LoopPlan {
+  std::vector<std::pair<u8, u8>> regs;  // (kind, number), slot by slot
+  std::vector<bool> written;
+  bool sat = false, rev = false;
+};
+
 class Translator : Emitter {
  public:
-  Translator(const u8* mem, u32 pc) : mem_(mem), pc_(pc) { p = (u32*)(g.base + g.used); }
+  Translator(const u8* mem, u32 pc) : mem_(mem), pc_(pc), start_(pc) { p = (u32*)(g.base + g.used); }
+
+  // After a first run: whether the block is worth translating again as a
+  // loop, and how.
+  bool loop_plan(LoopPlan& plan) const {
+    if (!self_loop_ || cache_off() || touched_.empty() || touched_.size() > (size_t)kCacheSize) return false;
+    plan.regs = touched_;
+    for (const auto& r : touched_) plan.written.push_back(written_.count(r.first << 8 | r.second) > 0);
+    plan.sat = sat_used_;
+    plan.rev = rev_used_;
+    return true;
+  }
+  void use_plan(const LoopPlan& plan) { plan_ = &plan; }
 
   // Fills in `block`; returns false if the code doesn't fit.
   bool run(Block& block) {
@@ -371,18 +446,22 @@ class Translator : Emitter {
     u32* const count = p;
     e(0);
     fixes_.push_back({kColdBudget, forward(bcond(MI, 0), 19), pc_, 0, nullptr});
+    if (plan_) loop_head();
 
     bool ended = false;
     u32 n = 0;
     while (!ended && n < kMaxBlock) {
       block.at.push_back(here());
+      pinned_ = 0;
       ended = one(guest32(mem_, pc_));
       pc_ += 4;
       n++;
     }
     if (!ended) site(pc_);
     *count = subsx_i(BUDGET, BUDGET, n);
+    for (u32* again : backs_) *again = subsx_i(BUDGET, BUDGET, n);
     block.count = n;
+    block.notes = std::move(notes_);
 
     for (const Cold& c : fixes_) {
       bind(c.fix);
@@ -405,8 +484,22 @@ class Translator : Emitter {
           jump(g.t_lookup);
           break;
         case kColdStep:  // this one instruction by the interpreter, then back
+          for (int i = 0; i < kCacheSize; i++) {  // what only the cache had at the branch, stored
+            if (c.dirty[i].first == kFpr) e(strd_at(kCacheBase + i, ST, fpr_at(c.dirty[i].second)));
+            if (c.dirty[i].first == kVr) e(strq_at(kCacheBase + i, ST, vr_at(c.dirty[i].second)));
+          }
+          if (c.sat) fold_sat_now(kSat);
           imm(S1, c.a);
           call(g.t_step);
+          for (int i = 0; i < kCacheSize; i++) {  // the cache as it was there, from the PPCState
+            if (c.cached[i].first == kFpr) e(ldrd_at(kCacheBase + i, ST, fpr_at(c.cached[i].second)));
+            if (c.cached[i].first == kVr) e(ldrq_at(kCacheBase + i, ST, vr_at(c.cached[i].second)));
+          }
+          if (c.sat_back) e(eorv(kSat, kSat, kSat));  // folded already; the call changed v5
+          if (c.rev_back) {
+            address(S1, kDescending15);
+            e(ldrq_at(kRev, S1, 0));
+          }
           e(cbzw(S0, (s64)((u8*)c.back - (u8*)p)));
           jump(g.t_stop);
           break;
@@ -427,11 +520,246 @@ class Translator : Emitter {
     Fix fix;
     u32 a, b;
     u32* back;
+    std::array<std::pair<u8, u8>, kCacheSize> cached{};  // kColdStep: the cache to reload when coming back
+    std::array<std::pair<u8, u8>, kCacheSize> dirty{};   // kColdStep: what to store first, as it was at the branch
+    bool sat = false, sat_back = false;         // kColdStep: SAT pending at the branch, and coming back
+    bool rev_back = false;                      // kColdStep: kRev to be reloaded coming back
   };
 
   const u8* mem_;
   u32 pc_;  // of the instruction being translated
   std::vector<Cold> fixes_;
+
+  // A write-back cache of floating-point and vector registers in host
+  // v7-v31 (kCacheBase: nothing else uses them), for one block. A register written
+  // in the block is kept only here (dirty) until the block leaves (flush:
+  // every way out of a block, and every call into cocaine, goes through
+  // one), its slot is taken for another, or code that reads the PPCState
+  // itself needs it (clean). Reading a register written or read earlier in
+  // the block is a move or nothing, not a load. A fault finds the dirty
+  // ones from the notes kept as the block is made (Block::notes).
+  // Forgotten after a call into cocaine (which may change the PPCState and
+  // does change those), and for a register written some other way. A
+  // rare case's trip to the interpreter stores the dirty ones first and
+  // reloads the cache on the way back (Cold::cached).
+  //
+  // VSCR's SAT bit is kept the same way: set lanes in v5 (kSat) mean it
+  // is to be set, folded into the PPCState at a flush.
+  enum : u8 { kNone, kFpr, kVr };
+  struct Slot {
+    u8 kind = kNone, n = 0;
+    bool dirty = false;
+  };
+  static constexpr int kSat = 5, kRev = 6;
+  bool rev_ = false;  // kRev holds kDescending15, for turning a vector round in one tbl
+  std::array<Slot, kCacheSize> slots_{};
+  int next_slot_ = 0;
+  bool sat_ = false;  // kSat holds SAT still to be set
+  std::vector<DirtyNote> notes_;
+  static bool cache_off() {  // COCAINE_JIT_CACHE=0: always load and store, for telling whether the cache is at fault
+    static const bool off = [] {
+      const char* v = getenv("COCAINE_JIT_CACHE");
+      return v && *v == '0';
+    }();
+    return off;
+  }
+  int cached(u8 kind, u32 n) const {
+    if (cache_off()) return -1;
+    for (int i = 0; i < kCacheSize; i++)
+      if (slots_[i].kind == kind && slots_[i].n == n) return kCacheBase + i;
+    return -1;
+  }
+  // Slots an instruction is using as its operands, which taking a slot for
+  // another register must pass over. Cleared before each instruction.
+  u32 pinned_ = 0;
+  int cache(u8 kind, u32 n) {  // the host register for it, taken if need be
+    if (const int h = cached(kind, n); h >= 0) return h;
+    while (pinned_ >> next_slot_ & 1) next_slot_ = (next_slot_ + 1) % kCacheSize;
+    const int i = next_slot_;
+    next_slot_ = (next_slot_ + 1) % kCacheSize;
+    if (slots_[i].dirty) {
+      store_slot(i);
+      slots_[i].dirty = false;
+      note();
+    }
+    slots_[i] = {kind, (u8)n, false};
+    if (std::find(touched_.begin(), touched_.end(), std::pair<u8, u8>{kind, (u8)n}) == touched_.end())
+      touched_.push_back({kind, (u8)n});
+    return kCacheBase + i;
+  }
+  void store_slot(int i) {
+    const Slot& s = slots_[i];
+    e(s.kind == kFpr ? strd_at(kCacheBase + i, ST, fpr_at(s.n)) : strq_at(kCacheBase + i, ST, vr_at(s.n)));
+  }
+  // The register in host register h now has a value the PPCState lacks.
+  void dirty(int h) {
+    Slot& s = slots_[h - kCacheBase];
+    if (cache_off()) {
+      store_slot(h - kCacheBase);
+      return;
+    }
+    written_.insert((u32)s.kind << 8 | s.n);
+    if (!s.dirty) {
+      s.dirty = true;
+      note();
+    }
+  }
+  // The register stored if only the cache has it, before code that reads
+  // or changes the PPCState's copy itself.
+  void clean(u8 kind, u32 n) {
+    if (const int h = cached(kind, n); h >= 0 && slots_[h - kCacheBase].dirty) {
+      store_slot(h - kCacheBase);
+      slots_[h - kCacheBase].dirty = false;
+      note();
+    }
+  }
+  // VSCR's SAT to be set where vector `v` has any bit set (v may be changed).
+  void sat_if_any(int v) {
+    sat_used_ = true;
+    if (cache_off()) {
+      fold_sat_now(v);
+      return;
+    }
+    if (sat_) {
+      e(orrv(kSat, kSat, v));
+    } else {
+      e(orrv(kSat, v, v));
+      sat_ = true;
+      note();
+    }
+  }
+  void fold_sat_now(int v) {  // with S0, S1
+    e(fmov_xd(S0, v));
+    e(umov_xd1(S1, v));
+    e(orrx(S0, S0, S1));
+    e(cmnx_i(S0, 0));
+    e(csetw(S1, NE));
+    load_state(S0, OFF(vscr));
+    e(orrw(S0, S0, S1));
+    store_state(S0, OFF(vscr));
+  }
+  // SAT into the PPCState, before anything reads or writes VSCR there.
+  void fold_sat() {
+    if (!sat_) return;
+    fold_sat_now(kSat);
+    sat_ = false;
+    note();
+  }
+  // Everything only the cache has, into the PPCState: before leaving the
+  // block. The cache goes on as it was, for a path that doesn't leave.
+  // Uses S0 and S1.
+  void flush() {
+    for (int i = 0; i < kCacheSize; i++)
+      if (slots_[i].dirty) store_slot(i);
+    if (sat_) fold_sat_now(kSat);
+  }
+  // The same, before a call into cocaine, after which the cache is empty.
+  void settle() {
+    flush();
+    forget_all();
+  }
+  void forget(u8 kind, u32 n) {
+    for (Slot& s : slots_)
+      if (s.kind == kind && s.n == n) {
+        if (s.dirty) abort();  // a translator bug: clean() it first
+        s = {};
+      }
+  }
+  void forget_all() {
+    slots_ = {};
+    sat_ = false;
+    rev_ = false;
+    note();
+  }
+  // Where the dirty registers are, from here on in the code.
+  void note() {
+    DirtyNote d{here(), {}, sat_};
+    for (int i = 0; i < kCacheSize; i++)
+      if (slots_[i].dirty) d.slot[i] = (u8)(slots_[i].kind << 5 | slots_[i].n);
+    if (!notes_.empty() && notes_.back().offset == d.offset) notes_.pop_back();
+    if (!notes_.empty() && notes_.back().same(d)) return;
+    notes_.push_back(d);
+  }
+
+  // ---- loops ----
+  const LoopPlan* plan_ = nullptr;
+  u32 start_;              // the block's guest address
+  bool self_loop_ = false;  // a branch back to it
+  std::vector<std::pair<u8, u8>> touched_;  // registers the cache held, in order
+  std::set<u32> written_;                   // kind << 8 | number
+  bool sat_used_ = false, rev_used_ = false;
+  u32* head_ = nullptr;           // where the loop goes round to
+  std::array<Slot, kCacheSize> head_slots_{};
+  bool head_sat_ = false, head_rev_ = false;
+  std::vector<u32*> backs_;       // each back edge's countdown, filled in at the end
+  // Before the head: the plan's registers loaded, the state every time round.
+  void loop_head() {
+    for (size_t i = 0; i < plan_->regs.size(); i++) {
+      const auto [kind, n] = plan_->regs[i];
+      e(kind == kFpr ? ldrd_at(kCacheBase + (int)i, ST, fpr_at(n)) : ldrq_at(kCacheBase + (int)i, ST, vr_at(n)));
+      // Written in the loop: dirty from the start, as it may be any time round.
+      slots_[i] = {kind, n, (bool)plan_->written[i]};
+    }
+    next_slot_ = (int)plan_->regs.size() % kCacheSize;
+    if (plan_->sat) {
+      e(eorv(kSat, kSat, kSat));
+      sat_ = true;
+    }
+    if (plan_->rev) rev_mask();
+    note();
+    head_ = p;
+    head_slots_ = slots_;
+    head_sat_ = sat_;
+    head_rev_ = rev_;
+  }
+  // A branch back to the start: the cache made as it is at the head, the
+  // countdown taken from, and round again; or, with the countdown gone,
+  // everything stored and out. The way on past the branch keeps the cache
+  // as it was.
+  void back_edge() {
+    const auto slots = slots_;
+    const bool sat = sat_, rev = rev_;
+    const int next = next_slot_;
+    bool same = true;
+    for (int i = 0; i < kCacheSize; i++) {
+      const Slot &h = head_slots_[i], &c = slots_[i];
+      if (h.kind != kNone && (h.kind != c.kind || h.n != c.n)) same = false;
+    }
+    if (same) {
+      // Only what the head doesn't count as dirty to store.
+      for (int i = 0; i < kCacheSize; i++) {
+        if (slots_[i].dirty && !(head_slots_[i].kind == slots_[i].kind && head_slots_[i].dirty)) store_slot(i);
+      }
+    } else {
+      for (int i = 0; i < kCacheSize; i++)
+        if (slots_[i].dirty) store_slot(i);
+      for (int i = 0; i < kCacheSize; i++) {
+        const Slot& h = head_slots_[i];
+        if (h.kind == kFpr) e(ldrd_at(kCacheBase + i, ST, fpr_at(h.n)));
+        if (h.kind == kVr) e(ldrq_at(kCacheBase + i, ST, vr_at(h.n)));
+      }
+    }
+    if (sat_ && !head_sat_) fold_sat_now(kSat);
+    if (head_sat_ && !sat_) e(eorv(kSat, kSat, kSat));
+    if (head_rev_ && !rev_) {
+      address(S1, kDescending15);
+      e(ldrq_at(kRev, S1, 0));
+    }
+    slots_ = head_slots_;
+    sat_ = head_sat_;
+    rev_ = head_rev_;
+    backs_.push_back(p);
+    e(0);  // the countdown, as at the block's start
+    e(bcond(PL, (s64)((u8*)head_ - (u8*)p)));
+    flush();
+    imm(S0, start_);
+    jump(g.t_budget);
+    slots_ = slots;
+    sat_ = sat;
+    rev_ = rev;
+    next_slot_ = next;
+    note();
+  }
 
   // A branch whose target comes later.
   Fix forward(u32 word, int bits) {
@@ -583,44 +911,69 @@ class Translator : Emitter {
 
   // ---- leaving the block ----
   void site(u32 target) {
+    if (target == start_) self_loop_ = true;
+    if (plan_ && target == start_) {
+      back_edge();
+      return;
+    }
+    flush();
     const u32 index = (u32)g.sites.size();
     g.sites.push_back({here(), 0, target});
     fixes_.push_back({kColdSite, forward(b(0), 26), target, index, nullptr});
   }
   void leave(u32 next, u32 word, u32 how) {
+    flush();
     imm(S0, next);
     imm(S1, word);
     jump(how);
   }
   // To the guest address in `reg` (a scratch register), by way of the table.
   void indirect(int reg) {
+    flush();
     e(ubfxw(S1, reg, 2, kTableBits));
-    e(ldrx_scaled(S1, TBL, S1));
+    e(ldrx_at(S0, ST, OFF(jit_table)));
+    e(ldrx_scaled(S1, S0, S1));
     e(lsrx_i(S0, S1, 32));
     e(cmpw(S0, reg));
     fixes_.push_back({kColdMiss, forward(bcond(NE, 0), 19), (u32)reg, 0, nullptr});
-    e(addx_uxtw(S0, BASE, S1));
+    e(adrp(S0, (s64)((u64)g.base >> 12) - (s64)((u64)p >> 12)));
+    e(addx_uxtw(S0, S0, S1));
     e(br(S0));
   }
   // This instruction by the interpreter. `ends`: it may go anywhere after.
   void fallback(bool ends) {
+    settle();
     imm(S1, pc_);
     call(g.t_step);
+    forget_all();
     fixes_.push_back({kColdStop, forward(cbnzw(S0, 0), 19), 0, 0, nullptr});
     if (ends) jump(g.t_lookup_kept);
   }
   // The same, but from a place only reached in a rare case; `fix` is the
   // branch there. Nothing of the guest's may have been changed yet.
-  void rarely(const Fix& fix) { fixes_.push_back({kColdStep, fix, pc_, 0, nullptr}); }
+  void rarely(const Fix& fix) {
+    Cold c{kColdStep, fix, pc_, 0, nullptr};
+    for (int i = 0; i < kCacheSize; i++)
+      if (slots_[i].dirty) c.dirty[i] = {slots_[i].kind, slots_[i].n};
+    c.sat = sat_;
+    fixes_.push_back(c);
+  }
   void rejoin() {  // marks where the rare cases of this instruction come back to
     for (Cold& c : fixes_) {
-      if (c.kind == kColdStep && !c.back) c.back = p;
+      if (c.kind == kColdStep && !c.back) {
+        c.back = p;
+        for (int i = 0; i < kCacheSize; i++) c.cached[i] = {slots_[i].kind, slots_[i].n};
+        c.sat_back = sat_;
+        c.rev_back = rev_;
+      }
     }
   }
   void vector(u32 insn, u32 how) {
+    settle();
     imm(S1, insn);
     imm(S0, pc_);
     call(how);
+    forget_all();
     fixes_.push_back({kColdStop, forward(cbnzw(S0, 0), 19), 0, 0, nullptr});
   }
 
@@ -633,8 +986,54 @@ class Translator : Emitter {
   // the PPCState; v0-v4 are scratch. Returns false for what's left to the
   // helper (and so the interpreter), which must then be called.
   static u32 vr_at(u32 n) { return OFF(vr) + 16 * n; }
-  void vload(int v, u32 n) { e(ldrq_at(v, ST, vr_at(n))); }
-  void vstore(u32 n, int v) { e(strq_at(v, ST, vr_at(n))); }
+  void vload(int v, u32 n) {
+    if (const int h = cached(kVr, n); h >= 0) {
+      e(orrv(v, h, h));
+      return;
+    }
+    e(ldrq_at(v, ST, vr_at(n)));
+    e(orrv(cache(kVr, n), v, v));
+  }
+  void vstore(u32 n, int v) {
+    const int h = cache(kVr, n);
+    e(orrv(h, v, v));
+    dirty(h);
+  }
+  // Operands used where they are, in the cache, with no copy: a source's
+  // host register, loaded straight into its slot if it isn't there, and
+  // the slot a result is made in, then stored with vput.
+  int vsrc(u32 n) {
+    int h = cached(kVr, n);
+    if (h < 0) {
+      h = cache(kVr, n);
+      e(ldrq_at(h, ST, vr_at(n)));
+    }
+    pinned_ |= 1u << (h - kCacheBase);
+    return h;
+  }
+  int vdst(u32 n) {  // after the sources' vsrc: a source that is n must be loaded first
+    const int h = cache(kVr, n);
+    pinned_ |= 1u << (h - kCacheBase);
+    return h;
+  }
+  void vput(u32, int h) { dirty(h); }
+  int rev_mask() {  // uses S1 the first time in a block
+    rev_used_ = true;
+    if (!rev_) {
+      address(S1, kDescending15);
+      e(ldrq_at(kRev, S1, 0));
+      rev_ = true;
+    }
+    return kRev;
+  }
+  // An ARM vector instruction built on v0 (result), v0/v1 (sources), turned
+  // onto other registers: Rd, Rn and, with m, Rm.
+  static u32 on(u32 word, int d, int a, int b, bool m) {
+    auto pick = [&](u32 field) { return (u32)(field == 0 ? a : b); };
+    u32 out = (word & ~0x3FFu) | (u32)d | pick((word >> 5) & 31) << 5;
+    if (m) out = (out & ~(31u << 16)) | pick((word >> 16) & 31) << 16;
+    return out;
+  }
   // Vector floating point always rounds to nearest, whatever the FPSCR
   // says, and translated code runs in the FPSCR's mode: in the rare case
   // it isn't nearest, the interpreter does the instruction instead. Before
@@ -649,22 +1048,153 @@ class Translator : Emitter {
     e(dup_w(size, v, S0));
   }
 
+  // To the interpreter when vector `v` has any bit set; before anything is
+  // changed, so rejoin() must end the instruction.
+  void any_lane_rarely(int v) {
+    e(fmov_xd(S0, v));
+    e(umov_xd1(S1, v));
+    e(orrx(S0, S0, S1));
+    rarely(forward(cbnzx(S0, 0), 19));
+  }
+  // P(x) from a table of splatted coefficients, f^0 first, by Horner's rule
+  // with fused multiply-adds as the interpreter does it; in v3 or v4, which
+  // it returns (both used).
+  int horner(const u32 (*table)[4], u32 n, int x) {
+    address(S1, table);
+    int acc = 3, next = 4;
+    e(ldrq_at(acc, S1, 16 * (n - 1)));
+    for (u32 i = n - 1; i-- > 0;) {
+      e(ldrq_at(next, S1, 16 * i));
+      e(fmlav(next, acc, x));
+      std::swap(acc, next);
+    }
+    return acc;
+  }
+  // VSCR's SAT bit, set when the saturated result in `sat` differs from the
+  // wrapped one in `wrapped` (which is changed).
+  void saturated(int sat, int wrapped) {
+    e(eorv(wrapped, sat, wrapped));
+    sat_if_any(wrapped);
+  }
+  // The same, when vector `v` has any bit set.
+  void saturated_if_any(int v) { sat_if_any(v); }
+  // vmhaddshs and vmhraddshs: (a * b (+ 0x4000)) >> 15, plus c, saturated,
+  // worked out in words as the interpreter does.
+  bool multiply_high_add(u32 vd, u32 va, u32 vb, u32 vc, bool round) {
+    vload(0, va), vload(1, vb), vload(4, vc);
+    e(smull_4s(false, 2, 0, 1));
+    e(smull_4s(true, 3, 0, 1));
+    if (round) {
+      splat(2, 0, 0x4000);
+      e(addv(2, 2, 2, 0));
+      e(addv(2, 3, 3, 0));
+    }
+    e(sshrv(2, 2, 2, 15));
+    e(sshrv(2, 3, 3, 15));
+    e(saddw_4s(false, 2, 2, 4));
+    e(saddw_4s(true, 3, 3, 4));
+    e(sqxtn_8h(false, 0, 2));
+    e(sqxtn_8h(true, 0, 3));
+    e(xtnv(1, false, 1, 2));
+    e(xtnv(1, true, 1, 3));
+    vstore(vd, 0);
+    saturated(0, 1);
+    return true;
+  }
+
   bool vector_native(u32 insn) {
     const u32 vd = (insn >> 21) & 31, va = (insn >> 16) & 31, vb = (insn >> 11) & 31, vc = (insn >> 6) & 31;
     if ((insn & 0x3F) >= 32) {  // the three-source forms
       switch (insn & 0x3F) {
-        case 42:  // vsel: b where c has a bit, else a
+        case 32: return multiply_high_add(vd, va, vb, vc, false);  // vmhaddshs
+        case 33: return multiply_high_add(vd, va, vb, vc, true);   // vmhraddshs
+        case 34:  // vmladduhm: a * b + c, modulo 2^16
           vload(0, va), vload(1, vb), vload(2, vc);
-          e(bslv(2, 1, 0));
+          e(mulv(1, 0, 0, 1));
+          e(addv(1, 0, 0, 2));
+          vstore(vd, 0);
+          return true;
+        case 36:  // vmsumubm: each word of c plus its four products of bytes, modulo 2^32
+          vload(0, va), vload(1, vb), vload(2, vc);
+          e(udotv(2, 0, 1));
           vstore(vd, 2);
           return true;
+        case 37:  // vmsummbm: the same with a's bytes signed. Each product fits a half.
+          vload(0, va), vload(1, vb), vload(2, vc);
+          e(xtlv(true, 0, false, 3, 0));
+          e(xtlv(false, 0, false, 4, 1));
+          e(mulv(1, 3, 3, 4));
+          e(xtlv(true, 0, true, 4, 0));
+          e(xtlv(false, 0, true, 0, 1));
+          e(mulv(1, 4, 4, 0));
+          e(addlpv(false, 1, 3, 3));
+          e(addlpv(false, 1, 4, 4));
+          e(addpv(2, 3, 3, 4));
+          e(addv(2, 3, 3, 2));
+          vstore(vd, 3);
+          return true;
+        case 39:    // vmsumuhs
+        case 41: {  // vmsumshs: as below, saturating, which sets VSCR's SAT. Summed in doublewords.
+          const bool s = (insn & 0x3F) == 41;
+          vload(0, va), vload(1, vb), vload(2, vc);
+          e(s ? smull_4s(false, 3, 0, 1) : umull_4s(false, 3, 0, 1));
+          e(s ? smull_4s(true, 4, 0, 1) : umull_4s(true, 4, 0, 1));
+          e(addlpv(!s, 2, 3, 3));
+          e(addlpv(!s, 2, 4, 4));
+          e(xtlv(s, 2, false, 0, 2));
+          e(xtlv(s, 2, true, 1, 2));
+          e(addv(3, 3, 3, 0));
+          e(addv(3, 4, 4, 1));
+          e(qxtnv(s ? 2 : 1, 2, false, 0, 3));
+          e(qxtnv(s ? 2 : 1, 2, true, 0, 4));
+          vstore(vd, 0);
+          e(xtlv(s, 2, false, 1, 0));
+          e(xtlv(s, 2, true, 2, 0));
+          e(eorv(1, 1, 3));
+          e(eorv(2, 2, 4));
+          e(orrv(1, 1, 2));
+          saturated_if_any(1);
+          return true;
+        }
+        case 38:    // vmsumuhm
+        case 40: {  // vmsumshm: each word of c plus its two products of halves, modulo 2^32.
+          // A word's two halves are neighbours in host order too, so the
+          // products of the low four halves then the high four, added in
+          // pairs, are the words' sums in place.
+          const bool is_signed = (insn & 0x3F) == 40;
+          vload(0, va), vload(1, vb), vload(2, vc);
+          e(is_signed ? smull_4s(false, 3, 0, 1) : umull_4s(false, 3, 0, 1));
+          e(is_signed ? smull_4s(true, 4, 0, 1) : umull_4s(true, 4, 0, 1));
+          e(addpv(2, 3, 3, 4));
+          e(addv(2, 3, 3, 2));
+          vstore(vd, 3);
+          return true;
+        }
+        case 42: {  // vsel: b where c has a bit, else a. One instruction when vd is one of them.
+          const int a = vsrc(va), b = vsrc(vb), c = vsrc(vc), d = vdst(vd);
+          if (d == a) {
+            e(bitv(d, b, c));
+          } else if (d == b) {
+            e(bifv(d, a, c));
+          } else if (d == c) {
+            e(bslv(d, b, a));
+          } else {
+            e(orrv(d, c, c));
+            e(bslv(d, b, a));
+          }
+          vput(vd, d);
+          return true;
+        }
         case 43:  // vperm. With the table {b, a} in host order, guest byte n of a:b is entry 31 - n.
-          vload(2, vb), vload(3, va), vload(1, vc);
-          e(mvnv(1, 1));
+          vload(2, vb), vload(3, va);
+          e(mvnv(1, vsrc(vc)));
           splat(0, 4, 31);
           e(andv(1, 1, 4));
-          e(tbl2(0, 2, 1));
-          vstore(vd, 0);
+          {
+            const int d = vdst(vd);
+            e(tbl2(d, 2, 1));
+            vput(vd, d);
+          }
           return true;
         case 44: {  // vsldoi: a:b shifted left by whole bytes
           const u32 sh = vc & 15;
@@ -698,6 +1228,28 @@ class Translator : Emitter {
           return false;
       }
     }
+    if ((insn & 0x3FF) == 966) {  // vcmpbfp: bit 31 unless a <= b, bit 30 unless a >= -b (both for a NaN)
+      vload(0, va), vload(1, vb);
+      e(fcmgev(false, 2, 1, 0));
+      e(fnegv(3, 1));
+      e(fcmgev(false, 3, 0, 3));
+      splat(2, 4, 0x80000000u);
+      e(bicv(2, 4, 2));
+      splat(2, 4, 0x40000000u);
+      e(bicv(3, 4, 3));
+      e(orrv(2, 2, 3));
+      vstore(vd, 2);
+      if (insn & 0x400) {  // CR6: 2 when every element is within bounds, else 0
+        e(fmov_xd(S0, 2));
+        e(umov_xd1(S1, 2));
+        e(orrx(S0, S0, S1));
+        and_imm(CRREG, CRREG, ~0xF0u);
+        e(cmnx_i(S0, 0));
+        e(csetw(S1, EQ));
+        e(orrw(CRREG, CRREG, S1, 5));
+      }
+      return true;
+    }
     if ((insn & 0x3F) == 6) {  // compares; with the record bit, CR6 says all (8) or none (2) matched
       u32 word;
       switch (insn & 0x3FF) {
@@ -710,14 +1262,17 @@ class Translator : Emitter {
         case 774: word = cmgtv(0, 0, 0, 1); break;        // vcmpgtsb
         case 838: word = cmgtv(1, 0, 0, 1); break;        // vcmpgtsh
         case 902: word = cmgtv(2, 0, 0, 1); break;        // vcmpgtsw
+        case 518: word = cmhiv(0, 0, 0, 1); break;        // vcmpgtub
+        case 582: word = cmhiv(1, 0, 0, 1); break;        // vcmpgtuh
+        case 646: word = cmhiv(2, 0, 0, 1); break;        // vcmpgtuw
         default: return false;
       }
-      vload(0, va), vload(1, vb);
-      e(word);
-      vstore(vd, 0);
+      const int a = vsrc(va), b = vsrc(vb), d = vdst(vd);  // sources first: vd may be one
+      e(on(word, d, a, b, true));
+      vput(vd, d);
       if (insn & 0x400) {
-        e(fmov_xd(S0, 0));
-        e(umov_xd1(S1, 0));
+        e(fmov_xd(S0, d));
+        e(umov_xd1(S1, d));
         e(andx(T0, S0, S1));  // all ones: every element matched
         e(orrx(S0, S0, S1));  // zero: none did
         and_imm(CRREG, CRREG, ~0xF0u);
@@ -731,16 +1286,16 @@ class Translator : Emitter {
       return true;
     }
     const u32 xo = insn & 0x7FF;
-    auto two = [&](u32 word) {  // vd = a op b, the result built in v0
-      vload(0, va), vload(1, vb);
-      e(word);
-      vstore(vd, 0);
+    auto two = [&](u32 word) {  // vd = a op b: word as made on v0 = v0 op v1 (or v1 op v0)
+      const int a = vsrc(va), b = vsrc(vb), d = vdst(vd);
+      e(on(word, d, a, b, true));
+      vput(vd, d);
       return true;
     };
-    auto one_of_b = [&](u32 word) {  // vd = op b
-      vload(1, vb);
-      e(word);
-      vstore(vd, 0);
+    auto one_of_b = [&](u32 word) {  // vd = op b: word as made on v0 = op v1
+      const int b = vsrc(vb), d = vdst(vd);
+      e(on(word, d, b, b, false));
+      vput(vd, d);
       return true;
     };
     switch (xo) {
@@ -750,6 +1305,209 @@ class Translator : Emitter {
       case 1024: return two(subv(0, 0, 0, 1));     // vsububm
       case 1088: return two(subv(1, 0, 0, 1));     // vsubuhm
       case 1152: return two(subv(2, 0, 0, 1));     // vsubuwm
+      // Saturating adds and subtracts, which also set VSCR's SAT bit.
+      case 512: case 576: case 640:      // vaddubs, vadduhs, vadduws
+      case 768: case 832: case 896:      // vaddsbs, vaddshs, vaddsws
+      case 1536: case 1600: case 1664:   // vsububs, vsubuhs, vsubuws
+      case 1792: case 1856: case 1920: { // vsubsbs, vsubshs, vsubsws
+        const u32 size = (xo >> 6) & 3;
+        const bool is_unsigned = !(xo & 256), is_sub = xo & 1024;
+        const int a = vsrc(va), b = vsrc(vb), d = vdst(vd);
+        e(is_sub ? subv(size, 1, a, b) : addv(size, 1, a, b));  // wrapped, before d (maybe a or b) changes
+        e(is_sub ? qsubv(is_unsigned, size, d, a, b) : qaddv(is_unsigned, size, d, a, b));
+        vput(vd, d);
+        saturated(d, 1);
+        return true;
+      }
+      case 384:     // vaddcuw: the carry out of each word's sum, as 0 or 1
+      case 1408:    // vsubcuw: 1 where a >= b (no borrow)
+        vload(0, va), vload(1, vb);
+        if (xo == 384) {
+          e(addv(2, 2, 0, 1));
+          e(cmhiv(2, 2, 0, 2));
+        } else {
+          e(cmhsv(2, 2, 0, 1));
+        }
+        e(ushrv(2, 2, 2, 31));
+        vstore(vd, 2);
+        return true;
+      case 4: case 68: case 132: {  // vrlb, vrlh, vrlw: (a << n) | (a >> (width - n)), n modulo the width
+        const u32 size = xo >> 6;
+        vload(0, va), vload(1, vb);
+        splat(size, 2, (8u << size) - 1);
+        e(andv(1, 1, 2));
+        e(ushlv(size, 3, 0, 1));
+        splat(size, 2, 8u << size);
+        e(subv(size, 1, 1, 2));  // a right shift of width - n; of the whole width, zero
+        e(ushlv(size, 0, 0, 1));
+        e(orrv(0, 0, 3));
+        vstore(vd, 0);
+        return true;
+      }
+      // Sums across elements, saturating, which sets VSCR's SAT. A word's
+      // bytes and halves are neighbours in host order too.
+      case 1544:    // vsum4ubs: each word of b plus a's four bytes in it
+      case 1800:    // vsum4sbs
+      case 1608: {  // vsum4shs: plus a's two halves in it
+        const bool u = xo == 1544;
+        const int a = vsrc(va), b = vsrc(vb), d = vdst(vd);
+        if (xo == 1608) {
+          e(addlpv(false, 1, 2, a));
+        } else {
+          e(addlpv(u, 0, 2, a));
+          e(addlpv(u, 1, 2, 2));
+        }
+        e(addv(2, 3, b, 2));  // wrapped, before d (maybe b) changes
+        e(qaddv(u, 2, d, b, 2));
+        vput(vd, d);
+        saturated(d, 3);
+        return true;
+      }
+      case 1672: {  // vsum2sws: guest words 1 and 3 (host 2 and 0) are a's pair plus b's word; 0 and 2 cleared
+        vload(0, va), vload(1, vb);
+        e(addlpv(false, 2, 2, 0));
+        e(shlv(3, 1, 1, 32));
+        e(sshrv(3, 1, 1, 32));
+        e(addv(3, 2, 2, 1));
+        e(qxtnv(2, 2, false, 3, 2));
+        e(xtlv(false, 2, false, 4, 3));
+        vstore(vd, 4);
+        e(xtlv(true, 2, false, 3, 3));
+        saturated(3, 2);
+        return true;
+      }
+      case 1928: {  // vsumsws: guest word 3 (host 0) is all of a plus b's; the rest cleared
+        vload(0, va), vload(1, vb);
+        e(addlpv(false, 2, 2, 0));
+        e(addpv(3, 2, 2, 2));
+        e(shlv(3, 1, 1, 32));
+        e(sshrv(3, 1, 1, 32));
+        e(addv(3, 2, 2, 1));  // the total in the low doubleword
+        e(sqxtn_sd(3, 2));
+        vstore(vd, 3);
+        e(xtlv(true, 2, false, 4, 3));
+        e(eorv(4, 4, 2));
+        e(fmov_xd(S0, 4));
+        e(cmnx_i(S0, 0));
+        e(csetw(S1, NE));
+        load_state(S0, OFF(vscr));
+        e(orrw(S0, S0, S1));
+        store_state(S0, OFF(vscr));
+        return true;
+      }
+      case 458: {  // vlogefp, as vlogefp_estimate: +0 and positive normals here, the rest to the interpreter
+        nearest_only();
+        vload(0, vb);
+        splat(2, 1, 0x00800000);
+        e(subv(2, 1, 0, 1));
+        splat(2, 2, 0x7F000000);
+        e(cmhsv(2, 1, 1, 2));  // not a positive normal
+        e(eorv(3, 3, 3));
+        e(cmeqv(2, 2, 0, 3));  // +0, kept in v2
+        e(bicv(1, 1, 2));
+        any_lane_rarely(1);
+        splat(2, 1, 0x3F800000u - 0x3F3504F3u);
+        e(addv(2, 0, 0, 1));
+        e(ushrv(2, 1, 0, 23));
+        splat(2, 3, 127);
+        e(subv(2, 1, 1, 3));
+        e(scvtfv_fixed(1, 1, 0));  // the exponent, e
+        splat(2, 3, 0x7FFFFF);
+        e(andv(0, 0, 3));
+        splat(2, 3, 0x3F3504F3u);
+        e(addv(2, 0, 0, 3));
+        e(fmov_one4s(3));
+        e(fsubv(false, 0, 0, 3));  // f
+        const int p = horner(kVlogSplatted.v, 10, 0);
+        e(fmlav(1, 0, p));  // e + f * P(f), rounded once
+        splat(2, p, 0xFF800000u);
+        e(bslv(2, p, 1));  // -infinity for +0
+        vstore(vd, 2);
+        rejoin();
+        return true;
+      }
+      case 394: {  // vexptefp, as vexptefp_estimate: a NaN to the interpreter
+        nearest_only();
+        vload(0, vb);
+        e(fcmeqv(false, 1, 0, 0));
+        e(mvnv(1, 1));
+        any_lane_rarely(1);
+        splat(2, 1, 0xC3200000u);  // -160
+        e(fmaxv(0, 0, 1));
+        splat(2, 1, 0x43020000u);  // 130
+        e(fminv(0, 0, 1));
+        e(frintnv(1, 0));
+        e(fsubv(false, 0, 0, 1));  // f
+        e(fcvtzsv_fixed(1, 1, 0));  // n
+        e(sshrv(2, 2, 1, 1));
+        e(subv(2, 1, 1, 2));
+        splat(2, 3, 127);
+        e(addv(2, 2, 2, 3));
+        e(addv(2, 1, 1, 3));
+        e(shlv(2, 2, 2, 23));  // 2^(n >> 1)
+        e(shlv(2, 1, 1, 23));  // 2^(n - (n >> 1))
+        const int q = horner(kVexpSplatted.v, 7, 0);
+        e(fmulv(false, q, q, 2));
+        e(fmulv(false, q, q, 1));
+        vstore(vd, q);
+        rejoin();
+        return true;
+      }
+      case 1540:  // mfvscr: VSCR in guest word 3 (host word 0), the rest cleared
+        fold_sat();
+        load_state(S0, OFF(vscr));
+        e(fmov_sw(0, S0));
+        vstore(vd, 0);
+        return true;
+      case 1604:  // mtvscr: from b's guest word 3, NJ and SAT only
+        fold_sat();
+        vload(1, vb);
+        e(fmov_ws(S0, 1));
+        and_imm(S0, S0, 0x00010001u);
+        store_state(S0, OFF(vscr));
+        return true;
+      case 782: {  // vpkpx: 8-8-8-8 pixels to 1-5-5-5, a's then b's in guest order (b's low in host order)
+        vload(0, va), vload(1, vb);
+        const auto pack = [&](int to, int from) {  // (p >> 9 & 0xFC00) | (p >> 6 & 0x3E0) | (p >> 3 & 0x1F)
+          e(ushrv(2, to, from, 9));
+          splat(2, 3, 0xFC00);
+          e(andv(to, to, 3));
+          const u32 shifts[2] = {6, 3}, masks[2] = {0x3E0, 0x1F};
+          for (int k = 0; k < 2; k++) {
+            e(ushrv(2, 3, from, shifts[k]));
+            splat(2, 4, masks[k]);
+            e(andv(3, 3, 4));
+            e(orrv(to, to, 3));
+          }
+        };
+        pack(2, 0);
+        pack(0, 1);
+        e(xtnv(1, false, 3, 0));
+        e(xtnv(1, true, 3, 2));
+        vstore(vd, 3);
+        return true;
+      }
+      case 846:     // vupkhpx: guest halves 0-3 of b (host's high half)
+      case 974: {   // vupklpx: 1-5-5-5 pixels to 8-8-8-8, the alpha bit to 0 or 0xFF
+        vload(1, vb);
+        e(xtlv(false, 1, xo == 846, 0, 1));
+        e(shlv(2, 2, 0, 16));
+        e(sshrv(2, 2, 2, 31));
+        splat(2, 3, 0xFF000000u);
+        e(andv(2, 2, 3));
+        const u32 shifts[2] = {6, 3}, masks[2] = {0x1F0000, 0x1F00};
+        for (int k = 0; k < 2; k++) {
+          e(shlv(2, 3, 0, shifts[k]));
+          splat(2, 4, masks[k]);
+          e(andv(3, 3, 4));
+          e(orrv(2, 2, 3));
+        }
+        splat(2, 4, 0x1F);
+        e(andv(3, 0, 4));
+        e(orrv(2, 2, 3));
+        vstore(vd, 2);
+        return true;
+      }
       case 1028: return two(andv(0, 0, 1));        // vand
       case 1092: return two(bicv(0, 0, 1));        // vandc
       case 1156: return two(orrv(0, 0, 1));        // vor
@@ -778,13 +1536,71 @@ class Translator : Emitter {
         vstore(vd, 0);
         return true;
       case 260: case 324: case 388:    // vslb, vslh, vslw: each by its own count, modulo the width
-      case 516: case 580: case 644: {  // vsrb, vsrh, vsrw
+      case 516: case 580: case 644:    // vsrb, vsrh, vsrw
+      case 772: case 836: case 900: {  // vsrab, vsrah, vsraw
         const u32 size = (xo >> 6) & 3;
-        vload(0, va), vload(1, vb);
+        const int a = vsrc(va), b = vsrc(vb);
         splat(size, 2, (8u << size) - 1);
-        e(andv(1, 1, 2));
+        e(andv(1, b, 2));
         if (xo >= 516) e(negv(size, 1, 1));
-        e(ushlv(size, 0, 0, 1));
+        const int d = vdst(vd);
+        e(xo >= 772 ? sshlv(size, d, a, 1) : ushlv(size, d, a, 1));
+        vput(vd, d);
+        return true;
+      }
+      case 2: case 66: case 130:       // vmaxub, vmaxuh, vmaxuw
+      case 258: case 322: case 386:    // vmaxsb, vmaxsh, vmaxsw
+      case 514: case 578: case 642:    // vminub, vminuh, vminuw
+      case 770: case 834: case 898:    // vminsb, vminsh, vminsw
+        return two(maxminv(!(xo & 256), xo & 512, (xo >> 6) & 3, 0, 0, 1));
+      case 1026: case 1090: case 1154:  // vavgub, vavguh, vavguw: (a + b + 1) >> 1
+      case 1282: case 1346: case 1410:  // vavgsb, vavgsh, vavgsw
+        return two(rhaddv(!(xo & 256), (xo >> 6) & 3, 0, 0, 1));
+      // Unpacks: the first (guest's high) half of b, signed and widened, is
+      // the high half in host order.
+      case 526: case 590:  // vupkhsb, vupkhsh
+      case 654: case 718:  // vupklsb, vupklsh
+        return one_of_b(xtlv(true, (xo >> 6) & 1, xo < 640, 0, 1));
+      case 1036:    // vslo: a by whole bytes, as many as bits 3-6 of b's last byte say
+      case 1100: {  // vsro. Bytes shifted out come in as zeros.
+        // Guest byte i is host byte 15 - i: left in the guest's order is
+        // towards host byte 15, so host byte j takes j - n (vslo) or j + n,
+        // and table indexes past 15 give zeros.
+        vload(1, vb);
+        e(umov_wb0(S0, 1));
+        e(ubfxw(S0, S0, 3, 4));
+        e(dup_w(0, 2, S0));
+        address(S1, kAscending15);
+        e(ldrq_at(3, S1, 0));
+        e(xo == 1036 ? subv(0, 3, 3, 2) : addv(0, 3, 3, 2));
+        vload(4, va);
+        e(tbl1(0, 4, 3));
+        vstore(vd, 0);
+        return true;
+      }
+      case 452:    // vsl: the whole of a by 0-7 bits, as b's last byte says
+      case 708: {  // vsr
+        // A guest vector read big-endian is the same 128-bit number as its
+        // host copy read little-endian: shift each doubleword, and carry
+        // between them with the other doubleword shifted by 64 - n.
+        vload(0, va), vload(1, vb);
+        e(umov_wb0(S0, 1));
+        e(andw_i(S0, S0, mask32(7)));
+        e(eorv(4, 4, 4));
+        if (xo == 452) {
+          e(subw_i(S1, S0, 64));
+          e(extv(4, 4, 0, 8));  // a << 64
+        } else {
+          e(movzw(S1, 64));
+          e(subw(S1, S1, S0));
+          e(negw(S0, S0));
+          e(extv(4, 0, 4, 8));  // a >> 64
+        }
+        e(dup_w(3, 2, S0));
+        e(dup_w(3, 3, S1));
+        e(ushlv(3, 0, 0, 2));
+        e(ushlv(3, 4, 4, 3));
+        e(orrv(0, 0, 4));
         vstore(vd, 0);
         return true;
       }
@@ -815,12 +1631,31 @@ class Translator : Emitter {
         vstore(vd, 0);
         return true;
       }
+      // Saturating packs: vpkuhus, vpkuwus, vpkshus, vpkswus, vpkshss, vpkswss.
+      // Placed as the modulo packs below; SAT when a result, widened back,
+      // isn't its source (comparing with the wrapped result would miss
+      // -256 packed to an unsigned byte, which wraps to the same 0).
+      case 142: case 206: case 270: case 334: case 398: case 462: {
+        const u32 size = (xo >> 6) & 1, kind = (xo >> 7) - 1;
+        const bool signed_result = kind == 2;
+        const int a = vsrc(va), b = vsrc(vb);
+        e(qxtnv(kind == 0 ? 1 : kind == 1 ? 0 : 2, size, false, 2, b));
+        e(qxtnv(kind == 0 ? 1 : kind == 1 ? 0 : 2, size, true, 2, a));
+        e(xtlv(signed_result, size, false, 3, 2));
+        e(xtlv(signed_result, size, true, 4, 2));
+        e(eorv(3, 3, b));
+        e(eorv(4, 4, a));
+        vstore(vd, 2);
+        e(orrv(3, 3, 4));
+        saturated_if_any(3);
+        return true;
+      }
       case 14:    // vpkuhum
       case 78: {  // vpkuwum: a's elements narrowed then b's, guest order; b's low in host order
         const u32 size = xo == 14 ? 0 : 1;
-        vload(0, va), vload(1, vb);
-        e(xtnv(size, false, 2, 1));
-        e(xtnv(size, true, 2, 0));
+        const int a = vsrc(va), b = vsrc(vb);
+        e(xtnv(size, false, 2, b));
+        e(xtnv(size, true, 2, a));
         vstore(vd, 2);
         return true;
       }
@@ -901,18 +1736,63 @@ class Translator : Emitter {
       case 359: {  // lvx, lvxl: sixteen bytes from the aligned address, reversed
         and_imm(T0, ea_x(ra, rb), ~15u);
         e(ldrq_idx(0, MEM, T0));
-        e(rev64v(0, 0));
-        e(extv(0, 0, 0, 8));
-        vstore(vd, 0);
+        const int m = rev_mask(), d = vdst(vd);
+        e(tbl1(d, 0, m));
+        vput(vd, d);
         return true;
       }
       case 231:
       case 487: {  // stvx, stvxl
         and_imm(T0, ea_x(ra, rb), ~15u);
-        vload(0, vd);
-        e(rev64v(0, 0));
-        e(extv(0, 0, 0, 8));
+        e(tbl1(0, vsrc(vd), rev_mask()));
         e(strq_idx(0, MEM, T0));
+        return true;
+      }
+      case 7:     // lvebx: the one element the address picks, from that address; the rest kept
+      case 39:    // lvehx
+      case 71: {  // lvewx
+        const u32 x = (insn >> 1) & 0x3FF, size = x == 7 ? 1 : x == 39 ? 2 : 4;
+        const int ea = ea_x(ra, rb);
+        clean(kVr, vd);
+        and_imm(S0, ea, 16 - size);  // the host offset, as for the stores below
+        e(eorw_i(S0, S0, mask32(16 - size)));
+        add_imm(S0, S0, vr_at(vd));
+        and_imm(T0, ea, ~(size - 1));
+        if (size == 4) {
+          load32(S1, T0);
+          e(strw_idx(S1, ST, S0));
+        } else if (size == 2) {
+          load16(S1, T0);
+          e(strh_idx(S1, ST, S0));
+        } else {
+          load8(S1, T0);
+          e(strb_idx(S1, ST, S0));
+        }
+        forget(kVr, vd);
+        return true;
+      }
+      case 135:    // stvebx: the one element the address picks, to that address
+      case 167:    // stvehx (aligned to its size)
+      case 199: {  // stvewx
+        const u32 x = (insn >> 1) & 0x3FF, size = x == 135 ? 1 : x == 167 ? 2 : 4;
+        const int ea = ea_x(ra, rb);
+        clean(kVr, vd);
+        // The element at guest offset k within the vector starts at host
+        // offset 16 - size - k: k's bits flipped, as k is aligned.
+        and_imm(S0, ea, 16 - size);
+        e(eorw_i(S0, S0, mask32(16 - size)));
+        add_imm(S0, S0, vr_at(vd));
+        and_imm(T0, ea, ~(size - 1));
+        if (size == 4) {
+          e(ldrw_idx(S1, ST, S0));
+          store32(S1, T0);
+        } else if (size == 2) {
+          e(ldrh_idx(S1, ST, S0));
+          store16(S1, T0);
+        } else {
+          e(ldrb_idx(S1, ST, S0));
+          store8(S1, T0);
+        }
         return true;
       }
       case 6:     // lvsl: guest byte i is sh + i
@@ -976,29 +1856,75 @@ class Translator : Emitter {
     return T0;
   }
 
-  // ---- floating point: the registers stay in the PPCState ----
-  void FR(int n, int into) { e(ldrd_at(into, ST, fpr_at((u32)n))); }
-  void FW(int n, int from) { e(strd_at(from, ST, fpr_at((u32)n))); }
+  // ---- floating point: the registers stay in the PPCState (and the cache) ----
+  void FR(int n, int into) {
+    if (const int h = cached(kFpr, (u32)n); h >= 0) {
+      e(orrv(into, h, h));
+      return;
+    }
+    e(ldrd_at(into, ST, fpr_at((u32)n)));
+    e(orrv(cache(kFpr, (u32)n), into, into));
+  }
+  void FW(int n, int from) {
+    const int h = cache(kFpr, (u32)n);
+    e(orrv(h, from, from));
+    dirty(h);
+  }
+  // FPR n's bits into general register x: from the cache, else the PPCState.
+  void fpr_bits(int x, int n) {
+    if (const int h = cached(kFpr, (u32)n); h >= 0) {
+      e(fmov_xd(x, h));
+    } else {
+      e(ldrx_at(x, ST, fpr_at((u32)n)));
+    }
+  }
+  // FPR n set to the bits in general register x.
+  void fpr_set_bits(int n, int x) {
+    const int h = cache(kFpr, (u32)n);
+    e(fmov_dx(h, x));
+    dirty(h);
+  }
   void round_single(int d) {
     e(fcvt_sd(d, d));
     e(fcvt_ds(d, d));
   }
   // lfs: the single at guest address `ea` into FPR `rd`, widened. Infinities
-  // and NaNs are moved bit by bit, which a host conversion wouldn't do.
+  // and NaNs are moved bit by bit, which a host conversion wouldn't do (it
+  // would quiet a signalling NaN). They used to go to the interpreter, which
+  // iMovie HD's export did two and a half million times a minute.
   void load_single(int rd, int ea) {
     load32(T1, ea);
+    // Its slot taken before the paths part, so neither stores another
+    // register to make room that the other doesn't.
+    const int h = cache_off() ? -1 : cache(kFpr, (u32)rd);
     e(andw_i(T2, T1, mask32(0x7F800000u)));
     imm(T3, 0x7F800000u);
     e(cmpw(T2, T3));
-    rarely(forward(bcond(EQ, 0), 19));
+    const Fix special = forward(bcond(EQ, 0), 19);
     e(fmov_sw(0, T1));
     e(fcvt_ds(0, 0));
     FW(rd, 0);
+    const Fix done = forward(b(0), 26);
+    bind(special);
+    // The sign to bit 63, the fraction to bits 29-51, the exponent all ones.
+    e(andw_i(S0, T1, mask32(0x007FFFFFu)));
+    e(lslx_i(S0, S0, 29));
+    e(lsrw_i(S1, T1, 31));
+    e(lslx_i(S1, S1, 63));
+    e(orrx(S0, S0, S1));
+    e(movzx(S1, 0x7FF0, 3));
+    e(orrx(S0, S0, S1));
+    if (h >= 0) {
+      e(fmov_dx(h, S0));  // where the usual path left it
+    } else {
+      e(strx_at(S0, ST, fpr_at((u32)rd)));
+    }
+    bind(done);
   }
   // stfs: FPR `rs` to the guest address `ea` as a single, by moving bits
   // (not rounding): exact whenever the value is a single already.
   void store_single(int rs, int ea) {
-    e(ldrx_at(S0, ST, fpr_at((u32)rs)));
+    fpr_bits(S0, rs);
     e(ubfxx(S1, S0, 52, 11));
     e(cmpw_i(S1, 896));
     const Fix normal = forward(bcond(HI, 0), 19);
@@ -1015,10 +1941,10 @@ class Translator : Emitter {
   void load_double(int rd, int ea) {
     e(ldrx_idx(S0, MEM, ea));
     e(revx(S0, S0));
-    e(strx_at(S0, ST, fpr_at((u32)rd)));
+    fpr_set_bits(rd, S0);
   }
   void store_double(int rs, int ea) {
-    e(ldrx_at(S0, ST, fpr_at((u32)rs)));
+    fpr_bits(S0, rs);
     e(revx(S0, S0));
     e(strx_idx(S0, MEM, ea));
   }
@@ -1640,8 +2566,10 @@ bool Translator::op31(u32 insn) {
     case 822:
       return false;
     case 982: {  // icbi: the guest has changed code at this address
+      settle();
       e(movw(S1, ea_x(ra, rb)));
       call(g.t_icbi);
+      forget_all();
       imm(S0, pc_ + 4);
       jump(g.t_lookup);
       return true;
@@ -1671,9 +2599,33 @@ bool Translator::op31(u32 insn) {
     case 727:  // stfdx
       store_double(rs, ea_x(ra, rb));
       return false;
+    // The update forms (ra = 0 is invalid for them: left to the interpreter).
+    // The DSP code in QuickTime's audio converters walks arrays with these.
+    case 567:  // lfsux
+      if (!ra) { fallback(false); return false; }
+      load_single(rd, ea_x(ra, rb, true));
+      W(ra, T0);
+      rejoin();
+      return false;
+    case 631:  // lfdux
+      if (!ra) { fallback(false); return false; }
+      load_double(rd, ea_x(ra, rb, true));
+      W(ra, T0);
+      return false;
+    case 695:  // stfsux
+      if (!ra) { fallback(false); return false; }
+      store_single(rs, ea_x(ra, rb, true));
+      W(ra, T0);
+      rejoin();
+      return false;
+    case 759:  // stfdux
+      if (!ra) { fallback(false); return false; }
+      store_double(rs, ea_x(ra, rb, true));
+      W(ra, T0);
+      return false;
     case 983: {  // stfiwx
       const int ea = ea_x(ra, rb);
-      e(ldrx_at(S0, ST, fpr_at((u32)rs)));
+      fpr_bits(S0, rs);
       store32(S0, ea);
       return false;
     }
@@ -1838,7 +2790,7 @@ bool Translator::op63(u32 insn) {  // double precision arithmetic, and the rest
       e(cselw(S0, S1, S0, VS));
       e(movzx(S1, 0xFFF8, 3));
       e(orrx(S0, S1, S0));
-      e(strx_at(S0, ST, fpr_at((u32)fd)));
+      fpr_set_bits(fd, S0);
       return false;
     case 40: FR(fb, 0); e(fnegd(0, 0)); FW(fd, 0); return false;                    // fneg
     case 72: FR(fb, 0); FW(fd, 0); return false;                                    // fmr
@@ -1848,7 +2800,7 @@ bool Translator::op63(u32 insn) {  // double precision arithmetic, and the rest
       load_state(S0, OFF(fpscr));
       e(movzx(S1, 0xFFF8, 3));
       e(orrx(S0, S1, S0));
-      e(strx_at(S0, ST, fpr_at((u32)fd)));
+      fpr_set_bits(fd, S0);
       return false;
     case 711: {  // mtfsf
       const u32 fm = (insn >> 17) & 0xFF;
@@ -1857,6 +2809,7 @@ bool Translator::op63(u32 insn) {  // double precision arithmetic, and the rest
         if (fm & (1u << i)) mask |= 0xFu << (4 * i);
       }
       if (!mask) return false;
+      clean(kFpr, (u32)fb);
       load_state(S0, OFF(fpscr));
       e(ldrw_at(T0, ST, fpr_at((u32)fb)));
       e(eorw(T1, S0, T0));
@@ -1888,6 +2841,36 @@ void point_site(u32 index, u32 to) {  // with the lock held and writing allowed
   sys_icache_invalidate(at, 4);
 }
 
+// COCAINE_JIT_DUMP=1c00a000-1c00b000: for working on the translator, each
+// block starting in that guest range is written to
+// $TMPDIR/cocaine-jit-<pid>.txt: per guest instruction, its address, the
+// instruction, then the ARM64 words made for it (the block's cold code last).
+void dump_block(const u8* mem, const Block& block) {
+  static u32 lo = 0, hi = 0;
+  static FILE* out = nullptr;
+  static bool read = false;
+  if (!read) {
+    read = true;
+    if (const char* spec = getenv("COCAINE_JIT_DUMP")) {
+      if (std::sscanf(spec, "%x-%x", &lo, &hi) == 2) {
+        const char* tmp = getenv("TMPDIR");
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/cocaine-jit-%d.txt", tmp ? tmp : "/tmp", getpid());
+        out = std::fopen(path, "w");
+      }
+    }
+  }
+  if (!out || block.pc < lo || block.pc >= hi) return;
+  std::fprintf(out, "block %08x (%u instructions)\n", block.pc, block.count);
+  for (size_t i = 0; i < block.at.size(); i++) {
+    const u32 from = block.at[i], to = i + 1 < block.at.size() ? block.at[i + 1] : block.code_end;
+    std::fprintf(out, "  %08x %08x:", block.pc + 4 * (u32)i, __builtin_bswap32(*(const u32*)(mem + block.pc + 4 * i)));
+    for (u32 o = from; o < to; o += 4) std::fprintf(out, " %08x", *(const u32*)(g.base + o));
+    std::fprintf(out, "\n");
+  }
+  std::fflush(out);
+}
+
 // The block for a guest address, translating it if need be. With the lock held.
 Block* block_for(const u8* mem, u32 pc) {
   if (!start()) return nullptr;
@@ -1903,6 +2886,18 @@ Block* block_for(const u8* mem, u32 pc) {
     Writing w;
     Translator t(mem, pc);
     fits = t.run(block);
+    LoopPlan plan;
+    static const bool loops = [] {  // COCAINE_JIT_LOOPS=0: no second translation of loops
+      const char* v = getenv("COCAINE_JIT_LOOPS");
+      return !(v && *v == '0');
+    }();
+    if (fits && loops && t.loop_plan(plan)) {
+      g.sites.resize(sites_before);
+      block = Block{};
+      Translator again(mem, pc);
+      again.use_plan(plan);
+      fits = again.run(block);
+    }
     if (fits) sys_icache_invalidate(g.base + block.code, block.code_end - block.code);
   }
   if (!fits) {
@@ -1915,6 +2910,7 @@ Block* block_for(const u8* mem, u32 pc) {
   g.by_code[block.code] = index;
   const u32 last = pc + 4 * block.count - 1;
   for (u32 page = pc >> 12; page <= last >> 12; page++) g.by_page[page].push_back(index);
+  dump_block(mem, block);
   return &block;
 }
 
@@ -2011,6 +3007,41 @@ bool ppc_jit_fault(const void* context, PPCState& s) {
         if (kMap[r] >= 0) s.gpr[r] = (u32)ss.__x[kMap[r]];
       }
       s.cr = (u32)ss.__x[CRREG];
+      // And the floating-point and vector ones only the cache had.
+      const DirtyNote* note = nullptr;
+      for (const DirtyNote& d : block.notes) {
+        if (d.offset > offset) break;
+        note = &d;
+      }
+      if (note) {
+        const auto& ns = uc->uc_mcontext->__ns;
+        for (int i = 0; i < kCacheSize; i++) {
+          const u8 k = note->slot[i] >> 5, n = note->slot[i] & 31;
+          if (k == 1) std::memcpy(&s.fpr[n].u, &ns.__v[kCacheBase + i], 8);
+          if (k == 2) std::memcpy(&s.vr[n], &ns.__v[kCacheBase + i], 16);
+        }
+        if (note->sat && ns.__v[5] != 0) s.vscr |= 1;
+      }
+      found = true;
+    }
+  }
+  g.mu.unlock();
+  return found;
+}
+
+bool ppc_jit_guest_pc(u64 host_pc, u32& guest_pc) {
+  const u8* at = (const u8*)host_pc;
+  if (!g.base || at < g.base || at >= g.base + kRegionSize) return false;
+  if (!g.mu.try_lock()) return false;  // translating: this sample is skipped
+  bool found = false;
+  const u32 offset = (u32)(at - g.base);
+  auto it = g.by_code.upper_bound(offset);
+  if (it != g.by_code.begin()) {
+    const Block& block = g.blocks[(--it)->second];
+    if (offset < block.code_end) {
+      u32 n = 0;
+      while (n + 1 < block.at.size() && block.at[n + 1] <= offset) n++;
+      guest_pc = block.pc + 4 * n;
       found = true;
     }
   }
@@ -2030,6 +3061,18 @@ void ppc_jit_fork_lock(bool take) {
   // been switched out by the kernel while it was translating. Say again
   // which it is.
   pthread_jit_write_protect_np(1);
+}
+
+void ppc_jit_slow_report(FILE* out) {
+  std::vector<std::pair<u32, u32>> busiest;
+  for (u32 k = 0; k < kSlowKeys; k++) {
+    if (const u32 n = g_slow[k].load(std::memory_order_relaxed)) busiest.push_back({n, k});
+  }
+  std::sort(busiest.rbegin(), busiest.rend());
+  std::fprintf(out, "cocaine: instructions handed to the interpreter most often (opcode.extended count):");
+  for (size_t i = 0; i < busiest.size() && i < 16; i++)
+    std::fprintf(out, " %u.%u %u", busiest[i].second >> 11, busiest[i].second & 0x7FF, busiest[i].first);
+  std::fprintf(out, "\n");
 }
 
 void ppc_jit_report() {
@@ -2061,7 +3104,14 @@ PPCStop ppc_run(PPCState& s, u64 max_insns) {
   if (!enabled() || ppc_debugging(s)) return ppc_interp(s, max_insns);
 
   ppc_apply_rounding(s.fpscr);
-  pthread_jit_write_protect_np(1);  // see ppc_jit_fork_lock; it costs nothing to be sure
+  // Translated code may run, not be written: once a thread (Writing puts it
+  // back, ppc_jit_fork_lock sees to a forked child). Every time cost about
+  // 2.5% of a busy thread, which comes back here at each system call.
+  static thread_local bool runnable = false;
+  if (!runnable) {
+    pthread_jit_write_protect_np(1);
+    runnable = true;
+  }
   s64 budget = (s64)max_insns;
   auto done = [&](PPCStopKind kind, u32 insn) {
     s.icount += max_insns - (u64)(budget > 0 ? budget : 0);
@@ -2085,7 +3135,7 @@ PPCStop ppc_run(PPCState& s, u64 max_insns) {
       ppc_apply_rounding(s.fpscr);
       continue;
     }
-    const Ret r = ((Enter)(g.base + g.t_enter))(&s, s.mem, code, budget, g.table, g.base);
+    const Ret r = ((Enter)(g.base + g.t_enter))(&s, s.mem, code, budget, g.table);
     budget = r.left;
     if (__builtin_expect(g_stats.on, 0)) __atomic_add_fetch(&g_stats.reasons[r.reason], 1, __ATOMIC_RELAXED);
     switch ((Reason)r.reason) {

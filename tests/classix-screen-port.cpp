@@ -102,6 +102,10 @@ int main()
 	auto* other = static_cast<Common::Allocator&>(allocator)
 		.Allocate<InterfaceLib::UGrafPort>("second screen test port");
 	ports.InitializeScreenGrayGrafPort(*other);
+	other->gray.portBits.baseAddr = 0x1234;
+	other->gray.portBits.rowBytes = 4;
+	other->gray.portBits.bounds.right = 16;
+	other->gray.portBits.bounds.bottom = 4;
 	CGContextRef otherContext = ports.ContextOfGrafPort(*other);
 	if (otherContext == grayContext ||
 		ports.SurfaceOfGrafPort(*other) != ports.SurfaceOfGrafPort(screen) ||
@@ -165,6 +169,9 @@ int main()
 	    CGContextGetClipBoundingBox(grayContext).size.height != 10 ||
 	    CGBitmapContextGetData(screenContext) != CGBitmapContextGetData(otherContext) ||
 	    gray->gray.portBits.bounds.right.Get() != 12 || gray->gray.portBits.bounds.bottom.Get() != 10 ||
+	    other->gray.portBits.baseAddr.Get() != 0x1234 ||
+	    other->gray.portBits.rowBytes.Get() != 4 ||
+	    other->gray.portBits.bounds.right.Get() != 16 || other->gray.portBits.bounds.bottom.Get() != 4 ||
 	    &ports.GetCurrentPort() != gray ||
 	    resized[(6 - 1 - 2) * resizedStride + 3 * 4 + 2] != 0)
 		return 16;

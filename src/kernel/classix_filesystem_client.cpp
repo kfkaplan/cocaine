@@ -139,6 +139,12 @@ int16_t ClassixFilesystemClient::open_descriptor(int descriptor, bool resource, 
                                  descriptor);
 }
 
+int16_t ClassixFilesystemClient::quicktime_request(const std::vector<uint8_t>& input,
+                                                    std::vector<uint8_t>& output,
+                                                    int descriptor) {
+  return request_with_descriptor('x', input, output, descriptor);
+}
+
 int16_t ClassixFilesystemClient::finder_info(int descriptor, std::vector<uint8_t>& output) {
   return request_with_descriptor('I', {}, output, descriptor);
 }
@@ -350,6 +356,12 @@ std::shared_ptr<ClassixFilesystemClient> filesystem_client() {
                                                                   configured_sysroot);
   return configured_client;
 }
+}
+
+std::shared_ptr<ClassixFilesystemClient> classix_quicktime_client() {
+  std::lock_guard<std::mutex> lock(configuration_mutex);
+  if (configured_launcher.empty()) return nullptr;
+  return std::make_shared<ClassixFilesystemClient>(configured_launcher, configured_sysroot);
 }
 
 int16_t classix_remote_finder_info(int descriptor, std::vector<uint8_t>& info,

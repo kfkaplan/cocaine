@@ -43,6 +43,7 @@ struct PPCState {
   u32 watch_return = 0;  // for COCAINE_CALLS: where the watched call in progress returns to
   u32 watch_first = 0;   // ... and its first argument, often where its answer is to go
   u32 jit_arg = 0;       // a word passed out of translated code along with pc
+  const u64* jit_table = nullptr;  // the translator's table of blocks, for its branches through a register
 };
 
 // A host call: an instruction word no real program contains (primary opcode
@@ -86,3 +87,16 @@ extern u32 g_ppc_watch;
 // don't implement.
 bool altivec_exec(PPCState& s, u32 insn);    // primary opcode 4
 bool altivec_memory(PPCState& s, u32 insn);  // the vector loads and stores under opcode 31
+
+// vlogefp and vexptefp are estimates (the architecture promises 1/32), done
+// as polynomials the translator evaluates the same way, so translated and
+// interpreted results agree bit for bit; within 1.5 ulp of log2 and 1 ulp of
+// exp2. Coefficients of f^0 first, as float bits.
+// log2(x) = e + f * P(f), with x = 2^e * (1 + f) and 1 + f in [sqrt(1/2), sqrt(2)).
+constexpr u32 kVlogCoefficients[10] = {0x3FB8AA3B, 0xBF38AA38, 0x3EF63855, 0xBEB8AD38, 0x3E93BD29,
+                                       0xBE755BD5, 0x3E51C634, 0xBE43FB51, 0x3E3D31D0, 0xBDDC27DB};
+// 2^x = Q(f) * 2^n, with n = x rounded to nearest and f = x - n.
+constexpr u32 kVexpCoefficients[7] = {0x3F800000, 0x3F317218, 0x3E75FDF0, 0x3D635766,
+                                      0x3C1D950E, 0x3AAFA460, 0x39222000};
+float vlogefp_estimate(float x);
+float vexptefp_estimate(float x);

@@ -784,6 +784,13 @@ int16_t pb_answer(Globals*, State*, uint32_t) { return code; }
 int16_t pb_no_err(Globals*, State*, uint32_t) { return 0; }
 }  // namespace
 
+int16_t classix_open_spec_data_fork(InterfaceLib::Globals* globals, uint32_t spec,
+                                    uint8_t permission, uint32_t reference_out) {
+  Item item;
+  if (const int16_t error = item_from_spec(globals, spec, item)) return error;
+  return open_item(globals, item, permission, reference_out, false);
+}
+
 CLASSIX_PB(OpenDF, pb_open_df, 28)
 CLASSIX_PB(HOpenDF, pb_hopen_df, 52)
 CLASSIX_PB(HOpen, pb_hopen_df, 52)

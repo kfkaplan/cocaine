@@ -121,6 +121,7 @@ SysRet Process::sys_fork(Thread& t) {
     }
     forget_pending_signals();  // they were the parent's
     panel_fork_child();        // as was any wait for the file picker
+    aio_fork_child();          // and its asynchronous I/O
     // Nor does a child get its parent's Mach ports, beyond the bootstrap
     // port: the host kernel gave this process a fresh, empty set. Its
     // semaphores and message queues are gone, and the C library, which knows

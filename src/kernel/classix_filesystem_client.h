@@ -29,6 +29,9 @@ class ClassixFilesystemClient {
   int16_t write_resource(int descriptor, const std::vector<uint8_t>& bytes);
   int16_t read_descriptor(int descriptor, uint64_t position, uint32_t length,
                           std::vector<uint8_t>& output);
+  // QuickTime objects belong to this persistent Leopard process.
+  int16_t quicktime_request(const std::vector<uint8_t>& input,
+                            std::vector<uint8_t>& output, int descriptor = -1);
 
  private:
   int16_t request_with_descriptor(uint8_t operation, const std::vector<uint8_t>& input,
@@ -55,6 +58,7 @@ struct ClassixCatalogInfo {
 };
 
 extern "C" void classix_configure_filesystem(const char* launcher, const char* sysroot);
+std::shared_ptr<ClassixFilesystemClient> classix_quicktime_client();
 std::shared_ptr<ClassixRemoteFork> classix_open_remote_fork(
     int descriptor, bool resource, uint8_t permission, int16_t& error);
 int16_t classix_remote_finder_info(int descriptor, std::vector<uint8_t>& info,

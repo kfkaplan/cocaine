@@ -98,6 +98,48 @@ __attribute__((noinline)) float negate_result(float r) {
   return r;
 }
 
+float from_bits(u32 u) {
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+template <size_t N>
+float horner(const u32 (&c)[N], float x) {
+  float p = from_bits(c[N - 1]);
+  for (size_t i = N - 1; i-- > 0;) p = std::fma(p, x, from_bits(c[i]));
+  return p;
+}
+}  // namespace
+
+// The steps here are the translator's, in the same order (see ppc.h).
+float vlogefp_estimate(float x) {
+  u32 bits;
+  memcpy(&bits, &x, 4);
+  if (x != x) return from_bits(bits | 0x00400000u);
+  if (x == 0) return -INFINITY;
+  if (x < 0) return from_bits(0x7FC00000u);
+  if (x == INFINITY) return x;
+  if (bits < 0x00800000u) return vlogefp_estimate(x * 8388608.0f) - 23.0f;  // a denormal, scaled by 2^23
+  const u32 u = bits + (0x3F800000u - 0x3F3504F3u);
+  const float e = (float)((s32)(u >> 23) - 127);
+  const float f = from_bits((u & 0x7FFFFFu) + 0x3F3504F3u) - 1.0f;
+  return std::fma(f, horner(kVlogCoefficients, f), e);
+}
+
+float vexptefp_estimate(float x) {
+  if (x != x) {
+    u32 bits;
+    memcpy(&bits, &x, 4);
+    return from_bits(bits | 0x00400000u);
+  }
+  const float xc = std::fmin(std::fmax(x, -160.0f), 130.0f);  // beyond these 2^x is 0 or infinite anyway
+  const float n = rintf(xc);
+  const s32 k = (s32)n, k1 = k >> 1, k2 = k - k1;  // 2^k in two parts, each a normal float
+  return horner(kVexpCoefficients, xc - n) * from_bits((u32)(k1 + 127) << 23) * from_bits((u32)(k2 + 127) << 23);
+}
+
+namespace {
+
 // Vector floating point ignores the FPSCR rounding mode.
 struct NearestRounding {
   int saved;
@@ -409,8 +451,8 @@ bool altivec_exec(PPCState& s, u32 insn) {
     case 1098: EACH_W r.f[i] = fmin_ppc(a.f[i], b.f[i]); break;                     // vminfp
     case 266: { const NearestRounding n; EACH_W r.f[i] = 1.0f / b.f[i]; break; }               // vrefp
     case 330: { const NearestRounding n; EACH_W r.f[i] = 1.0f / std::sqrt(b.f[i]); break; }    // vrsqrtefp
-    case 394: { const NearestRounding n; EACH_W r.f[i] = exp2f(b.f[i]); break; }               // vexptefp
-    case 458: { const NearestRounding n; EACH_W r.f[i] = log2f(b.f[i]); break; }               // vlogefp
+    case 394: { const NearestRounding n; EACH_W r.f[i] = vexptefp_estimate(b.f[i]); break; }  // vexptefp
+    case 458: { const NearestRounding n; EACH_W r.f[i] = vlogefp_estimate(b.f[i]); break; }   // vlogefp
     case 522: { const NearestRounding n; EACH_W r.f[i] = rintf(b.f[i]); break; }    // vrfin
     case 586: EACH_W r.f[i] = truncf(b.f[i]); break;                                // vrfiz
     case 650: EACH_W r.f[i] = ceilf(b.f[i]); break;                                 // vrfip

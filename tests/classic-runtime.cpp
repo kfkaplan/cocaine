@@ -6,7 +6,7 @@ int main() {
   if (monochrome_bitmap_test() != 0 || dialog_backend_test() != 0 ||
       port_size_test() != 0 || pixel_pattern_test() != 0 ||
       new_control_test() != 0 || new_window_test() != 0) return 1;
-  if (dialog_residency_hints_test() != 0) return 1;
+  if (dialog_residency_hints_test() != 0 || new_dialog_test() != 0) return 1;
   if (alert_trace_test() != 0) return 1;
   if (grow_zone_test() != 0) return 1;
   if (resource_disk_size_test() != 0) return 1;
@@ -136,7 +136,7 @@ int main() {
   w16(callback_memory, 0x5604, 2);
   w16(callback_memory, 0x5606, 4);
   std::array<uint32_t, 16> frame{};
-  const Classic68kWDefCanvas canvas{0, -1, 4, 3, 4, frame, 0x5700, 0};
+  const Classic68kWDefCanvas canvas{0, -1, 4, 3, 4, frame, 0x5700};
   if (!run_classic68k_wdef_draw(0x3780, 0x8000, callback_bridge, 0, 0x5500,
                                 canvas, callback_error) ||
       frame != std::array<uint32_t, 16>{0,0xff000000,0,0xff000000,

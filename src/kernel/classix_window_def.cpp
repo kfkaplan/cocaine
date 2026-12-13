@@ -7,35 +7,21 @@
 
 #include <IOSurface/IOSurface.h>
 
-#include "InterfaceLib.h"
 #include "kernel/classix_sound.h"
+#include "kernel/classix_window_record.h"
+#include "kernel/classix_toolbox_internal.h"
 
 namespace {
 using namespace InterfaceLib;
 
-struct __attribute__((packed)) HitWindowRecord {
-  UGrafPort port;
-  // Classix's packed port is one byte shorter than the Classic ABI.
-  uint8_t port_padding[108 - sizeof(UGrafPort)];
-  Common::SInt16 kind;
-  uint8_t visible, hilited, go_away, spare;
-  Common::UInt32 structure, content, update, definition;
-};
-static_assert(offsetof(HitWindowRecord, structure) == 114);
-static_assert(offsetof(HitWindowRecord, content) == 118);
-
 struct HitWorkspace {
-  HitWindowRecord window;
+  ClassixWindowRecord window;
   struct Region {
     Common::UInt32 handle;
     MacRegion header;
     uint8_t extra[1014];
   };
   Region structure, content, scratch;
-  uint8_t manager_port[108];
-  Common::UInt32 aux_handle, color_table_handle;
-  Common::UInt32 aux_record[3];
-  uint8_t color_table[8];
   alignas(4) uint8_t stack[8192];
 };
 
@@ -54,6 +40,8 @@ bool with_window_shape(Globals* globals, uint32_t window, const InterfaceLib::Po
   if ((resource->attributes & 1) || resource->end() - resource->begin() < 2)
     return fail("compressed or truncated WDEF resource");
   auto* port = globals->allocator.ToPointer<UGrafPort>(window);
+  if (!globals->allocator.IsGuestMemoryAccessible(window, sizeof(ClassixWindowRecord)))
+    return fail("inaccessible WDEF WindowRecord");
   if (!port->IsColor()) return fail("not a color window");
   const auto& rect = port->color.portRect;
   const int width = rect.right.Get() - rect.left.Get();
@@ -70,13 +58,16 @@ bool with_window_shape(Globals* globals, uint32_t window, const InterfaceLib::Po
   std::memset(storage, 0, sizeof(HitWorkspace));
   auto* workspace = new (storage) HitWorkspace{};
   auto& record = workspace->window;
+  std::memcpy(&record, port, sizeof(record));
   record.port.color.portVersion = port->color.portVersion.Get();
+  record.port.color.rgbFgColor = port->color.rgbFgColor;
+  record.port.color.rgbBgColor = port->color.rgbBgColor;
   record.port.color.portRect.right = width;
   record.port.color.portRect.bottom = height;
-  record.kind = 8;  // userKind
+  record.windowKind = 8;  // userKind
   record.visible = 1;
   record.hilited = definition.hilited;
-  record.go_away = definition.goAway;
+  record.goAwayFlag = definition.goAway;
   const auto init_region = [&](HitWorkspace::Region& region) {
     region.header.rgnSize = sizeof(MacRegion);
     region.header.rgnBBox.top = origin.v;
@@ -91,16 +82,29 @@ bool with_window_shape(Globals* globals, uint32_t window, const InterfaceLib::Po
   const std::array regions{init_region(workspace->structure),
                            init_region(workspace->content),
                            init_region(workspace->scratch)};
-  record.structure = regions[0].handle;
-  record.content = regions[1].handle;
-  record.definition = definition.resource;
+  record.strucRgn = regions[0].handle;
+  record.contRgn = regions[1].handle;
+  record.windowDefProc = definition.resource;
   const uint32_t base = globals->allocator.ToIntPtr(storage);
   const uint32_t stack_top = base + offsetof(HitWorkspace, stack) + sizeof(workspace->stack);
   Classix68kMemoryBridge bridge(globals);
+  bridge.memory().get_aux_window = [globals, base, window](
+      uint32_t requested, uint32_t& handle, bool& found) {
+    found = classix_get_aux_window(globals, requested == base ? window : requested, handle);
+    return true;
+  };
   const uint32_t procedure = globals->allocator.ToIntPtr(resource->begin());
-  if (!run_classic68k_wdef_shape(procedure, stack_top, bridge.memory(), proc_id & 15,
-                                base, origin.h.Get(), origin.v.Get(), regions, error)) return false;
-  return body(*workspace, procedure, stack_top, bridge.memory(), uint16_t(proc_id & 15), base);
+  const bool shaped = run_classic68k_wdef_shape(procedure, stack_top, bridge.memory(), proc_id & 15,
+                                              base, origin.h.Get(), origin.v.Get(), regions, error);
+  const bool ok = shaped &&
+      body(*workspace, procedure, stack_top, bridge.memory(), uint16_t(proc_id & 15), base);
+  // Region/port coordinates are private to the workspace; window-owned data
+  // handles and metadata must survive mutations made by the definition.
+  constexpr size_t metadata = offsetof(ClassixWindowRecord, dataHandle);
+  std::memcpy(reinterpret_cast<uint8_t*>(port) + metadata,
+              reinterpret_cast<const uint8_t*>(&record) + metadata, sizeof(record) - metadata);
+  port->color.pnSize = record.port.color.pnSize;
+  return ok;
 }
 
 IOSurfaceRef make_surface(int width, int height) {
@@ -121,8 +125,38 @@ IOSurfaceRef make_surface(int width, int height) {
 }
 }
 
+void classix_set_window_title(InterfaceLib::Globals* globals, uint32_t window,
+                             const std::string& title) {
+  if (!globals->allocator.IsGuestMemoryAccessible(window, sizeof(ClassixWindowRecord)))
+    throw std::invalid_argument("inaccessible window title record");
+  auto* record = globals->allocator.ToPointer<ClassixWindowRecord>(window);
+  const size_t length = std::min<size_t>(title.size(), 255);
+  PPCVM::MachineState state{};
+  auto& handle = globals->windowTitleHandles[window];
+  if (!handle) {
+    handle = classix_tb::new_handle(globals, &state, length + 1);
+    if (!handle) throw std::bad_alloc();
+  } else if (classix_tb::set_handle_size(globals, &state, handle, length + 1)) {
+    throw std::runtime_error("cannot resize window title handle");
+  }
+  record->titleHandle = handle;
+  const uint32_t data = classix_tb::deref(globals, handle);
+  auto* bytes = globals->allocator.ToPointer<uint8_t>(data);
+  bytes[0] = static_cast<uint8_t>(length);
+  std::memcpy(bytes + 1, title.data(), length);
+}
+
+void classix_dispose_window_title(InterfaceLib::Globals* globals, uint32_t window) {
+  const auto entry = globals->windowTitleHandles.find(window);
+  if (entry == globals->windowTitleHandles.end()) return;
+  PPCVM::MachineState state{};
+  state.r3 = entry->second;
+  if (globals->allocator.GetDetails(state.r3)) InterfaceLib_DisposeHandle(globals, &state);
+  globals->windowTitleHandles.erase(entry);
+}
 void classix_register_window_def(InterfaceLib::Globals* globals, uint32_t window,
                                  uint16_t proc_id, bool go_away, bool hilited) {
+  classix_create_aux_window(globals, window, proc_id);
   globals->windowProcIDs[window] = proc_id;
   if ((proc_id >> 4) == 0) return;
   if (auto* resource = globals->resources().GetRawResource("WDEF", proc_id >> 4))
@@ -177,6 +211,12 @@ void classix_draw_window_def(InterfaceLib::Globals* globals, uint32_t window) {
       error = "WDEF structure does not contain a representable content rectangle";
       return false;
     }
+    const uint32_t managerPort = memory.window_manager_port
+        ? memory.window_manager_port() : 0;
+    if (!managerPort) {
+      error = "cannot obtain the WDEF Window Manager port";
+      return false;
+    }
     frame = bounds;
     surface_owner.reset(make_surface(width, height));
     surface = surface_owner.get();
@@ -187,13 +227,9 @@ void classix_draw_window_def(InterfaceLib::Globals* globals, uint32_t window) {
     const size_t stride = IOSurfaceGetBytesPerRow(surface) / sizeof(uint32_t);
     auto* pixels = static_cast<uint32_t*>(IOSurfaceGetBaseAddress(surface));
     std::fill_n(pixels, stride * height, 0);
-    work.aux_handle = globals->allocator.ToIntPtr(work.aux_record);
-    work.color_table_handle = globals->allocator.ToIntPtr(work.color_table);
-    work.aux_record[2] = globals->allocator.ToIntPtr(&work.color_table_handle);
     const Classic68kWDefCanvas canvas{bounds.left.Get(), bounds.top.Get(),
         bounds.right.Get(), bounds.bottom.Get(), static_cast<uint32_t>(stride),
-        {pixels, stride * height}, globals->allocator.ToIntPtr(work.manager_port),
-        globals->allocator.ToIntPtr(&work.aux_handle)};
+        {pixels, stride * height}, managerPort};
     bool ok = run_classic68k_wdef_draw(procedure, stack_top, memory, variant, base, canvas, error);
     if (IOSurfaceUnlock(surface, 0, nullptr) != kIOReturnSuccess) {
       error = "cannot unlock the WDEF frame surface";

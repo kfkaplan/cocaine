@@ -124,6 +124,16 @@
       "\t\tbool applicationResourceFile = false;\n\t\tint resourceDescriptor = -1;"
       classix_resource_manager_header_text "${classix_resource_manager_header_text}")
   endif()
+  if(NOT classix_resource_manager_header_text MATCHES "ReleaseResource\\(")
+    classix_replace(
+      "\t\tbool DetachResource(uint32_t handleAddress);"
+      "\t\tbool DetachResource(uint32_t handleAddress);\n\t\tint16_t ReleaseResource(uint32_t handleAddress);"
+      classix_resource_manager_header_text "${classix_resource_manager_header_text}")
+    classix_replace(
+      "\t\tvoid dump();"
+      "\t\tvoid EnsureResourceLoaded(ResourceEntry& entry);\n\t\tvoid dump();"
+      classix_resource_manager_header_text "${classix_resource_manager_header_text}")
+  endif()
   file(WRITE "${classix_resource_manager_header}" "${classix_resource_manager_header_text}")
   set(classix_resource_manager_cpp
     "${classix_SOURCE_DIR}/ClassixCore/OSEnvironment/ResourceManager.cpp")
@@ -955,6 +965,76 @@ ResourceEntry* ResourceManager::GetRawResource(const FourCharCode& type, uint16_
   if(NOT classix_resource_manager_cpp_text MATCHES "AllocateClassicHeap\\(allocationName.str\\(\\), dataLength \\+ 4\\)")
     message(FATAL_ERROR "Could not place Classix resources in the guest heap")
   endif()
+  if(NOT classix_resource_manager_cpp_text MATCHES "ResourceManager::ReleaseResource")
+    classix_replace(
+      "\tResourceEntry* ResourceCatalog::GetRawResource(const FourCharCode& type, uint16_t identifier)"
+      [=[	void ResourceCatalog::EnsureResourceLoaded(ResourceEntry& entry)
+	{
+		if (entry._begin) return;
+		auto* block = allocator.AllocateClassicHeap("Reloaded resource",
+			entry.savedResourceData.size() + sizeof(uint32_t));
+		entry._begin = block;
+		entry._resourceBegin = block + sizeof(uint32_t);
+		entry._end = entry._resourceBegin + entry.savedResourceData.size();
+		std::copy(entry.savedResourceData.begin(), entry.savedResourceData.end(), entry._resourceBegin);
+		entry.handle() = allocator.ToIntPtr(entry._resourceBegin);
+		entry.resourceExposed = false;
+	}
+
+	ResourceEntry* ResourceCatalog::GetRawResource(const FourCharCode& type, uint16_t identifier)]=]
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "\t\t\t\treturn &iter->second;"
+      "\t\t\t\tEnsureResourceLoaded(iter->second);\n\t\t\t\treturn &iter->second;"
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "\t\t\t\treturn iter->second;"
+      "\t\t\t\tEnsureResourceLoaded(*iter->second);\n\t\t\t\treturn iter->second;"
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "\tbool ResourceManager::DetachResource(uint32_t handleAddress)"
+      [=[	int16_t ResourceManager::ReleaseResource(uint32_t handleAddress)
+	{
+		auto* entry = ResourceForHandle(handleAddress);
+		if (!entry) return -192;
+		if (!entry->resourceSaved || entry->resourceChanged || (entry->attributes & 2))
+			return -198;
+		const auto master = allocator.GetDetails(handleAddress);
+		auto data = allocator.GetDetails(entry->begin());
+		if (entry->begin() == entry->_end && entry->begin() == entry->_begin + sizeof(uint32_t))
+			data = master;
+		if (!master || allocator.GetAllocationOffset(handleAddress) != 0 ||
+				(data != master && (!data || allocator.GetAllocationOffset(entry->begin()) != 0)))
+			return -198;
+		// Unmarked in-memory edits are discarded; only committed bytes reload.
+		if (data != master) allocator.Deallocate(entry->begin());
+		allocator.Deallocate(entry->_begin);
+		entry->_begin = nullptr;
+		entry->_resourceBegin = entry->savedResourceData.data();
+		entry->_end = entry->_resourceBegin + entry->savedResourceData.size();
+		entry->resourceExposed = false;
+		return 0;
+	}
+
+	bool ResourceManager::DetachResource(uint32_t handleAddress)]=]
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "if (allocator.ToIntPtr(&entry.handle()) != handleAddress)"
+      "if (!entry._begin || allocator.ToIntPtr(entry._begin) != handleAddress)"
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "if (allocator.ToIntPtr(&item.second.handle()) == handle)"
+      "if (item.second._begin && allocator.ToIntPtr(item.second._begin) == handle)"
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+    classix_replace(
+      "if (!onlyHandle || allocator.ToIntPtr(entry._begin) == onlyHandle) {\n\t\t\t\t\tentry.savedResourceData.assign"
+      "if (entry._begin && (!onlyHandle || allocator.ToIntPtr(entry._begin) == onlyHandle)) {\n\t\t\t\t\tentry.savedResourceData.assign"
+      classix_resource_manager_cpp_text "${classix_resource_manager_cpp_text}")
+  endif()
+  if(NOT classix_resource_manager_cpp_text MATCHES "ResourceManager::ReleaseResource" OR
+     NOT classix_resource_manager_cpp_text MATCHES "EnsureResourceLoaded\\(\\*iter->second\\)")
+    message(FATAL_ERROR "Could not implement Classix resource release/reload")
+  endif()
   file(WRITE "${classix_resource_manager_cpp}" "${classix_resource_manager_cpp_text}")
   set(classix_resources_cpp "${classix_compat_dir}/InterfaceLib/Resources.cpp")
   file(READ ${classix_resources_cpp} classix_resources_text)
@@ -1266,9 +1346,10 @@ void InterfaceLib_LoadResource(InterfaceLib::Globals* globals, MachineState* sta
   endif()
   classix_replace(
     "void InterfaceLib_ReleaseResource(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tthrow PPCVM::NotImplementedException(__func__);\n}"
-    [=[void InterfaceLib_ReleaseResource(InterfaceLib::Globals*, MachineState*)
+    [=[void InterfaceLib_ReleaseResource(InterfaceLib::Globals* globals, MachineState* state)
 {
-	// Resource allocations remain owned by the resource catalog.
+	classixResourceError = globals->resources().ReleaseResource(state->r3);
+	if (classixResourceError == 0) globals->handleStates.erase(state->r3);
 }]=]
     classix_resources_text "${classix_resources_text}")
   classix_replace(

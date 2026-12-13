@@ -228,13 +228,24 @@ struct Classic68kMemory {
   std::function<uint8_t(uint32_t)> read;
   std::function<void(uint32_t, uint8_t)> write;
   std::function<int(uint32_t, bool, bool, uint32_t&)> new_pointer;
+  std::function<int(uint32_t, bool, bool, uint32_t&)> new_handle;
   std::function<int(uint32_t, bool)> pointer_operation;
   std::function<uint32_t(uint32_t)> get_trap_address;
   std::function<uint32_t(uint32_t, uint16_t)> get_resource;
   std::function<int(uint32_t)> detach_resource;
+  std::function<int(uint32_t)> release_resource;
+  std::function<int(uint32_t, uint32_t&)> gestalt;
   std::function<int(uint32_t)> handle_size;
   std::function<uint32_t(uint32_t)> recover_handle;
   std::function<int(uint32_t)> dispose_handle;
+  std::function<uint32_t()> window_manager_port;
+  std::function<uint32_t()> color_window_manager_port;
+  std::function<uint32_t()> main_graphics_device;
+  std::function<bool(uint32_t, uint32_t&, bool&)> get_aux_window;
+  std::function<bool(uint32_t, std::array<uint8_t, 8>&, bool)> pen_pattern;
+  std::function<bool(uint32_t, int16_t, int16_t)> set_pen_size;
+  std::function<bool(uint32_t, std::array<uint8_t, 8>&, bool)> background_pattern;
+  std::function<bool(uint32_t, std::array<uint16_t, 3>&, bool, bool)> port_color;
   std::function<void(uint32_t, uint32_t, uint32_t)> vbl_task_installed;
   std::function<void(uint32_t)> vbl_task_removed;
   std::function<void(uint32_t, uint32_t&, uint32_t&)> vbl_task_context;
@@ -299,6 +310,10 @@ class ClassicFileSystem {
   virtual bool native_standard_file_dialog() const { return false; }
 };
 
+struct ClassicPixelPattern {
+  std::vector<uint8_t> record, map, pixels, table;
+};
+
 class ClassicQuickDraw {
  public:
   virtual ~ClassicQuickDraw() = default;
@@ -312,6 +327,14 @@ class ClassicQuickDraw {
   virtual bool real_color(const std::array<uint16_t, 3>& color, bool& real) = 0;
   virtual bool set_entries(int16_t start, std::span<const uint8_t> entries,
                            std::vector<uint8_t>& color_table) = 0;
+  virtual bool protect_entry(int16_t, bool, std::vector<uint8_t>&) {
+    std::fprintf(stderr, "cocaine: Classic QuickDraw ProtectEntry is unavailable\n");
+    return false;
+  }
+  virtual bool reserve_entry(int16_t, bool, std::vector<uint8_t>&) {
+    std::fprintf(stderr, "cocaine: Classic QuickDraw ReserveEntry is unavailable\n");
+    return false;
+  }
   virtual bool color_table_seed(uint32_t& seed) = 0;
   virtual bool quickdraw_error(int16_t& error) = 0;
   virtual bool rebuild_device_inverse_table(std::span<const uint8_t> color_table) = 0;
@@ -381,6 +404,16 @@ class ClassicQuickDraw {
                             const std::array<uint8_t, 8>& pen_pattern,
                             const std::array<uint8_t, 8>& background_pattern,
                             std::span<uint8_t> screen) = 0;
+  virtual bool make_pixel_pattern(const std::array<uint16_t, 3>*, ClassicPixelPattern&) {
+    std::fprintf(stderr, "cocaine: Classic QuickDraw pixel pattern allocation is unavailable\n");
+    return false;
+  }
+  virtual bool set_pixel_patterns(std::span<const uint8_t> pen,
+                                  std::span<const uint8_t> background) {
+    if (pen.empty() && background.empty()) return true;
+    std::fprintf(stderr, "cocaine: Classic QuickDraw color port patterns are unavailable\n");
+    return false;
+  }
   virtual bool fill_color_region(const ClassicClip&, const ClassicClip&,
                                  std::span<const uint8_t>, int16_t, int16_t, int16_t, bool,
                                  const std::array<uint16_t, 3>&, const std::array<uint16_t, 3>&,
@@ -509,7 +542,7 @@ struct Classic68kWDefCanvas {
   int16_t left, top, right, bottom;
   uint32_t stride;
   std::span<uint32_t> pixels;
-  uint32_t manager_port, aux_window;
+  uint32_t manager_port;
 };
 bool run_classic68k_wdef_draw(uint32_t procedure, uint32_t stack_top,
                              const Classic68kMemory& memory, uint16_t variant,

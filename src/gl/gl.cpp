@@ -31,6 +31,7 @@
 #include <OpenGL/glext.h>
 #include <OpenGL/glu.h>
 
+#include <array>
 #include <cmath>
 #include <cctype>
 #include <ctime>
@@ -39,8 +40,10 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "gl/gli_dispatch.h"
 #include "gl/vertex_copy.h"
 #include "kernel/display_pixels.h"
 #include "kernel/hooks.h"
@@ -158,6 +161,10 @@ struct SharedTextures {
 
 struct Context {
   u32 handle = 0;
+  bool object = false;  // the handle is a context object in guest memory (see context_object)
+  u32 format = 0;       // the guest's pixel format, for CGLGetPixelFormat while it lasts
+  u32 virtual_screen = 0;
+  std::mutex lock;      // CGLLockContext's
   u32 refs = 1;
   CGLContextObj cgl = nullptr;
   GLuint fbo = 0, color = 0, auxiliary = 0, depth = 0;
@@ -166,11 +173,19 @@ struct Context {
   u32 connection = 0, window = 0, surface = 0;
   u32 display = 0;
   u32 private_client_storage = 0;
+  u32 client_storage = 0;
+  u32 pbuffer = 0;  // the guest pbuffer this context draws into (CGLSetPBuffer), or 0
+  u32 pbuffer_face = 0, pbuffer_level = 0, pbuffer_screen = 0;
+  // The pbuffer whose picture the framebuffer holds: kept after CGLClearDrawable,
+  // which Quartz Composer calls before CGLTexImagePBuffer, until another drawable.
+  u32 picture_of = 0;
   u32 surface_color_space = 0, surface_provider = 0;
   u32 surface_rect = 0, window_rect = 0, guest_frame = 0, guest_frame_size = 0;
   float surface_x = 0, surface_y = 0;
   SurfaceFunctions surface_functions;
   bool unpack_swap = false, pack_swap = false;  // what the guest asked for
+  bool viewport_set = false;  // given its first drawable's size (see size_framebuffer)
+  bool drawing = false;  // between glBegin and glEnd, where binding a framebuffer is an error
   Array vertex, normal, color_array;
   Array tex[8];
   std::vector<Array> attribs;
@@ -260,6 +275,14 @@ void size_framebuffer(Context* x, int w, int h) {
   x->width = w;
   x->height = h;
   x->frame.resize((size_t)w * h * 4);
+  // As GL has it, the viewport and scissor box start at the size of the
+  // first drawable the context is given (not the placeholder before one).
+  // Quartz Composer draws into its pbuffers without setting either.
+  if (!x->viewport_set && (w > 1 || h > 1)) {
+    glViewport(0, 0, w, h);
+    glScissor(0, 0, w, h);
+    x->viewport_set = true;
+  }
 }
 
 // The guest window's content size, from its port.
@@ -637,6 +660,9 @@ void aglDestroyRendererInfo(GuestCall& c) {
   agl_error(kCGLNoError, "destroying renderer information");
 }
 
+u32 context_object(GuestCall& c);
+void free_context_object(u32 object);
+
 u32 create_context(GuestCall& c, u32 format, u32 share) {
   g_big = c.powerpc;
   CGLPixelFormatObj pf = nullptr;
@@ -664,9 +690,12 @@ u32 create_context(GuestCall& c, u32 format, u32 share) {
     delete x;
     return 0;
   }
+  const u32 object = context_object(c);
   std::lock_guard<std::mutex> lk(g_mu);
-  x->handle = g_next_handle += 0x10;
+  x->object = object != 0;
+  x->handle = object ? object : g_next_handle += 0x10;
   g_contexts[x->handle] = x;
+  x->format = format;
   agl_error(kCGLNoError, "creating a context");
   return x->handle;
 }
@@ -692,7 +721,10 @@ void make_current(Context* x) {
     else log_warn("OpenGL: cannot determine the vertex attribute limit");
     x->attribs_ready = true;
   }
-  glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, x->fbo);
+  // A context drawing between glBegin and glEnd already has its framebuffer
+  // bound; binding it again there is an error. (Calls through a context's
+  // dispatch table make it current for each call: see dispatch_entry.)
+  if (!x->drawing) glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, x->fbo);
 }
 
 void release_surface_provider(GuestCall& c, Context* x) {
@@ -736,6 +768,7 @@ CGLError release_context(GuestCall& c, u32 handle) {
     c.call(x->surface_functions.release_color, {x->surface_color_space});
   const CGLError error = CGLDestroyContext(x->cgl);
   if (x->guest_frame) c.mem.unmap(x->guest_frame, x->guest_frame_size);
+  if (x->object) free_context_object(x->handle);
   delete x;
   return error;
 }
@@ -769,6 +802,7 @@ void aglSetDrawable(GuestCall& c) {
   const u32 port = c.i();
   if (x) {
     x->port = port;
+    x->pbuffer = x->picture_of = 0;
     if (port) resize_to_port(c, x);
     log_debug("aglSetDrawable: port 0x%x, %d x %d", port, x->width, x->height);
   }
@@ -985,6 +1019,7 @@ void cglClearDrawable(GuestCall& c) {
   if (!x) return c.ret(kCGLBadContext);
   x->connection = x->window = x->surface = 0;
   x->display = 0;
+  x->pbuffer = 0;
   c.ret(kCGLNoError);
 }
 
@@ -1014,6 +1049,7 @@ void set_full_screen(GuestCall& c, Context* x, u32 mask) {
   if (mask && mask != c.call(display_mask, {display})) return c.ret(kCGLBadDisplay);
   const u32 previous = x->display;
   x->display = display;
+  x->pbuffer = x->picture_of = 0;
   if (!resize_to_display(c, x)) {
     x->display = previous;
     return c.ret(kCGLBadDrawable);
@@ -1163,6 +1199,7 @@ void cglSetSurface(GuestCall& c) {
   x->window = window;
   x->surface = surface;
   x->display = 0;
+  x->pbuffer = x->picture_of = 0;
   log_debug("CGLSetSurface: connection 0x%x window 0x%x surface 0x%x", connection, window, surface);
   c.ret(resize_to_surface(c, x) ? kCGLNoError : kCGLBadDrawable);
 }
@@ -1175,6 +1212,7 @@ void cglUpdateContext(GuestCall& c) {
 }
 
 constexpr u32 kCGLCPPrivateGuestStorage = 1236;
+constexpr u32 kCGLCPClientStorage = 226;  // one pointer-sized value the program keeps in its context
 
 void cglSetParameter(GuestCall& c) {
   const u32 handle = c.i();
@@ -1188,7 +1226,11 @@ void cglSetParameter(GuestCall& c) {
     it->second->private_client_storage = value;
     return c.ret(kCGLNoError);
   }
-  if (parameter == kCGLCPSwapInterval) return c.ret(kCGLNoError);
+  if (parameter == kCGLCPClientStorage) {
+    it->second->client_storage = value;
+    return c.ret(kCGLNoError);
+  }
+  if (parameter == kCGLCPSwapInterval || parameter == 236) return c.ret(kCGLNoError);  // 236: surface opacity
   log_warn("OpenGL: CGL context parameter %u is not supported (value %d)", parameter, (GLint)value);
   c.ret(kCGLBadEnumeration);
 }
@@ -1204,18 +1246,365 @@ void cglGetParameter(GuestCall& c) {
     c.mem.w32(address, it->second->private_client_storage);
     return c.ret(kCGLNoError);
   }
+  if (parameter == kCGLCPClientStorage) {
+    c.mem.w32(address, it->second->client_storage);
+    return c.ret(kCGLNoError);
+  }
+  if (parameter == 314) {  // kCGLCPHasDrawable
+    const Context* x = it->second;
+    c.mem.w32(address, x->window || x->surface || x->port || x->display || x->pbuffer ? 1 : 0);
+    return c.ret(kCGLNoError);
+  }
   log_warn("OpenGL: CGL context parameter %u is not supported", parameter);
   c.ret(kCGLBadEnumeration);
 }
 
-void cglFlushDrawable(GuestCall& c) {
+
+// Renderer information (Quartz Composer reads the renderer's properties to
+// describe the context): the Mac's own answers, behind guest handles.
+std::unordered_map<u32, CGLRendererInfoObj> g_renderer_info;
+u32 g_next_renderer_info = 0x7e000001;
+
+void cglQueryRendererInfo(GuestCall& c) {
+  const u32 mask = c.i(), out = c.i(), count = c.i();
+  if (!out || !c.mem.range_ok(out, 4, GuestMemory::kWrite)) return c.ret(kCGLBadAddress);
+  CGLRendererInfoObj info = nullptr;
+  GLint n = 0;
+  const CGLError error = CGLQueryRendererInfo(mask, &info, &n);
+  if (error != kCGLNoError) return c.ret(error);
+  std::lock_guard<std::mutex> lk(g_mu);
+  const u32 handle = g_next_renderer_info++;
+  g_renderer_info[handle] = info;
+  c.mem.w32(out, handle);
+  if (count && c.mem.range_ok(count, 4, GuestMemory::kWrite)) c.mem.w32(count, (u32)n);
+  c.ret(kCGLNoError);
+}
+
+void cglDescribeRenderer(GuestCall& c) {
+  const u32 handle = c.i();
+  const s32 index = (s32)c.i();
+  const u32 property = c.i(), out = c.i();
+  if (!out || !c.mem.range_ok(out, 4, GuestMemory::kWrite)) return c.ret(kCGLBadAddress);
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_renderer_info.find(handle);
+  if (it == g_renderer_info.end()) return c.ret(kCGLBadRendererInfo);
+  GLint value = 0;
+  const CGLError error = CGLDescribeRenderer(it->second, index, (CGLRendererProperty)property, &value);
+  if (error == kCGLNoError) c.mem.w32(out, (u32)value);
+  c.ret(error);
+}
+
+void cglDestroyRendererInfo(GuestCall& c) {
+  const u32 handle = c.i();
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_renderer_info.find(handle);
+  if (it == g_renderer_info.end()) return c.ret(kCGLBadRendererInfo);
+  CGLDestroyRendererInfo(it->second);
+  g_renderer_info.erase(it);
+  c.ret(kCGLNoError);
+}
+
+
+// Pbuffers (Quartz Composer renders its effects into them). The Mac's own are
+// long deprecated, so a pbuffer here is only its description: a context
+// attached to one draws into its own offscreen framebuffer sized to the
+// pbuffer, and CGLTexImagePBuffer copies that picture into the texture the
+// using context has bound. Copying through memory works whether or not the
+// two contexts share textures.
+struct PBuffer {
+  u32 width = 0, height = 0, target = 0, internal_format = 0, max_level = 0;
+  u32 refs = 1;
+  u32 drawn_by = 0;  // the context last attached to draw into it
+};
+std::unordered_map<u32, PBuffer> g_pbuffers;
+u32 g_next_pbuffer = 0x7d000001;
+
+constexpr u32 kGLTextureRectangle = 0x84F5, kGLTextureCubeMap = 0x8513;
+
+void cglCreatePBuffer(GuestCall& c) {
+  const u32 width = c.i(), height = c.i(), target = c.i(), internal_format = c.i(), max_level = c.i(),
+            out = c.i();
+  if (!out || !c.mem.range_ok(out, 4, GuestMemory::kWrite)) return c.ret(kCGLBadAddress);
+  if (!width || !height || width > 16384 || height > 16384) return c.ret(kCGLBadValue);
+  if (target != GL_TEXTURE_2D && target != kGLTextureRectangle && target != kGLTextureCubeMap)
+    return c.ret(kCGLBadValue);
+  // GL_RGB or GL_RGBA, plain or sized (Quartz Composer asks for GL_RGBA8).
+  if (internal_format != GL_RGB && internal_format != GL_RGBA && internal_format != GL_RGB8 &&
+      internal_format != GL_RGBA8)
+    return c.ret(kCGLBadValue);
+  std::lock_guard<std::mutex> lk(g_mu);
+  const u32 handle = g_next_pbuffer++;
+  PBuffer& pb = g_pbuffers[handle];
+  pb.width = width;
+  pb.height = height;
+  pb.target = target;
+  pb.internal_format = internal_format;
+  pb.max_level = max_level;
+  c.mem.w32(out, handle);
+  c.ret(kCGLNoError);
+}
+
+void cglDescribePBuffer(GuestCall& c) {
+  const u32 handle = c.i(), width = c.i(), height = c.i(), target = c.i(), internal_format = c.i(),
+            mipmap = c.i();
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_pbuffers.find(handle);
+  if (it == g_pbuffers.end()) return c.ret(kCGLBadDrawable);
+  const PBuffer& pb = it->second;
+  auto put = [&](u32 at, u32 v) {
+    if (at && c.mem.range_ok(at, 4, GuestMemory::kWrite)) c.mem.w32(at, v);
+  };
+  put(width, pb.width);
+  put(height, pb.height);
+  put(target, pb.target);
+  put(internal_format, pb.internal_format);
+  put(mipmap, pb.max_level);
+  c.ret(kCGLNoError);
+}
+
+// Lets go of a pbuffer reference; the last one ends it, and the contexts
+// drawing into it are left with nothing to draw into.
+CGLError release_pbuffer(u32 handle) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_pbuffers.find(handle);
+  if (it == g_pbuffers.end()) return kCGLBadDrawable;
+  if (--it->second.refs) return kCGLNoError;
+  g_pbuffers.erase(it);
+  for (auto& entry : g_contexts) {
+    if (entry.second->pbuffer == handle) entry.second->pbuffer = 0;
+    if (entry.second->picture_of == handle) entry.second->picture_of = 0;
+  }
+  return kCGLNoError;
+}
+
+void cglDestroyPBuffer(GuestCall& c) { c.ret(release_pbuffer(c.i())); }
+void cglReleasePBuffer(GuestCall& c) { release_pbuffer(c.i()); }
+
+void cglRetainPBuffer(GuestCall& c) {
+  const u32 handle = c.i();
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_pbuffers.find(handle);
+  if (it == g_pbuffers.end()) return c.ret(0);
+  ++it->second.refs;
+  c.ret(handle);
+}
+
+void cglGetPBufferRetainCount(GuestCall& c) {
+  const u32 handle = c.i();
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto it = g_pbuffers.find(handle);
+  c.ret(it == g_pbuffers.end() ? 0 : it->second.refs);
+}
+
+// Whether the pbuffer's picture may be lost: only advice, taken.
+void cglSetPBufferVolatileState(GuestCall& c) {
+  const u32 handle = c.i();
+  std::lock_guard<std::mutex> lk(g_mu);
+  c.ret(g_pbuffers.count(handle) ? kCGLNoError : kCGLBadDrawable);
+}
+
+void cglSetPBuffer(GuestCall& c) {
+  const u32 handle = c.i(), pbuffer = c.i(), face = c.i(), level = c.i(), screen = c.i();
+  Context* x = context_of(handle);
+  if (!x) return c.ret(kCGLBadContext);
+  u32 width, height;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_pbuffers.find(pbuffer);
+    if (it == g_pbuffers.end()) return c.ret(kCGLBadDrawable);
+    if (level > it->second.max_level) return c.ret(kCGLBadValue);
+    // A mipmap level is that much smaller.
+    width = std::max(1u, it->second.width >> level);
+    height = std::max(1u, it->second.height >> level);
+    it->second.drawn_by = handle;
+  }
+  x->connection = x->window = x->surface = 0;
+  x->display = 0;
+  x->port = 0;
+  x->pbuffer = pbuffer;
+  x->picture_of = pbuffer;
+  x->pbuffer_face = face;
+  x->pbuffer_level = level;
+  x->pbuffer_screen = screen;
+  resize_context(x, (int)width, (int)height);
+  c.ret(kCGLNoError);
+}
+
+void cglGetPBuffer(GuestCall& c) {
+  const u32 handle = c.i(), pbuffer = c.i(), face = c.i(), level = c.i(), screen = c.i();
+  Context* x = context_of(handle);
+  if (!x) return c.ret(kCGLBadContext);
+  auto put = [&](u32 at, u32 v) {
+    if (at && c.mem.range_ok(at, 4, GuestMemory::kWrite)) c.mem.w32(at, v);
+  };
+  put(pbuffer, x->pbuffer);
+  put(face, x->pbuffer_face);
+  put(level, x->pbuffer_level);
+  put(screen, x->pbuffer_screen);
+  c.ret(kCGLNoError);
+}
+
+// The pbuffer's picture, from the context that draws into it, into the
+// texture `user` has bound for the pbuffer's target.
+void cglTexImagePBuffer(GuestCall& c) {
+  const u32 user_handle = c.i(), pbuffer = c.i();
+  c.i();  // source: GL_FRONT or GL_BACK, both the one picture here
+  Context* user = context_of(user_handle);
+  if (!user) return c.ret(kCGLBadContext);
+  PBuffer pb;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_pbuffers.find(pbuffer);
+    if (it == g_pbuffers.end()) return c.ret(kCGLBadDrawable);
+    pb = it->second;
+  }
+  Context* drawer = pb.drawn_by ? context_of(pb.drawn_by) : nullptr;
+  const u32 w = pb.width, h = pb.height;
+  std::vector<u8> pixels((size_t)w * h * 4, 0);
+  const CGLContextObj before = CGLGetCurrentContext();
+  if (drawer && drawer->picture_of == pbuffer && drawer->fbo) {
+    // Read it out with plain packing, whatever the guest set.
+    CGLSetCurrentContext(drawer->cgl);
+    GLint framebuffer = 0, read_buffer = 0, pack_buffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &framebuffer);
+    glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_SWAP_BYTES, GL_FALSE);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, drawer->fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+    const u32 rw = std::min<u32>(w, (u32)drawer->width), rh = std::min<u32>(h, (u32)drawer->height);
+    glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)w);
+    glReadPixels(0, 0, (GLsizei)rw, (GLsizei)rh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glPopClientAttrib();
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)framebuffer);
+    glReadBuffer((GLenum)read_buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+  }
+  CGLSetCurrentContext(user->cgl);
+  GLint unpack_buffer = 0, client_storage = 0;
+  glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+  glGetIntegerv(GL_UNPACK_CLIENT_STORAGE_APPLE, &client_storage);
+  glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_FALSE);  // the pixels are gone after this call
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+  glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+  glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_FALSE);
+  if (pb.target == kGLTextureCubeMap) {
+    for (GLenum face = 0; face < 6; face++)
+      glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, (GLint)pb.internal_format, (GLsizei)w, (GLsizei)h, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+  } else {
+    glTexImage2D(pb.target, 0, (GLint)pb.internal_format, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixels.data());
+  }
+  glPopClientAttrib();
+  glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, client_storage);
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack_buffer);
+  CGLSetCurrentContext(before);
+  if (t_current) glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, t_current->fbo);
+  c.ret(kCGLNoError);
+}
+
+// The rest of what CGL does with a context. Leopard's own versions read the
+// context's private part, which a guest context doesn't have.
+void cglSetVirtualScreen(GuestCall& c) {
   Context* x = context_of(c.i());
-  if (!x || x != t_current) return c.ret(kCGLBadContext);
+  const u32 screen = c.i();
+  if (!x) return c.ret(kCGLBadContext);
+  // The context really draws on one renderer; a program that listed the
+  // Mac's renderers may name any of their virtual screens, and is told it
+  // got the one it asked for.
+  if (screen > 16) return c.ret(kCGLBadValue);
+  x->virtual_screen = screen;
+  c.ret(kCGLNoError);
+}
+
+void cglGetVirtualScreen(GuestCall& c) {
+  Context* x = context_of(c.i());
+  const u32 out = c.i();
+  if (!x) return c.ret(kCGLBadContext);
+  if (!out || !c.mem.range_ok(out, 4, GuestMemory::kWrite)) return c.ret(kCGLBadAddress);
+  c.mem.w32(out, x->virtual_screen);
+  c.ret(kCGLNoError);
+}
+
+void cglLockContext(GuestCall& c) {
+  Context* x = context_of(c.i());
+  if (!x) return c.ret(kCGLBadContext);
+  x->lock.lock();
+  c.ret(kCGLNoError);
+}
+
+void cglUnlockContext(GuestCall& c) {
+  Context* x = context_of(c.i());
+  if (!x) return c.ret(kCGLBadContext);
+  x->lock.unlock();
+  c.ret(kCGLNoError);
+}
+
+void cglGetContextRetainCount(GuestCall& c) {
+  Context* x = context_of(c.i());
+  c.ret(x ? x->refs : 0);
+}
+
+// The context doesn't keep its pixel format alive (aglDestroyPixelFormat
+// ends it at once, as the tests expect), so a destroyed one answers 0.
+void cglGetPixelFormat(GuestCall& c) {
+  Context* x = context_of(c.i());
+  std::lock_guard<std::mutex> lk(g_mu);
+  c.ret(x && g_formats.count(x->format) ? x->format : 0);
+}
+
+// CGLEnable, CGLDisable: the options (swap rectangle, raster, state
+// validation, ...) change nothing in how cocaine draws.
+void cglEnable(GuestCall& c) {
+  Context* x = context_of(c.i());
+  c.ret(x ? kCGLNoError : kCGLBadContext);
+}
+
+void cglIsEnabled(GuestCall& c) {
+  Context* x = context_of(c.i());
+  c.i();
+  const u32 out = c.i();
+  if (!x) return c.ret(kCGLBadContext);
+  if (!out || !c.mem.range_ok(out, 4, GuestMemory::kWrite)) return c.ret(kCGLBadAddress);
+  c.mem.w32(out, 0);
+  c.ret(kCGLNoError);
+}
+
+// Shows the context's frame in its window (or, for a pbuffer, keeps it there).
+CGLError flush_drawable(GuestCall& c, Context* x) {
+  if (x->pbuffer) {  // the picture stays in the pbuffer for CGLTexImagePBuffer
+    glFlush();
+    return kCGLNoError;
+  }
   const bool after = low_latency_pacing(c);
   pace_before_presentation(after);
   const bool shown = present_surface(c, x);
   if (after) pace(true);
-  c.ret(shown ? kCGLNoError : kCGLBadDrawable);
+  return shown ? kCGLNoError : kCGLBadDrawable;
+}
+
+void cglFlushDrawable(GuestCall& c) {
+  Context* x = context_of(c.i());
+  if (!x) return c.ret(kCGLBadContext);
+  // CGL doesn't ask for the context to be current: Quartz Composer, calling
+  // through the context's dispatch table, flushes one that isn't. It is made
+  // current for the presenting, as dispatch_entry does.
+  Context* const before = t_current;
+  if (x != before) make_current(x);
+  const CGLError result = flush_drawable(c, x);
+  if (x != before) make_current(before);
+  c.ret(result);
 }
 
 // ---- GL: state ----------------------------------------------------------------
@@ -1652,8 +2041,12 @@ void glClipPlane_(GuestCall& c) {
 void glBegin_(GuestCall& c) {
   const GLenum mode = c.i();
   glBegin(mode);
+  if (t_current) t_current->drawing = true;
 }
-void glEnd_(GuestCall& c) { glEnd(); }
+void glEnd_(GuestCall& c) {
+  glEnd();
+  if (t_current) t_current->drawing = false;
+}
 void glNormal3f_(GuestCall& c) {
   const float x = c.f(), y = c.f(), z = c.f();
   glNormal3f(x, y, z);
@@ -1770,6 +2163,26 @@ void glPopClientAttrib_(GuestCall& c) {
     t_current->unpack_swap = s.unpack_swap;
     t_current->pack_swap = s.pack_swap;
   }
+}
+void glMultiTexCoord2f_(GuestCall& c) {
+  const GLenum unit = c.i();
+  const float s = c.f(), t = c.f();
+  glMultiTexCoord2f(unit, s, t);
+}
+void glMultiTexCoord2fv_(GuestCall& c) {
+  const GLenum unit = c.i();
+  glMultiTexCoord2fv(unit, Floats<2>(c, c.i()).v);
+}
+// Quartz Composer ends a frame with these (APPLE_flush_render, APPLE_fence).
+void glFlushRenderAPPLE_(GuestCall&) { glFlushRenderAPPLE(); }
+void glFinishRenderAPPLE_(GuestCall&) { glFinishRenderAPPLE(); }
+void glFinishObjectAPPLE_(GuestCall& c) {
+  const GLenum object = c.i();
+  glFinishObjectAPPLE(object, (GLint)c.i());
+}
+void glTestObjectAPPLE_(GuestCall& c) {
+  const GLenum object = c.i();
+  c.ret(glTestObjectAPPLE(object, (GLuint)c.i()));
 }
 void glVertex2f_(GuestCall& c) {
   const float x = c.f(), y = c.f();
@@ -2610,6 +3023,8 @@ const HookSpec kGL[] = {
     H(glLineStipple),
     H(glHint), H(glPushAttrib), H(glPopAttrib), H(glPushClientAttrib), H(glPopClientAttrib),
     H(glFinish), H(glFlush), H(glGetError), H(glDrawBuffer), H(glReadBuffer),
+    H(glMultiTexCoord2f), H(glMultiTexCoord2fv), H(glFlushRenderAPPLE), H(glFinishRenderAPPLE),
+    H(glFinishObjectAPPLE), H(glTestObjectAPPLE),
     H(glPixelStorei), H(glGetIntegerv), H(glGetBooleanv), H(glGetFloatv), H(glGetDoublev), H(glGetString), H(glMatrixMode),
     H(glLoadIdentity), H(glPushMatrix), H(glPopMatrix), H(glLoadMatrixf), H(glMultMatrixf), H(glTranslatef),
     H(glScalef), H(glRotatef), H(glOrtho), H(glFrustum), H(glClipPlane), H(glBegin), H(glEnd), H(glVertex2f),
@@ -2694,10 +3109,136 @@ const HookSpec kCGL[] = {
     {"CGLSetFullScreenOnDisplay", cglSetFullScreenOnDisplay},
     {"CGLSetSurface", cglSetSurface},
     {"CGLUpdateContext", cglUpdateContext},
+    {"CGLCreatePBuffer", cglCreatePBuffer},
+    {"CGLDescribePBuffer", cglDescribePBuffer},
+    {"CGLDestroyPBuffer", cglDestroyPBuffer},
+    {"CGLReleasePBuffer", cglReleasePBuffer},
+    {"CGLRetainPBuffer", cglRetainPBuffer},
+    {"CGLGetPBufferRetainCount", cglGetPBufferRetainCount},
+    {"CGLSetPBuffer", cglSetPBuffer},
+    {"CGLSetPBufferVolatileState", cglSetPBufferVolatileState},
+    {"CGLGetPBuffer", cglGetPBuffer},
+    {"CGLTexImagePBuffer", cglTexImagePBuffer},
+    {"CGLQueryRendererInfo", cglQueryRendererInfo},
+    {"CGLDescribeRenderer", cglDescribeRenderer},
+    {"CGLDestroyRendererInfo", cglDestroyRendererInfo},
     {"CGLSetParameter", cglSetParameter},
     {"CGLGetParameter", cglGetParameter},
     {"CGLFlushDrawable", cglFlushDrawable},
+    {"CGLSetVirtualScreen", cglSetVirtualScreen},
+    {"CGLGetVirtualScreen", cglGetVirtualScreen},
+    {"CGLLockContext", cglLockContext},
+    {"CGLUnlockContext", cglUnlockContext},
+    {"CGLGetContextRetainCount", cglGetContextRetainCount},
+    {"CGLGetPixelFormat", cglGetPixelFormat},
+    {"CGLEnable", cglEnable},
+    {"CGLDisable", cglEnable},
+    {"CGLIsEnabled", cglIsEnabled},
 };
+
+// ---- the context object ------------------------------------------------------------
+
+// A CGLContextObj is a pointer to a structure (CGLContext.h): the renderer,
+// then the dispatch table of every gl function, each taking the renderer
+// first. Code built with CGLMacro.h, such as QuickTime's video output, calls
+// through that table rather than the gl functions, and needs no current
+// context to do it. So each guest context is such a structure in guest
+// memory, its handle the structure's address, its renderer the handle again,
+// and its table cocaine's own entries: each makes the context it is given
+// current for the call and goes on to cocaine's handler for the gl function
+// of the same name (or says that one isn't done yet).
+
+constexpr size_t kDispatchCount = sizeof kDispatchEntries / sizeof kDispatchEntries[0];
+// The renderer, the table, then the private pointer and the stack pointer.
+constexpr u32 kContextObjectSize = 4 * (1 + (u32)kDispatchCount + 2);
+
+void (*g_dispatch_handlers[kDispatchCount])(GuestCall&);
+std::string g_dispatch_names[kDispatchCount];  // the gl function's name
+std::vector<u32> g_dispatch_table;             // each entry's guest address, made once
+std::vector<u32> g_free_objects;               // of destroyed contexts, to reuse
+
+template <size_t N>
+void dispatch_entry(GuestCall& c) {
+  Context* x = context_of(c.i());
+  Context* const before = t_current;
+  if (x && x != before) make_current(x);
+  if (g_dispatch_handlers[N]) {
+    g_dispatch_handlers[N](c);
+  } else {
+    say_once("OpenGL: " + g_dispatch_names[N] + " (through a context's dispatch table) is not done yet");
+    c.ret(0);
+  }
+  if (x && x != before) make_current(before);
+}
+
+template <size_t... N>
+constexpr std::array<void (*)(GuestCall&), sizeof...(N)> dispatch_entries(std::index_sequence<N...>) {
+  return {dispatch_entry<N>...};
+}
+
+// "tex_image2D" is glTexImage2D; "active_texture" is handled as glActiveTextureARB.
+void (*dispatch_handler(const std::string& name))(GuestCall&) {
+  for (const char* suffix : {"", "ARB", "EXT"}) {
+    const std::string want = name + suffix;
+    for (const HookSpec& spec : kGL) {
+      if (want == spec.name) return spec.fn;
+    }
+  }
+  return nullptr;
+}
+
+u32 context_object(GuestCall& c) {
+  std::vector<u32> table;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_free_objects.empty()) {
+      const u32 object = g_free_objects.back();
+      g_free_objects.pop_back();
+      return object;
+    }
+    table = g_dispatch_table;
+  }
+  if (table.empty()) {
+    static constexpr auto entries = dispatch_entries(std::make_index_sequence<kDispatchCount>());
+    for (size_t i = 0; i < kDispatchCount; i++) {
+      std::string name = "gl";
+      bool upper = true;
+      for (const char* p = kDispatchEntries[i]; *p; p++) {
+        if (*p == '_') {
+          upper = true;
+          continue;
+        }
+        name += upper ? (char)toupper((unsigned char)*p) : *p;
+        upper = false;
+      }
+      g_dispatch_names[i] = name;
+      g_dispatch_handlers[i] = dispatch_handler(name);
+      const u32 at = native_function(c.process, ("CGL dispatch " + name).c_str(), entries[i]);
+      if (!at) {
+        log_warn("OpenGL: cannot make a context's dispatch table");
+        return 0;
+      }
+      table.push_back(at);
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_dispatch_table = table;
+  }
+  const u32 object = c.scratch(kContextObjectSize);
+  if (!object) {
+    log_warn("OpenGL: cannot allocate a context object");
+    return 0;
+  }
+  c.mem.w32(object, object);
+  for (size_t i = 0; i < kDispatchCount; i++) c.mem.w32(object + 4 * (u32)(1 + i), table[i]);
+  c.mem.w32(object + 4 * (u32)(1 + kDispatchCount), 0);
+  c.mem.w32(object + 4 * (u32)(2 + kDispatchCount), 0);
+  return object;
+}
+
+void free_context_object(u32 object) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_free_objects.push_back(object);
+}
 
 const HookLibrary kLibraries[] = {
     {"/OpenGL.framework/Versions/A/Libraries/libGL.dylib", "gl", kGL, sizeof kGL / sizeof kGL[0], true},

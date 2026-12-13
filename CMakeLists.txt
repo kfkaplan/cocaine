@@ -29,8 +29,12 @@ file(WRITE "${CMAKE_BINARY_DIR}/classix_color_guest.inc"
   "R\"COCAINE_GUEST(${classix_color_guest})COCAINE_GUEST\"")
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${CMAKE_SOURCE_DIR}/src/kernel/classic_filesystem_guest.py")
+  "${CMAKE_SOURCE_DIR}/src/kernel/classic_filesystem_guest.py"
+  "${CMAKE_SOURCE_DIR}/src/kernel/classix_quicktime_guest.py")
 file(READ "${CMAKE_SOURCE_DIR}/src/kernel/classic_filesystem_guest.py" classic_filesystem_guest)
+file(READ "${CMAKE_SOURCE_DIR}/src/kernel/classix_quicktime_guest.py" classix_quicktime_guest)
+string(REPLACE "# CLASSIX_QUICKTIME_SERVICE" "${classix_quicktime_guest}"
+  classic_filesystem_guest "${classic_filesystem_guest}")
 file(WRITE "${CMAKE_BINARY_DIR}/classic_filesystem_guest.inc"
   "R\"COCAINE_GUEST(${classic_filesystem_guest})COCAINE_GUEST\"")
 
@@ -51,6 +55,7 @@ add_executable(cocaine
   src/kernel/process.cpp
   src/kernel/bluebox.cpp
   src/kernel/syscalls.cpp
+  src/kernel/aio.cpp
   src/kernel/sysctl.cpp
   src/kernel/mach.cpp
   src/kernel/commpage.cpp
@@ -231,6 +236,25 @@ if(COCAINE_CLASSIX_EXPERIMENT)
       $<TARGET_FILE:cocaine> "${CMAKE_SOURCE_DIR}/sysroots/10.5"
       "${CMAKE_SOURCE_DIR}/src/kernel/classic_filesystem_guest.py")
   set_tests_properties(classic-filesystem-service PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+  add_test(NAME classix-quicktime-helper
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/classix-quicktime-helper.py
+      $<TARGET_FILE:cocaine> "${CMAKE_SOURCE_DIR}/sysroots/10.5")
+  set_tests_properties(classix-quicktime-helper PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(classix-quicktime-bridge-test tests/classix-quicktime-bridge.cpp
+    ${classix_compat_dir}/InterfaceLib/GrafPortManager.cpp
+    src/kernel/classix_allocator.cpp src/kernel/classix_pict.cpp
+    src/kernel/classic_region.cpp src/mem/guest_memory.cpp)
+  target_include_directories(classix-quicktime-bridge-test PRIVATE src
+    ${classix_compat_dir}/InterfaceLib)
+  target_compile_options(classix-quicktime-bridge-test PRIVATE -fexceptions -frtti -UNDEBUG)
+  target_link_libraries(classix-quicktime-bridge-test PRIVATE classix-pef
+    "-framework CoreGraphics" "-framework CoreText" "-framework CoreFoundation"
+    "-framework IOSurface")
+  add_dependencies(classix-quicktime-bridge-test classix-interfacelib)
+  add_test(NAME classix-quicktime-bridge COMMAND classix-quicktime-bridge-test
+    "$<TARGET_FILE:classix-interfacelib>" "$<TARGET_FILE:cocaine>"
+    "${CMAKE_SOURCE_DIR}/sysroots/10.5")
+  set_tests_properties(classix-quicktime-bridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(classix-filesystem-client-test tests/classix-filesystem-client.cpp
     src/kernel/classix_filesystem_client.cpp)
   target_include_directories(classix-filesystem-client-test PRIVATE src "${CMAKE_BINARY_DIR}")

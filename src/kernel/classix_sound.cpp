@@ -1,4 +1,5 @@
 #include "kernel/classix_sound.h"
+#include "kernel/classix_window_def.h"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +153,9 @@ std::unordered_map<InterfaceLib::Globals*, uint32_t> g_mixed_mode_sound_buffer;
 std::unordered_map<InterfaceLib::Globals*, Classix68kPointerMemory> g_mixed_mode_pointers;
 std::unordered_map<InterfaceLib::Globals*, std::unordered_set<uint32_t>>
     g_mixed_mode_detached_handles;
+std::unordered_map<InterfaceLib::Globals*,
+                   std::unordered_map<uint32_t, std::weak_ptr<const Common::AllocationDetails>>>
+    g_mixed_mode_allocated_handles;
 struct VBLContext {
   uint32_t a4 = 0;
   uint32_t a5 = 0;
@@ -414,6 +418,9 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
     return resolve_address(address, size) != 0;
   };
   memory_.read = [this, via_base](uint32_t address) {
+    if (address >= 0x0cd0 && address < 0x0cd4 &&
+        globals_->allocator.IsGuestMemoryAccessible(address, 1))
+      return *globals_->allocator.ToPointer<uint8_t>(address);
     const uint32_t resolved =
         address < kMixedModeLowMemorySize
             ? low_memory_base_ + address
@@ -432,6 +439,11 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
   };
   memory_.write = [this, via_base, sound_buffer_base](uint32_t address,
                                                        uint8_t value) {
+    if (address >= 0x0cd0 && address < 0x0cd4 &&
+        globals_->allocator.IsGuestMemoryAccessible(address, 1)) {
+      *globals_->allocator.ToPointer<uint8_t>(address) = value;
+      return;
+    }
     const uint32_t resolved =
         address < kMixedModeLowMemorySize
             ? low_memory_base_ + address
@@ -502,6 +514,29 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
       throw std::runtime_error("Mixed Mode pointer allocation has no active memory");
     return pointers->second.allocate(size, clear, address);
   };
+  memory_.new_handle = [this](uint32_t size, bool clear, bool, uint32_t& handle) {
+    handle = 0;
+    if (size > INT32_MAX - 4) return static_cast<int>(kMemFullErr);
+    PPCVM::MachineState call{};
+    call.r3 = size;
+    try {
+      (clear ? InterfaceLib_NewHandleClear : InterfaceLib_NewHandle)(globals_, &call);
+      handle = call.r3;
+      const auto details = globals_->allocator.GetDetails(handle);
+      if (!handle || !details) throw std::bad_alloc();
+      std::lock_guard lock(g_mixed_mode_mutex);
+      g_mixed_mode_allocated_handles[globals_][handle] = details;
+      return 0;
+    } catch (const std::bad_alloc&) {
+      if (handle) {
+        PPCVM::MachineState dispose{};
+        dispose.r3 = handle;
+        InterfaceLib_DisposeHandle(globals_, &dispose);
+        handle = 0;
+      }
+      return static_cast<int>(kMemFullErr);
+    }
+  };
   memory_.pointer_operation = [this](uint32_t address, bool dispose) {
     const uint32_t actual = resolve_address(address, 1);
     if (!actual) return -111;
@@ -513,6 +548,141 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
   };
   memory_.get_trap_address = [](uint32_t number) {
     return 0xff000000u | classic68k_toolbox_trap_opcode(number);
+  };
+  memory_.window_manager_port = [this] {
+    auto output = globals_->allocator.AllocateAuto("68k WDEF Window Manager port", sizeof(Common::UInt32));
+    PPCVM::MachineState call{};
+    call.r3 = globals_->allocator.ToIntPtr(output.ToPointer<void>());
+    InterfaceLib_GetWMgrPort(globals_, &call);
+    return output.ToPointer<Common::UInt32>()->Get();
+  };
+  memory_.color_window_manager_port = [this] {
+    auto output = globals_->allocator.AllocateAuto("68k WDEF color Window Manager port", sizeof(Common::UInt32));
+    PPCVM::MachineState call{};
+    call.r3 = globals_->allocator.ToIntPtr(output.ToPointer<void>());
+    InterfaceLib_GetCWMgrPort(globals_, &call);
+    return output.ToPointer<Common::UInt32>()->Get();
+  };
+  memory_.main_graphics_device = [this] {
+    PPCVM::MachineState call{};
+    InterfaceLib_GetMainDevice(globals_, &call);
+    return call.r3;
+  };
+  memory_.get_aux_window = [this](uint32_t window, uint32_t& handle, bool& found) {
+    found = classix_get_aux_window(globals_, window, handle);
+    return true;
+  };
+  memory_.set_pen_size = [this](uint32_t address, int16_t width, int16_t height) {
+    if (!address || (address != globals_->windowManagerPortAddress &&
+                     address != globals_->colorWindowManagerPortAddress) ||
+        !globals_->allocator.IsGuestMemoryAccessible(address, sizeof(InterfaceLib::UGrafPort)))
+      return false;
+    auto& previous = globals_->grafPorts.GetCurrentPort();
+    struct RestorePort {
+      InterfaceLib::GrafPortManager& ports;
+      InterfaceLib::UGrafPort& previous;
+      ~RestorePort() { ports.SetCurrentPort(previous); }
+    } restore{globals_->grafPorts, previous};
+    PPCVM::MachineState call{};
+    call.r3 = address;
+    InterfaceLib_SetPort(globals_, &call);
+    call.r3 = static_cast<uint32_t>(width);
+    call.r4 = static_cast<uint32_t>(height);
+    InterfaceLib_PenSize(globals_, &call);
+    return true;
+  };
+  memory_.pen_pattern = [this](uint32_t port, std::array<uint8_t, 8>& pattern, bool write) {
+    if (!port || (port != globals_->windowManagerPortAddress &&
+                  port != globals_->colorWindowManagerPortAddress))
+      return false;
+    auto storage = globals_->allocator.AllocateAuto("68k WDEF pen state", 18);
+    auto& previous = globals_->grafPorts.GetCurrentPort();
+    struct RestorePort {
+      InterfaceLib::GrafPortManager& ports;
+      InterfaceLib::UGrafPort& previous;
+      ~RestorePort() { ports.SetCurrentPort(previous); }
+    } restore{globals_->grafPorts, previous};
+    PPCVM::MachineState call{};
+    call.r3 = port;
+    InterfaceLib_SetPort(globals_, &call);
+    call.r3 = globals_->allocator.ToIntPtr(storage.ToPointer<void>());
+    if (write) {
+      std::copy(pattern.begin(), pattern.end(), storage.ToPointer<uint8_t>());
+      InterfaceLib_PenPat(globals_, &call);
+    } else {
+      InterfaceLib_GetPenState(globals_, &call);
+      std::copy_n(storage.ToPointer<uint8_t>() + 10, pattern.size(), pattern.begin());
+    }
+    return true;
+  };
+  memory_.background_pattern = [this](uint32_t address, std::array<uint8_t, 8>& pattern,
+                                      bool write) {
+    if (!address || (address != globals_->windowManagerPortAddress &&
+                     address != globals_->colorWindowManagerPortAddress))
+      return false;
+    auto& port = *globals_->allocator.ToPointer<InterfaceLib::UGrafPort>(address);
+    if (!write) {
+      if (!port.IsColor()) {
+        std::copy_n(port.gray.bkPat.pat, pattern.size(), pattern.begin());
+        return true;
+      }
+      const uint32_t handle = port.color.bkPixPat.Get();
+      if (!handle) {
+        pattern.fill(0);
+        return true;
+      }
+      if (!globals_->allocator.IsGuestMemoryAccessible(handle, sizeof(Common::UInt32)))
+        return false;
+      const uint32_t record = globals_->allocator.ToPointer<Common::UInt32>(handle)->Get();
+      if (!record || !globals_->allocator.IsGuestMemoryAccessible(record, 28) ||
+          globals_->allocator.ToPointer<Common::UInt16>(record)->Get() != 0)
+        return false;
+      std::copy_n(globals_->allocator.ToPointer<uint8_t>(record + 20), pattern.size(),
+                  pattern.begin());
+      return true;
+    }
+    auto storage = globals_->allocator.AllocateAuto("68k WDEF background pattern", 8);
+    std::copy(pattern.begin(), pattern.end(), storage.ToPointer<uint8_t>());
+    auto& previous = globals_->grafPorts.GetCurrentPort();
+    struct RestorePort {
+      InterfaceLib::GrafPortManager& ports;
+      InterfaceLib::UGrafPort& previous;
+      ~RestorePort() { ports.SetCurrentPort(previous); }
+    } restore{globals_->grafPorts, previous};
+    PPCVM::MachineState call{};
+    call.r3 = address;
+    InterfaceLib_SetPort(globals_, &call);
+    call.r3 = globals_->allocator.ToIntPtr(storage.ToPointer<void>());
+    InterfaceLib_BackPat(globals_, &call);
+    return true;
+  };
+  memory_.port_color = [this](uint32_t address, std::array<uint16_t, 3>& color,
+                              bool foreground, bool write) {
+    if (!address || (address != globals_->windowManagerPortAddress &&
+                     address != globals_->colorWindowManagerPortAddress))
+      return false;
+    auto storage = globals_->allocator.AllocateAuto("68k WDEF port color", 6);
+    auto* components = storage.ToPointer<Common::UInt16>();
+    auto& previous = globals_->grafPorts.GetCurrentPort();
+    struct RestorePort {
+      InterfaceLib::GrafPortManager& ports;
+      InterfaceLib::UGrafPort& previous;
+      ~RestorePort() { ports.SetCurrentPort(previous); }
+    } restore{globals_->grafPorts, previous};
+    PPCVM::MachineState call{};
+    call.r3 = address;
+    InterfaceLib_SetPort(globals_, &call);
+    call.r3 = globals_->allocator.ToIntPtr(components);
+    if (write) {
+      for (size_t i = 0; i < color.size(); ++i) components[i].Set(color[i]);
+      if (foreground) InterfaceLib_RGBForeColor(globals_, &call);
+      else InterfaceLib_RGBBackColor(globals_, &call);
+    }
+    call.r3 = globals_->allocator.ToIntPtr(components);
+    if (foreground) InterfaceLib_GetForeColor(globals_, &call);
+    else InterfaceLib_GetBackColor(globals_, &call);
+    for (size_t i = 0; i < color.size(); ++i) color[i] = components[i].Get();
+    return true;
   };
   memory_.get_resource = [this](uint32_t type, uint16_t id) {
     auto* resource =
@@ -548,7 +718,34 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
     g_mixed_mode_detached_handles[globals_].insert(handle);
     return 0;
   };
+  memory_.release_resource = [this](uint32_t handle) {
+    PPCVM::MachineState call{};
+    call.r3 = handle;
+    InterfaceLib_ReleaseResource(globals_, &call);
+    InterfaceLib_ResError(globals_, &call);
+    return static_cast<int16_t>(call.r3);
+  };
+  memory_.gestalt = [this](uint32_t selector, uint32_t& response) {
+    auto output = globals_->allocator.AllocateAuto("68k Gestalt response", sizeof(Common::UInt32));
+    output.ToPointer<Common::UInt32>()->Set(0);
+    PPCVM::MachineState call{};
+    call.r3 = selector;
+    call.r4 = globals_->allocator.ToIntPtr(output.ToPointer<void>());
+    InterfaceLib_Gestalt(globals_, &call);
+    response = output.ToPointer<Common::UInt32>()->Get();
+    return static_cast<int16_t>(call.r3);
+  };
   memory_.handle_size = [this](uint32_t data) {
+    if (data >= sizeof(Common::UInt32)) {
+      const uint32_t handle = data - sizeof(Common::UInt32);
+      const auto master = globals_->allocator.GetDetails(handle);
+      Common::UInt32 stored;
+      if (master && globals_->allocator.GetAllocationOffset(handle) == 0 &&
+          master->Size() == sizeof(Common::UInt32) &&
+          globals_->allocator.ReadGuestMemory(handle, &stored, sizeof(stored)) &&
+          stored.Get() == data)
+        return 0;
+    }
     const uint32_t resolved = resolve_address(data, 1);
     if (resolved == 0) return -111;
     const auto details = globals_->allocator.GetDetails(resolved);
@@ -571,12 +768,39 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
         ? handle : 0;
   };
   memory_.toolbox_trap =
-      [this](uint16_t opcode, uint32_t& stack, uint32_t& d0, uint32_t,
+      [this](uint16_t opcode, uint32_t& stack, uint32_t& d0, uint32_t a0,
              std::string& error) {
         uint32_t argument_size = 0;
         uint32_t result_offset = 0;
         PPCVM::MachineState state = ppc_state_ ? *ppc_state_ : PPCVM::MachineState{};
         switch (opcode) {
+          case 0xa029: case 0xa02a: case 0xa049: case 0xa04a:
+          case 0xa067: case 0xa068: case 0xa069: case 0xa06a: {
+            const uint32_t handle = a0 ? resolve_address(a0, sizeof(Common::UInt32)) : 0;
+            state.r3 = handle;
+            InterfaceLib_HGetState(globals_, &state);
+            if (!a0 || !handle || state.r3 == uint32_t(-109) || state.r3 == uint32_t(-111)) {
+              d0 = !a0 ? uint32_t(-109) : uint32_t(-111);
+              return true;
+            }
+            if (opcode == 0xa069) {
+              d0 = state.r3;
+              return true;
+            }
+            state.r3 = handle;
+            state.r4 = d0;
+            switch (opcode) {
+              case 0xa029: InterfaceLib_HLock(globals_, &state); break;
+              case 0xa02a: InterfaceLib_HUnlock(globals_, &state); break;
+              case 0xa049: InterfaceLib_HPurge(globals_, &state); break;
+              case 0xa04a: InterfaceLib_HNoPurge(globals_, &state); break;
+              case 0xa067: InterfaceLib_HSetRBit(globals_, &state); break;
+              case 0xa068: InterfaceLib_HClrRBit(globals_, &state); break;
+              case 0xa06a: InterfaceLib_HSetState(globals_, &state); break;
+            }
+            d0 = 0;
+            return true;
+          }
           case 0xa800: {
             if (d0 == 0x00200008) {
               argument_size = 8;
@@ -712,12 +936,33 @@ Classix68kMemoryBridge::Classix68kMemoryBridge(
       };
   memory_.dispose_handle = [this](uint32_t handle) {
     if (!handle) return -109;
+    bool allocated = false;
     {
       std::lock_guard lock(g_mixed_mode_mutex);
-      auto handles = g_mixed_mode_detached_handles.find(globals_);
-      if (handles == g_mixed_mode_detached_handles.end() ||
-          handles->second.erase(handle) == 0)
-        return -111;
+      auto owner = g_mixed_mode_allocated_handles.find(globals_);
+      if (owner != g_mixed_mode_allocated_handles.end()) {
+        auto found = owner->second.find(handle);
+        if (found != owner->second.end()) {
+          const auto details = found->second.lock();
+          allocated = details && details == globals_->allocator.GetDetails(handle);
+          owner->second.erase(found);
+        }
+      }
+      if (!allocated) {
+        auto handles = g_mixed_mode_detached_handles.find(globals_);
+        if (handles == g_mixed_mode_detached_handles.end() ||
+            handles->second.erase(handle) == 0)
+          return -111;
+      } else {
+        auto handles = g_mixed_mode_detached_handles.find(globals_);
+        if (handles != g_mixed_mode_detached_handles.end()) handles->second.erase(handle);
+      }
+    }
+    if (allocated) {
+      PPCVM::MachineState dispose{};
+      dispose.r3 = handle;
+      InterfaceLib_DisposeHandle(globals_, &dispose);
+      return 0;
     }
     globals_->allocator.Deallocate(globals_->allocator.ToPointer<void>(handle));
     return 0;
@@ -858,6 +1103,9 @@ uint32_t Classix68kMemoryBridge::resolve_address(uint32_t address,
                  second,
                  second_details ? second_details->GetAllocationName().c_str() : "mapped guest page");
   };
+  // Full guest pointers retain their identity even when a callback stack or
+  // high allocation has a truncated 24-bit alias covering the same address.
+  if (allocation_contains(address, size)) return address;
   if (address < 0x01000000) {
     for (const auto& [base, allocation_size] : aliases_) {
       const uint32_t alias = base & 0x00ffffff;
@@ -875,7 +1123,6 @@ uint32_t Classix68kMemoryBridge::resolve_address(uint32_t address,
       }
     }
   }
-  if (allocation_contains(address, size)) return address;
   uint32_t match = 0;
   if (address < 0x01000000) {
     for (uint32_t high = 1; high < 0x100; ++high) {
@@ -1048,6 +1295,7 @@ void classix_release_mixed_mode_state(InterfaceLib::Globals* globals) {
   uint32_t via_base = 0;
   uint32_t sound_buffer_base = 0;
   std::unordered_set<uint32_t> detached_handles;
+  std::unordered_map<uint32_t, std::weak_ptr<const Common::AllocationDetails>> allocated_handles;
   {
     std::lock_guard lock(g_mixed_mode_mutex);
     auto found = g_mixed_mode_low_memory.find(globals);
@@ -1076,6 +1324,20 @@ void classix_release_mixed_mode_state(InterfaceLib::Globals* globals) {
     if (detached != g_mixed_mode_detached_handles.end()) {
       detached_handles = std::move(detached->second);
       g_mixed_mode_detached_handles.erase(detached);
+    }
+    auto allocated = g_mixed_mode_allocated_handles.find(globals);
+    if (allocated != g_mixed_mode_allocated_handles.end()) {
+      allocated_handles = std::move(allocated->second);
+      g_mixed_mode_allocated_handles.erase(allocated);
+    }
+  }
+  for (const auto& [handle, weak] : allocated_handles) {
+    const auto details = weak.lock();
+    if (details && globals->allocator.GetDetails(handle) == details) {
+      detached_handles.erase(handle);
+      PPCVM::MachineState dispose{};
+      dispose.r3 = handle;
+      InterfaceLib_DisposeHandle(globals, &dispose);
     }
   }
   for (const auto handle : detached_handles)

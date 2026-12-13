@@ -257,7 +257,8 @@ def main():
                 if candidates:
                     snapshot = candidates[0]
                     lines = snapshot.read_text().splitlines()
-                    if lines and lines[0].split()[-1] == "1":
+                    # "S revision active [ui_mode ui_options]": active is the third field.
+                    if lines and len(lines[0].split()) > 2 and lines[0].split()[2] == "1":
                         records = [line.split() for line in lines if line.startswith("M ")]
                         titles = {base64.b64decode(row[6]).decode(): row
                                   for row in records if row[6] != "-"}

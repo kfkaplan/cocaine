@@ -122,6 +122,17 @@ int main(int argc, char** argv) {
          "ReplaceGestaltValue can override the QuickDraw selector");
   expect(error(run("ReplaceGestaltValue", {quickdraw_selector, 0x0220})) == 0,
          "restore the QuickDraw Gestalt value");
+  constexpr uint32_t quickdraw_features = 0x71647277;  // 'qdrw'
+  put32(scratch, 0);
+  expect(error(run("Gestalt", {quickdraw_features, scratch})) == 0 &&
+             (get32(scratch) & 3) == 3 && (get32(scratch) & ~3u) == 0,
+         "Gestalt reports supported QuickDraw features");
+  expect(error(run("NewGestaltValue", {quickdraw_features, 0})) == -5552,
+         "QuickDraw features is a built-in Gestalt selector");
+  expect(error(run("ReplaceGestaltValue", {quickdraw_features, 1})) == 0 &&
+             error(run("Gestalt", {quickdraw_features, scratch})) == 0 &&
+             get32(scratch) == 1,
+         "QuickDraw features can be overridden");
 
   // The Scrap Manager keeps typed entries; the count changes on ZeroScrap.
   run("ZeroScrap");

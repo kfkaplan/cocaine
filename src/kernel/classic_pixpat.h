@@ -19,7 +19,7 @@ inline bool layout(std::span<const uint8_t> b, Layout& out) {
   if (!fits(0, 28)) return false;
   const unsigned type = u16(0);
   if (!type) return true;
-  if (type != 1) return false;
+  if (type != 1 && type != 2) return false;
   const size_t map = u32(2), data = u32(6);
   if (map < 28 || !fits(map, 50) || data < map || data - map < 50) return false;
   const int width = int16_t(u16(map + 12)) - int16_t(u16(map + 8));
@@ -39,7 +39,8 @@ inline bool layout(std::span<const uint8_t> b, Layout& out) {
   if (table) {
     if (table < data || pixels > table - data || !fits(table, 8)) return false;
     const unsigned count = u16(table + 6) + 1;
-    if (count > 256 || (depth <= 8 && count > (1u << depth))) return false;
+    // RGB patterns keep the requested color after their dithering palette.
+    if (count > 256 || (depth <= 8 && count > (1u << depth) + (type == 2))) return false;
     table_size = 8 + count * 8;
     if (!fits(table, table_size)) return false;
   }

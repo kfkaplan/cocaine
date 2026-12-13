@@ -505,7 +505,7 @@ bool ClassixSetAppendedMenuEnabled(const Resources::MENU* menu,
 					"Classix Sound: MixedMode 68k callback entry=0x%08x procInfo=0x%08x "
 					"args=0x%08x,0x%08x\n",
 					entryPoint, routineProcInfo, state->r5, state->r6);
-		constexpr uint32_t stackSize = 256;
+		constexpr uint32_t stackSize = 1024 * 1024;
 		void* callbackStack =
 			globals->allocator.Allocate("Mixed Mode 68k callback stack", stackSize);
 		struct StackGuard {
@@ -728,6 +728,10 @@ bool ClassixSetAppendedMenuEnabled(const Resources::MENU* menu,
 }]=]
     classix_unknown_text "${classix_unknown_text}")
   classix_replace(
+    "\tif (!state->r3 || !globals->allocator.IsGuestMemoryAccessible(state->r3,\n\t\t\tsizeof(InterfaceLib::UGrafPort) + sizeof(Common::SInt16) + sizeof(uint8_t)))\n\t\tthrow std::invalid_argument(\"ShowWindow received an invalid window\");\n"
+    ""
+    classix_unknown_text "${classix_unknown_text}")
+  classix_replace(
     "void InterfaceLib_ShowWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tthrow PPCVM::NotImplementedException(__func__);\n}"
     [=[void InterfaceLib_ShowWindow(InterfaceLib::Globals* globals, MachineState* state)
 {
@@ -743,6 +747,12 @@ bool ClassixSetAppendedMenuEnabled(const Resources::MENU* menu,
 	classix_invalidate_window_content(globals, state->r3);
 }]=]
     classix_unknown_text "${classix_unknown_text}")
+  if(NOT classix_unknown_text MATCHES "ShowWindow received an invalid window")
+    classix_replace(
+      "void InterfaceLib_ShowWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n"
+      "void InterfaceLib_ShowWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tif (!state->r3 || !globals->allocator.IsGuestMemoryAccessible(state->r3,\n\t\t\tsizeof(InterfaceLib::UGrafPort) + sizeof(Common::SInt16) + sizeof(uint8_t)))\n\t\tthrow std::invalid_argument(\"ShowWindow received an invalid window\");\n"
+      classix_unknown_text "${classix_unknown_text}")
+  endif()
   classix_replace(
     "void InterfaceLib_SetPort(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tUGrafPort& port = *globals->allocator.ToPointer<UGrafPort>(state->r3);\n\tglobals->grafPorts.SetCurrentPort(port);\n}"
     [=[void InterfaceLib_SetPort(InterfaceLib::Globals* globals, MachineState* state)
@@ -791,6 +801,12 @@ bool ClassixSetAppendedMenuEnabled(const Resources::MENU* menu,
     "void InterfaceLib_CloseWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tglobals->ipc().PerformAction<void>("
     "void InterfaceLib_CloseWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tuint8_t* windowRecord = globals->allocator.ToPointer<uint8_t>(state->r3);\n\twindowRecord[sizeof(InterfaceLib::UGrafPort) + sizeof(Common::SInt16)] = 0;\n\tglobals->ipc().PerformAction<void>("
     classix_unknown_text "${classix_unknown_text}")
+  if(NOT classix_unknown_text MATCHES "classix_dispose_aux_window\\(globals, state->r3\\)")
+    classix_replace(
+      "void InterfaceLib_CloseWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n"
+      "void InterfaceLib_CloseWindow(InterfaceLib::Globals* globals, MachineState* state)\n{\n\tclassix_dispose_aux_window(globals, state->r3);\n"
+      classix_unknown_text "${classix_unknown_text}")
+  endif()
   classix_replace(
     "IPCMessage::SetWindowVisibility, state->r3, false, false);"
     "IPCMessage::SetWindowVisibility, state->r3, false, false);\n\tclassix_recompute_window_visibility(globals);"
@@ -1189,6 +1205,18 @@ void InterfaceLib_LineTo(InterfaceLib::Globals* globals, MachineState* state)
     classix_replace(
       "std::unordered_map<uint32_t, WindowDefinition> windowDefinitions;"
       "std::unordered_map<uint32_t, WindowDefinition> windowDefinitions;\n\t\tstd::unordered_map<uint32_t, uint16_t> windowProcIDs;"
+      classix_globals_text "${classix_globals_text}")
+  endif()
+  if(NOT classix_globals_text MATCHES "auxWindowDefault;")
+    classix_replace(
+      "std::unordered_map<uint32_t, uint16_t> windowProcIDs;"
+      "std::unordered_map<uint32_t, uint16_t> windowProcIDs;\n\t\tuint32_t auxWindowDefault = 0;\n\t\tuint32_t auxWindowDefaultTable = 0;\n\t\tstd::unordered_map<uint32_t, uint32_t> auxWindows;"
+      classix_globals_text "${classix_globals_text}")
+  endif()
+  if(NOT classix_globals_text MATCHES "windowTitleHandles;")
+    classix_replace(
+      "std::unordered_map<uint32_t, uint32_t> auxWindows;"
+      "std::unordered_map<uint32_t, uint32_t> auxWindows;\n\t\tstd::unordered_map<uint32_t, uint32_t> windowTitleHandles;"
       classix_globals_text "${classix_globals_text}")
   endif()
   file(WRITE "${classix_interface_header}" "${classix_globals_text}")

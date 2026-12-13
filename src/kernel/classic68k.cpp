@@ -92,7 +92,7 @@ constexpr TrapStub kTrapEntries[] = {
   {0xa9bd, true}, {0xaa45, true}, {0xa913, true}, {0xa914, true}, {0xa92d, true}, {0xa92e, true}, {0xa92f, true},
   {0xa954, true}, {0xa955, true}, {0xa956, true},
   {0xa905, true}, {0xa926, true},
-  {0xa900, true}, {0xa902, true}, {0xa887, true}, {0xa888, true}, {0xa889, true},
+  {0xa900, true}, {0xa902, true}, {0xa903, true}, {0xa887, true}, {0xa888, true}, {0xa889, true},
   {0xa9cb, true}, {0xa9cd, true}, {0xa9cf, true}, {0xa9d0, true}, {0xa9d1, true},
   {0xa9d2, true}, {0xa83e, true}, {0xa83d, true},
   {0xa9d3, true}, {0xa9d4, true}, {0xa9d5, true}, {0xa9d6, true},
@@ -120,9 +120,12 @@ constexpr TrapStub kTrapEntries[] = {
   {0xa1ad, false}, {0xa090, false}, {0xa98b, true}, {0xaa33, true}, {0xaa34, true},
   {0xaa24, true}, {0xaa27, true}, {0xaa28, true}, {0xaa29, true}, {0xaa2a, true}, {0xaa2b, true}, {0xaa2c, true}, {0xaa2d, true}, {0xaa31, true}, {0xaa32, true},
   {0xa86d, true}, {0xa86f, true}, {0xa87d, true},
-  {0xa870, true}, {0xa871, true}, {0xa873, true}, {0xa874, true}, {0xa876, true}, {0xa878, true},
+  {0xa870, true}, {0xa871, true}, {0xa873, true}, {0xa874, true}, {0xa875, true}, {0xa876, true},
+  {0xa877, true}, {0xa878, true},
   {0xa879, true}, {0xa87a, true}, {0xa87b, true}, {0xa87c, true},
-  {0xaa00, true}, {0xaa01, true}, {0xaa02, true}, {0xaa08, true}, {0xaa0c, true},
+  {0xaa00, true}, {0xaa01, true}, {0xaa02, true}, {0xaa07, true}, {0xaa08, true},
+  {0xaa09, true}, {0xaa0a, true}, {0xaa0b, true}, {0xaa0c, true},
+  {0xaa0d, true}, {0xaa0e, true},
   {0xaa12, true}, {0xab1d, true},
   {0xa891, true}, {0xa892, true}, {0xa893, true}, {0xa894, true}, {0xa896, true}, {0xa897, true},
   {0xa89a, true}, {0xa89b, true}, {0xa89c, true}, {0xa89d, true}, {0xa89e, true},
@@ -146,7 +149,7 @@ constexpr TrapStub kTrapEntries[] = {
   {0xaa14, true}, {0xaa15, true}, {0xaa16, true}, {0xaa17, true}, {0xaa18, true}, {0xaa19, true},
   {0xaa1e, true}, {0xaa1f, true}, {0xaa25, true},
   {0xaa1a, true}, {0xaa1b, true}, {0xaa1c, true}, {0xaa26, true},
-  {0xaa35, true}, {0xaa36, true}, {0xaa39, true}, {0xaa3f, true}, {0xaa40, true},
+  {0xaa35, true}, {0xaa36, true}, {0xaa39, true}, {0xaa3d, true}, {0xaa3e, true}, {0xaa3f, true}, {0xaa40, true},
   {0xaa90, true}, {0xaa91, true}, {0xaa92, true}, {0xaa93, true}, {0xaa94, true},
   {0xaa95, true}, {0xaa96, true}, {0xaa97, true}, {0xaa98, true}, {0xaa99, true},
   {0xaa9a, true}, {0xaa9b, true}, {0xaa9c, true}, {0xaa9d, true}, {0xaa9e, true},
@@ -155,9 +158,9 @@ constexpr TrapStub kTrapEntries[] = {
   {0xa000, false}, {0xa001, false}, {0xa002, false}, {0xa003, false}, {0xa007, false},
   {0xa008, false}, {0xa009, false}, {0xa00a, false}, {0xa00b, false}, {0xa00c, false},
   {0xa00d, false}, {0xa010, false}, {0xa011, false}, {0xa012, false}, {0xa013, false},
-  {0xa015, false}, {0xa018, false}, {0xa041, false}, {0xa042, false}, {0xa044, false},
+  {0xa015, false}, {0xa017, false}, {0xa018, false}, {0xa041, false}, {0xa042, false}, {0xa044, false},
   {0xa045, false}, {0xaa52, true}, {0xa823, true}, {0xa9c8, true}, {0xa98c, true},
-  {0xa97c, true}, {0xa983, true}, {0xa981, true}, {0xa978, true}, {0xa97e, true},
+  {0xa97c, true}, {0xa97d, true}, {0xa983, true}, {0xa981, true}, {0xa978, true}, {0xa97e, true},
   {0xa98d, true}, {0xa98e, true}, {0xa98f, true}, {0xa990, true},
   {0xa991, true}, {0xa95d, true}, {0xa95e, true}, {0xa95f, true},
   {0xa960, true}, {0xa963, true}, {0xa898, true}, {0xa899, true},
@@ -3012,6 +3015,25 @@ struct Runtime {
     return true;
   }
 
+  bool clear_port_pixel_pattern(u32 handle) {
+    const auto found = std::find_if(pixel_patterns.begin(), pixel_patterns.end(),
+        [handle](const auto& pattern) { return pattern[0] == handle; });
+    if (found != pixel_patterns.end()) {
+      const auto parts = *found;
+      pixel_patterns.erase(found);
+      for (size_t i = 1; i < parts.size(); ++i) {
+        if (parts[i] && dispose_managed_handle(parts[i])) {
+          std::fprintf(stderr, "cocaine: cannot dispose 68k port pixel pattern component\n");
+          return false;
+        }
+      }
+    }
+    const u32 record = r32(handle);
+    std::fill_n(memory.begin() + record, 28, 0);
+    w16(record + 14, 0xffff);
+    return true;
+  }
+
   bool reset_color_port(ColorPort& color_port) {
     std::array<uint16_t, 3> highlight{};
     if (!quickdraw->highlight_color(highlight)) return false;
@@ -3022,6 +3044,8 @@ struct Runtime {
         return false;
       }
     }
+    for (size_t i = 4; i < sizes.size(); ++i)
+      if (!clear_port_pixel_pattern(color_port.handles[i])) return false;
     for (size_t i = 0; i < sizes.size(); ++i)
       std::fill_n(memory.begin() + color_port.addresses[i], sizes[i], 0);
     for (size_t i : {2u, 3u})
@@ -3290,6 +3314,8 @@ struct Runtime {
       }
       region_allocations[i - 2] = region->allocation;
     }
+    for (size_t i = 4; i < sizes.size(); ++i)
+      if (!clear_port_pixel_pattern(found->handles[i])) return false;
     for (size_t i = 0; i < sizes.size(); ++i) {
       u32 allocation = (sizes[i] + 3) & ~3u;
       if (i == 2 || i == 3) {
@@ -3345,13 +3371,15 @@ struct Runtime {
         [port](const MonoPort& item) { return item.address == port; });
   }
 
-  bool mono_bitmap(u32 port, u32& base, u16& row, u16& width, u16& height) const {
+  bool mono_bitmap(u32 port, u32& base, u16& row, u16& width, u16& height,
+                   bool allow_overlapping_rows = false) const {
     if (!mono_port_handles_intact(port)) return false;
     base = r32(port + 2);
     row = r16(port + 6);
     const int w = (int16_t)r16(port + 14) - (int16_t)r16(port + 10);
     const int h = (int16_t)r16(port + 12) - (int16_t)r16(port + 8);
-    const u64 bytes = (u64)row * (h > 0 ? h : 0);
+    const u64 used = w > 0 ? (u64(w) + 7) / 8 : 0;
+    const u64 bytes = h > 0 ? std::max<u64>((u64)row * h, (u64)row * (h - 1) + used) : 0;
     const auto contains = [base, bytes](u32 address, u32 size) {
       return base >= address && (u64)base + bytes <= (u64)address + size;
     };
@@ -3368,7 +3396,8 @@ struct Runtime {
                      contains(state.address, state.logical_size);
             });
     if ((row & 0xc001) || !row || w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
-        (unsigned(w) + 7) / 8 > row || base < 0x1000 || !valid(base, bytes) || !owned) {
+        (!allow_overlapping_rows && used > row) ||
+        base < 0x1000 || !valid(base, bytes) || !owned) {
       std::fprintf(stderr, "cocaine: invalid or unowned 68k monochrome bitmap "
                    "(port=0x%08x base=0x%08x rowBytes=0x%04x size=%dx%d)\n",
                    port, base, row, w, h);
@@ -3378,10 +3407,11 @@ struct Runtime {
     return true;
   }
 
-  bool valid_mono_bitmap_port(u32 port, classic_region::Region& clip) const {
+  bool valid_mono_bitmap_port(u32 port, classic_region::Region& clip,
+                              bool allow_overlapping_rows = false) const {
     u32 base;
     u16 row, width, height;
-    if (!mono_bitmap(port, base, row, width, height)) return false;
+    if (!mono_bitmap(port, base, row, width, height, allow_overlapping_rows)) return false;
     const std::array<classic_region::Band, 1> bands = {
         classic_region::Band{(int16_t)r16(port + 8), (int16_t)r16(port + 12),
                              {{(int16_t)r16(port + 10), (int16_t)r16(port + 14)}}}};
@@ -3400,7 +3430,8 @@ struct Runtime {
       if (!read_region(r32(port + offset), rect) ||
           !classic_region::intersect(clip, rect, clip, &error)) return false;
     }
-    return quickdraw->select_monochrome_surface(width, height, row) &&
+    const u16 surface_row = (width + 7u) / 8 > row ? (u16)((width + 15u) / 16 * 2) : row;
+    return quickdraw->select_monochrome_surface(width, height, surface_row) &&
            quickdraw->set_origin((int16_t)r16(port + 10), (int16_t)r16(port + 8));
   }
 
@@ -3597,6 +3628,50 @@ struct Runtime {
     return true;
   }
 
+  bool move_port_to(u32 sp, bool trace) {
+    if (!graf_initialized || (sp & 1) || !valid(sp, 4)) {
+      std::fprintf(stderr, "cocaine: invalid 68k MovePortTo stack or QuickDraw state\n");
+      return false;
+    }
+    const u32 port = r32(graf_global);
+    if ((port & 1) || port < 0x1000 || !valid(port, 108)) {
+      std::fprintf(stderr, "cocaine: invalid 68k MovePortTo current port\n");
+      return false;
+    }
+    u32 bounds = port + 8;
+    if ((r16(port + 6) & 0xc000) == 0xc000) {
+      const u32 handle = r32(port + 2);
+      if ((handle & 1) || !valid(handle, 4) || (r32(handle) & 1) ||
+          !valid(r32(handle), 50)) {
+        std::fprintf(stderr, "cocaine: invalid 68k MovePortTo pixel map\n");
+        return false;
+      }
+      bounds = r32(handle) + 6;
+    }
+    const int top = (int16_t)r16(port + 16) - (int16_t)r16(sp);
+    const int left = (int16_t)r16(port + 18) - (int16_t)r16(sp + 2);
+    const int bottom = top + (int16_t)r16(bounds + 4) - (int16_t)r16(bounds);
+    const int right = left + (int16_t)r16(bounds + 6) - (int16_t)r16(bounds + 2);
+    for (int value : {top, left, bottom, right}) {
+      if (value < INT16_MIN || value > INT16_MAX) {
+        std::fprintf(stderr, "cocaine: unrepresentable 68k MovePortTo bounds\n");
+        return false;
+      }
+    }
+    w16(bounds, (u16)top); w16(bounds + 2, (u16)left);
+    w16(bounds + 4, (u16)bottom); w16(bounds + 6, (u16)right);
+    if (trace)
+      std::fprintf(stderr, "68k MovePortTo port=%08x bounds=%08x {%d,%d,%d,%d}\n",
+                   port, bounds, top, left, bottom, right);
+    for (auto& entry : color_ports) {
+      if (entry.address != port) continue;
+      entry.origin_h = (int16_t)left; entry.origin_v = (int16_t)top;
+      break;
+    }
+    m68k_set_reg(M68K_REG_SP, sp + 4);
+    return true;
+  }
+
   bool set_color_origin(u32 sp, int16_t h, int16_t v) {
     if (!graf_initialized || !quickdraw) {
       std::fprintf(stderr, "cocaine: 68k SetOrigin requires an initialized color port\n");
@@ -3783,7 +3858,7 @@ struct Runtime {
     }
   }
 
-  bool color_patterns(u32 port, std::array<u8, 8>& pen, std::array<u8, 8>& background) const {
+  bool color_patterns(u32 port, std::array<u8, 8>& pen, std::array<u8, 8>& background) {
     const auto found = std::find_if(color_ports.begin(), color_ports.end(),
                                     [port](const ColorPort& item) { return item.address == port; });
     const bool monochrome = found == color_ports.end();
@@ -3801,11 +3876,16 @@ struct Runtime {
     if (monochrome) {
       std::copy_n(memory.begin() + port + 58, pen.size(), pen.begin());
       std::copy_n(memory.begin() + port + 32, background.size(), background.begin());
-      return true;
+      return !quickdraw || quickdraw->set_pixel_patterns({}, {});
     }
+    std::array<std::vector<u8>, 2> color;
     for (size_t p = 0; p < 2; ++p) {
-      const u32 pattern = found->addresses[p == 0 ? 5 : 4];
-      for (u32 i = 0; i < 20; ++i) {
+      const unsigned index = p == 0 ? 5 : 4;
+      const u32 pattern = found->addresses[index];
+      if (r16(pattern)) {
+        if (!flatten_pixel_pattern(found->handles[index], color[p])) return false;
+        if (color[p][0] == 0 && color[p][1] == 0) color[p].clear();
+      } else for (u32 i = 0; i < 20; ++i) {
         const u8 expected = i == 14 || i == 15 ? 0xff : 0;
         if (memory[pattern + i] != expected) {
           std::fprintf(stderr, "cocaine: unsupported 68k rectangle drawing pattern\n");
@@ -3815,7 +3895,7 @@ struct Runtime {
       auto& target = p == 0 ? pen : background;
       std::copy_n(memory.begin() + pattern + 20, target.size(), target.begin());
     }
-    return true;
+    return quickdraw->set_pixel_patterns(color[0], color[1]);
   }
 
   bool new_menu_list(u32 sp, u32 size, u32& handle) {
@@ -5748,6 +5828,38 @@ struct Runtime {
     const unsigned dir = hfs ? 0 : kFileNoDirectory;
     Call call{};
     switch (number) {
+      case 0x17: {
+        if ((pb & 1) || pb < 0x1000 || !valid(pb, 24) || !filesystem) {
+          std::fprintf(stderr, "cocaine: invalid 68k Eject parameter block or filesystem bridge\n");
+          return false;
+        }
+        std::vector<ClassicFileArgument> args(1);
+        args[0].pointer = args[0].output = true;
+        args[0].bytes.resize(122);
+        const u32 name = r32(pb + 18);
+        int16_t volume = (int16_t)r16(pb + 22);
+        if (const auto* wd = working_directory(volume)) volume = wd->volume;
+        file_word(args[0].bytes, 22, (u16)volume);
+        if (name) {
+          ClassicFileArgument input;
+          input.pointer = input.output = true;
+          if (!read_pascal_string(name, input.bytes)) {
+            std::fprintf(stderr, "cocaine: invalid 68k Eject volume name\n");
+            return false;
+          }
+          input.bytes.resize(std::max<size_t>(32, input.bytes.size()));
+          args[0].links.emplace_back(18, 1);
+          args.push_back(std::move(input));
+          file_word(args[0].bytes, 28, (u16)-1);
+        }
+        uint32_t result;
+        error = filesystem->call_file_manager("PBHGetVInfoSync", args, result)
+            ? (int16_t)result : -36; // ioErr
+        // Host-backed volumes remain mounted; never forward a destructive eject.
+        if (!error) error = -47; // fBsyErr
+        w16(pb + 16, (u16)error);
+        return true;
+      }
       case 0x00: call = {"PBHOpenSync", 80, kFileName | kFileOpens | kFileDirectory | dir}; break;
       case 0x01: call = {"PBCloseSync", 50, kFileCloses}; break;
       case 0x02: call = {"PBReadSync", 50, kFileReference | kFileReadBuffer}; break;
@@ -6139,6 +6251,38 @@ struct Runtime {
     return get_resource(system_dialog_resources.back().resource, handle);
   }
 
+  bool allocate_pixel_pattern(u32 sp, const ClassicPixelPattern& parts, u32& result) {
+    result = 0;
+    if (parts.record.size() != 28 || (!parts.map.empty() && parts.map.size() != 50)) {
+      std::fprintf(stderr, "cocaine: invalid 68k pixel pattern components\n");
+      return false;
+    }
+    const std::array<std::span<const u8>, 4> bytes{
+        parts.record, parts.map, parts.pixels, parts.table};
+    std::array<u32, 4> handles{};
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      if (bytes[i].empty() && (i != 2 || parts.map.empty())) continue;
+      const int error = new_handle((u32)bytes[i].size(), sp, false, handles[i]);
+      if (error) {
+        for (u32 handle : handles) if (handle) dispose_managed_handle(handle);
+        w16(0x220, (u16)error);
+        return true;
+      }
+      std::copy(bytes[i].begin(), bytes[i].end(), memory.begin() + r32(handles[i]));
+    }
+    const u32 pat = r32(handles[0]);
+    w32(pat + 2, handles[1]); w32(pat + 6, handles[2]);
+    w32(pat + 10, 0); w16(pat + 14, 0xffff); w32(pat + 16, 0);
+    if (handles[1]) {
+      const u32 map = r32(handles[1]);
+      w32(map, 0); w32(map + 42, handles[3]); w32(map + 46, 0);
+    }
+    pixel_patterns.push_back(handles);
+    result = handles[0];
+    w16(0x220, 0);
+    return true;
+  }
+
   bool get_pixel_pattern(u32 sp, u16 id, u32& result) {
     result = 0;
     u32 source;
@@ -6160,36 +6304,100 @@ struct Runtime {
                    (int)(int16_t)id);
       return false;
     }
-    const std::array<u32, 4> sizes{28, layout.map ? 50u : 0u,
-                                  (u32)layout.pixels, (u32)layout.table_size};
-    std::array<u32, 4> handles{};
-    for (size_t i = 0; i < sizes.size(); ++i) {
-      if (!sizes[i]) continue;
-      const int error = new_handle(sizes[i], sp, false, handles[i]);
-      if (error) {
-        for (u32 handle : handles) if (handle) dispose_managed_handle(handle);
-        w16(0x220, (u16)error);
-        return true;
-      }
+    ClassicPixelPattern parts;
+    parts.record.assign(contents.begin(), contents.begin() + 28);
+    if (layout.map) {
+      parts.map.assign(contents.begin() + layout.map, contents.begin() + layout.map + 50);
+      parts.pixels.assign(contents.begin() + layout.data,
+                          contents.begin() + layout.data + layout.pixels);
+      if (layout.table_size)
+        parts.table.assign(contents.begin() + layout.table,
+                           contents.begin() + layout.table + layout.table_size);
     }
-    std::copy_n(contents.begin(), 28, memory.begin() + r32(handles[0]));
-    const u32 pat = r32(handles[0]);
-    w32(pat + 2, handles[1]); w32(pat + 6, handles[2]);
-    w32(pat + 10, 0); w16(pat + 14, 0xffff); w32(pat + 16, 0);
-    if (handles[1]) {
-      const u32 map = r32(handles[1]);
-      std::copy_n(contents.begin() + layout.map, 50, memory.begin() + map);
-      std::copy_n(contents.begin() + layout.data, layout.pixels, memory.begin() + r32(handles[2]));
-      if (handles[3])
-        std::copy_n(contents.begin() + layout.table, layout.table_size,
-                    memory.begin() + r32(handles[3]));
-      w32(map, 0); w32(map + 42, handles[3]); w32(map + 46, 0);
-    }
-    pixel_patterns.push_back(handles);
-    result = handles[0];
-    w16(0x220, 0);
+    if (!allocate_pixel_pattern(sp, parts, result)) return false;
     w16(0xa60, 0);
     return true;
+  }
+
+  bool replace_pixel_pattern(u32 sp, u32 target, const ClassicPixelPattern& parts) {
+    auto old = std::find_if(pixel_patterns.begin(), pixel_patterns.end(),
+        [target](const auto& pattern) { return pattern[0] == target; });
+    const bool port_pattern = std::any_of(color_ports.begin(), color_ports.end(),
+        [target](const ColorPort& port) {
+          return std::find(port.handles.begin() + 4, port.handles.end(), target) !=
+                 port.handles.end();
+        });
+    if ((old == pixel_patterns.end() && !port_pattern) || handle_size(target) != 28) {
+      std::fprintf(stderr, "cocaine: invalid 68k destination pixel pattern\n");
+      return false;
+    }
+    const auto previous = old == pixel_patterns.end()
+        ? std::array<u32, 4>{target, 0, 0, 0} : *old;
+    for (u32 part : previous) {
+      if (part && handle_size(part) < 0) {
+        std::fprintf(stderr, "cocaine: invalid 68k pixel pattern component handle\n");
+        return false;
+      }
+    }
+    const u32 record = r32(target);
+    if (r32(record + 2) != previous[1] || r32(record + 6) != previous[2] ||
+        r32(record + 10) || r32(record + 16) ||
+        (previous[1] && r32(r32(previous[1]) + 42) != previous[3])) {
+      std::fprintf(stderr, "cocaine: modified 68k destination pixel pattern handles\n");
+      return false;
+    }
+    u32 replacement = 0;
+    if (!allocate_pixel_pattern(sp, parts, replacement)) return false;
+    if (!replacement) return true;
+    const auto allocated = pixel_patterns.back();
+    pixel_patterns.pop_back();
+    std::copy_n(memory.begin() + r32(replacement), 28, memory.begin() + r32(target));
+    old = std::find_if(pixel_patterns.begin(), pixel_patterns.end(),
+        [target](const auto& pattern) { return pattern[0] == target; });
+    if (old == pixel_patterns.end()) {
+      pixel_patterns.push_back(allocated);
+      old = pixel_patterns.end() - 1;
+    }
+    *old = allocated;
+    (*old)[0] = target;
+    for (size_t i = 1; i < previous.size(); ++i) {
+      if (previous[i] && dispose_managed_handle(previous[i])) {
+        std::fprintf(stderr, "cocaine: cannot dispose replaced 68k pixel pattern component\n");
+        return false;
+      }
+    }
+    if (dispose_managed_handle(replacement)) {
+      std::fprintf(stderr, "cocaine: cannot dispose temporary 68k pixel pattern handle\n");
+      return false;
+    }
+    return true;
+  }
+
+  bool copy_pixel_pattern(u32 sp, u32 source, u32 target) {
+    std::vector<u8> bytes;
+    if (!flatten_pixel_pattern(source, bytes)) return false;
+    if (source == target) return true;
+    ClassicPixelPattern parts;
+    auto read = [&](u32 handle, std::vector<u8>& out, u32 minimum) {
+      const int length = handle_size(handle);
+      if (length < 0 || (u32)length < minimum || !valid(r32(handle), (u32)length)) {
+        std::fprintf(stderr, "cocaine: invalid 68k source pixel pattern component\n");
+        return false;
+      }
+      out.assign(memory.begin() + r32(handle), memory.begin() + r32(handle) + length);
+      return true;
+    };
+    if (!read(source, parts.record, 28)) return false;
+    parts.record.resize(28);
+    const u32 record = r32(source);
+    if (r16(record)) {
+      const u32 map = r32(record + 2), pixels = r32(record + 6);
+      if (!read(map, parts.map, 50) || !read(pixels, parts.pixels, 0)) return false;
+      parts.map.resize(50);
+      const u32 table = r32(r32(map) + 42);
+      if (table && !read(table, parts.table, 8)) return false;
+    }
+    return replace_pixel_pattern(sp, target, parts);
   }
 
   bool pixel_pattern_part(u32 handle) const {
@@ -6213,8 +6421,12 @@ struct Runtime {
       bytes[offset + 2] = value >> 8; bytes[offset + 3] = value;
     };
     const u32 pat = r32(handle);
-    if (r16(pat) == 1) {
+    if (r16(pat) == 1 || r16(pat) == 2) {
       const u32 map_handle = r32(pat + 2), data_handle = r32(pat + 6);
+      if (r16(pat) == 1 && handle_size(data_handle) == 0) {
+        bytes[0] = bytes[1] = 0;
+        return true;
+      }
       if (!append_handle(map_handle, 50)) return false;
       bytes.resize(78);
       const u32 map = r32(map_handle), table_handle = r32(map + 42);
@@ -6226,7 +6438,16 @@ struct Runtime {
     }
     classic_pixpat::Layout layout;
     if (!classic_pixpat::layout(bytes, layout)) {
-      std::fprintf(stderr, "cocaine: invalid or unsupported 68k pixel pattern\n");
+      std::fprintf(stderr, "cocaine: invalid or unsupported 68k pixel pattern 0x%08x (type %u, %zu bytes)\n",
+                   handle, r16(pat), bytes.size());
+      if ((r16(pat) == 1 || r16(pat) == 2) && bytes.size() >= 78) {
+        const u32 map = r32(r32(pat + 2));
+        std::fprintf(stderr, "cocaine: pixel pattern bounds %d,%d,%d,%d stride %u depth %u format %u/%u/%u/%u\n",
+                     (int16_t)r16(map + 6), (int16_t)r16(map + 8),
+                     (int16_t)r16(map + 10), (int16_t)r16(map + 12),
+                     r16(map + 4) & 0x3fff, r16(map + 32), r16(map + 16),
+                     r16(map + 30), r16(map + 34), r16(map + 36));
+      }
       return false;
     }
     return true;
@@ -7334,7 +7555,7 @@ struct Runtime {
     return valid(item, 14);
   }
 
-  bool new_dialog(u32 sp) {
+  bool get_new_dialog(u32 sp) {
     if ((sp & 1) || sp < 20 || !valid(sp - 20, 34) || !dialog_strings[0]) return false;
     w32(sp + 10, 0);
     const u16 dialog_id = r16(sp + 8);
@@ -7366,15 +7587,56 @@ struct Runtime {
     const ClassicResource* list = find(0x4449544c, items_id, true);
     if (!list) { w16(0xa60, (u16)-192); return true; }
     if (!get_resource(*list, handle)) return false;
+    return create_dialog(sp, window, r32(sp + 4), r32(sp), handle, true,
+                         sp + 10, 14, dialog_id, items_id);
+  }
+
+  bool new_dialog(u32 sp) {
+    if ((sp & 1) || sp < 20 || !valid(sp - 20, 54) || !dialog_strings[0]) {
+      std::fprintf(stderr, "cocaine: invalid 68k NewDialog stack or uninitialized Dialog Manager\n");
+      return false;
+    }
+    w32(sp + 30, 0);
+    const u32 title = r32(sp + 18), rect = r32(sp + 22);
+    if ((rect & 1) || rect < 0x1000 || !valid(rect, 8) ||
+        title < 0x1000 || !valid(title, 1) || !valid(title, (u32)r8(title) + 1)) {
+      std::fprintf(stderr, "cocaine: invalid 68k NewDialog bounds or title\n");
+      return false;
+    }
+    ClassicWindowResource window;
+    for (u32 i = 0; i < 4; ++i) window.bounds[i] = (int16_t)r16(rect + i * 2);
+    window.title.assign(memory.begin() + title + 1, memory.begin() + title + 1 + r8(title));
+    window.visible = r8(sp + 16) != 0;
+    window.procedure = (int16_t)r16(sp + 14);
+    window.go_away = r8(sp + 8) != 0;
+    window.refcon = (int32_t)r32(sp + 4);
+    return create_dialog(sp, window, r32(sp + 26), r32(sp + 10), r32(sp), false,
+                         sp + 30, 34);
+  }
+
+  bool create_dialog(u32 sp, const ClassicWindowResource& window, u32 storage,
+                     u32 behind, u32 handle, bool resource_template,
+                     u32 output, u32 argument_bytes, u16 dialog_id = 0, u16 items_id = 0) {
     const int list_size = handle_size(handle);
-    const u32 list_data = r32(handle);
-    if (list_size < 2 || !valid(list_data, list_size)) return false;
+    const u32 list_data = list_size >= 2 ? r32(handle) : 0;
+    if (list_size < 2 || !valid(list_data, list_size) ||
+        std::any_of(dialogs.begin(), dialogs.end(),
+                    [handle](const Dialog& dialog) { return dialog.items == handle; })) {
+      std::fprintf(stderr, "cocaine: invalid 68k dialog item-list handle 0x%08x\n", handle);
+      return false;
+    }
     const int count = (int16_t)r16(list_data) + 1;
-    if (count < 0 || count > (list_size - 2) / 14) return false;
+    if (count < 0 || count > (list_size - 2) / 14) {
+      std::fprintf(stderr, "cocaine: invalid 68k dialog item-list count\n");
+      return false;
+    }
     Dialog dialog;
     size_t offset = 2;
     for (int i = 0; i < count; ++i) {
-      if (offset > (size_t)list_size || (size_t)list_size - offset < 14) return false;
+      if (offset > (size_t)list_size || (size_t)list_size - offset < 14) {
+        std::fprintf(stderr, "cocaine: truncated 68k dialog item list\n");
+        return false;
+      }
       const u32 item = list_data + (u32)offset;
       const u8 type = r8(item + 12) & 127, length = r8(item + 13);
       const size_t extent = 14 + length + (length & 1);
@@ -7386,23 +7648,39 @@ struct Runtime {
         return false;
       }
       if ((int16_t)r16(item + 4) >= (int16_t)r16(item + 8) ||
-          (int16_t)r16(item + 6) >= (int16_t)r16(item + 10)) return false;
+          (int16_t)r16(item + 6) >= (int16_t)r16(item + 10)) {
+        std::fprintf(stderr, "cocaine: invalid 68k dialog item bounds\n");
+        return false;
+      }
+      if (!resource_template && type == 0 && r32(item) &&
+          ((r32(item) & 1) || r32(item) < 0x1000 || !valid(r32(item), 2))) {
+        std::fprintf(stderr, "cocaine: invalid 68k NewDialog user-item procedure\n");
+        return false;
+      }
       dialog.offsets.push_back((u32)offset);
       offset += extent;
     }
-    // DITLs in resources are templates, not live DialogRecords or item handles.
     const std::vector<u8> contents(memory.begin() + list_data, memory.begin() + list_data + list_size);
     auto release = [&]() {
       for (u32 icon : dialog.owned_color_icons) dispose_color_icon(icon);
       for (u32 owned : dialog.owned) dispose_managed_handle(owned);
     };
-    if (new_handle(list_size, sp, false, dialog.items)) return true;
+    if (resource_template) {
+      // GetNewDialog must not mutate the DITL resource template.
+      if (new_handle(list_size, sp, false, dialog.items)) return true;
+    } else {
+      const auto resource = std::find_if(resource_handles.begin(), resource_handles.end(),
+          [handle](const LoadedResource& entry) { return entry.handle == handle; });
+      if (resource != resource_handles.end() && !detach_resource(handle)) return false;
+      dialog.items = handle;
+    }
     dialog.owned.push_back(dialog.items);
     std::copy(contents.begin(), contents.end(), memory.begin() + r32(dialog.items));
     for (u32 item_offset : dialog.offsets) {
       const u8 type = contents[item_offset + 12] & 127;
       const u8 length = contents[item_offset + 13];
-      u32 item_handle = 0;
+      u32 item_handle = !resource_template && type == 0
+                            ? r32(r32(dialog.items) + item_offset) : 0;
       if (type >= 4 && type <= 7) {
         u32 template_data = 0, popup_menu = 0;
         u16 procedure = type - 4;
@@ -7525,7 +7803,8 @@ struct Runtime {
       }
       w32(r32(dialog.items) + item_offset, item_handle);
     }
-    if (!create_color_window(sp, window, r32(sp + 4), r32(sp), nullptr, dialog.window, 170)) {
+    if (!create_color_window(sp, window, storage, behind, nullptr, dialog.window,
+                             170, argument_bytes)) {
       release();
       return false;
     }
@@ -7552,11 +7831,11 @@ struct Runtime {
     const bool text_ready = te_new(sp - 20);
     w32(graf_global, saved_port);
     if (!text_ready || !(dialog.text_edit = r32(sp - 12))) {
-      const u32 behind = r32(sp);
+      const u32 saved_argument = r32(sp);
       w32(sp, dialog.window);
       const bool disposed = dispose_window(sp);
       m68k_set_reg(M68K_REG_SP, sp);
-      w32(sp, behind);
+      w32(sp, saved_argument);
       release();
       return text_ready && disposed;
     }
@@ -7564,7 +7843,7 @@ struct Runtime {
     dialog.owned.push_back(r32(r32(dialog.text_edit) + 62));
     w32(dialog.window + 160, dialog.text_edit);
     const u32 address = dialog.window;
-    if (!dialog_colors(dialog, dialog_id, items_id)) return false;
+    if (resource_template && !dialog_colors(dialog, dialog_id, items_id)) return false;
     dialogs.push_back(std::move(dialog));
     if (!paint_dialog_background(dialogs.back(), sp)) return false;
     for (size_t i = 0; i < dialogs.back().offsets.size(); ++i) {
@@ -7574,7 +7853,7 @@ struct Runtime {
         break;
       }
     }
-    w32(sp + 10, address);
+    w32(output, address);
     w16(0xa60, 0);
     return true;
   }
@@ -8002,8 +8281,9 @@ struct Runtime {
     }
     const u32 filter = r32(sp);
     const u16 id = r16(sp + 4);
-    if (filter) {
-      std::fprintf(stderr, "cocaine: 68k Alert modal filter callbacks are not supported\n");
+    if (filter && ((filter & 1) || filter < 0x1000 || !valid(filter, 2) ||
+                   sp < 128 || !valid(sp - 128, 136))) {
+      std::fprintf(stderr, "cocaine: invalid 68k Alert modal filter or callback stack\n");
       return false;
     }
     const ClassicResource* resource = find(0x414c5254, id, true); // 'ALRT'
@@ -8039,7 +8319,8 @@ struct Runtime {
     return true;
   }
 
-  bool finish_alert(u32 sp, AlertPlan& plan, bool trace) {
+  bool finish_alert(u32 sp, AlertPlan& plan, bool trace, u32& filtered_dialog) {
+    filtered_dialog = 0;
     const u16 stage = plan.stage, ditl_id = plan.ditl_id, position = plan.position;
     const u32 filter = plan.filter;
     ClassicWindowResource& window = plan.window;
@@ -8144,8 +8425,17 @@ struct Runtime {
       return false;
     }
     const u32 saved_port = r32(graf_global), saved_device = current_device;
-    u32 dialog;
-    if (!create_color_window(sp, window, 0, 0xffffffff, nullptr, dialog)) return false;
+    u32 dialog = 0;
+    if (filter) {
+      if (!create_dialog(sp, window, 0, 0xffffffff, handle, true, sp - 24, 6, 0, ditl_id))
+        return false;
+      dialog = r32(sp - 24);
+      if (!dialog) {
+        std::fprintf(stderr, "cocaine: cannot allocate filtered 68k alert dialog\n");
+        return false;
+      }
+      w16(dialog + 168, (stage & 8) ? 2 : 1);
+    } else if (!create_color_window(sp, window, 0, 0xffffffff, nullptr, dialog)) return false;
     w16(dialog + 108, 2);
     w32(graf_global, dialog);
     current_device = color_device;
@@ -8212,6 +8502,7 @@ struct Runtime {
         }
       }
       if (!synchronize_integrated()) return false;
+      if (filter) return integrated->draw_dialog(dialog, items);
       if (!integrated->run_alert(dialog, items, (stage & 8) ? 2 : 1, selected)) return false;
       const auto selection = std::find_if(items.begin(), items.end(), [selected](const auto& item) {
         return item.number == selected && (item.type == 4 || item.type == 32) && item.enabled;
@@ -8222,13 +8513,20 @@ struct Runtime {
       }
       return true;
     }();
-    w32(sp, dialog);
-    const bool disposed = dispose_window(sp);
-    w32(sp, filter);
+    bool disposed = true;
+    if (!filter || !presented) {
+      w32(sp, dialog);
+      disposed = filter ? dispose_dialog(sp) : dispose_window(sp);
+      w32(sp, filter);
+    }
     w32(graf_global, saved_port);
     current_device = saved_device;
     const bool synchronized = synchronize_integrated();
     if (!presented || !disposed || !synchronized) return false;
+    if (filter) {
+      filtered_dialog = dialog;
+      return true;
+    }
     w16(sp + 6, (u16)selected);
     w16(0xa60, 0);
     return true;
@@ -11430,7 +11728,10 @@ struct WDefPen {
   int16_t h = 0, v = 0, width = 1, height = 1;
   uint16_t mode = 8;
   std::array<u8, 8> pattern = {255,255,255,255,255,255,255,255};
+  std::array<u8, 8> background_pattern{};
+  bool background_loaded = false;
   std::array<u16, 3> fore = {0,0,0}, back = {65535,65535,65535};
+  bool fore_loaded = false, back_loaded = false;
 };
 
 void wdef_paint(const Classic68kWDefCanvas& canvas, const WDefPen& pen,
@@ -11453,27 +11754,23 @@ void wdef_paint(const Classic68kWDefCanvas& canvas, const WDefPen& pen,
 }
 
 bool wdef_draw_trap(Runtime& vm, const Classic68kWDefCanvas& canvas,
-                    WDefPen& pen, u32 current_port, u16 op, u32 sp,
+                    WDefPen& pen, u32 current_port, u32 color_manager_port, u16 op, u32 sp,
                     std::string& error) {
-  const u32 size = op == 0xa89e ? 0 : op == 0xa8a5 || op == 0xaa42 ? 8 : 4;
+  const bool frame_port = current_port == canvas.manager_port ||
+      (color_manager_port && current_port == color_manager_port);
+  const u32 size = op == 0xa89e ? 0 : op == 0xa8a5 ? 8 : 4;
   const auto fail = [&](const char* reason) {
     char message[128];
     std::snprintf(message, sizeof(message), "68k WDEF drawing trap 0x%04x: %s", op, reason);
     error = message;
     return false;
   };
-  if ((sp & 1) || !vm.valid(sp, size + (op == 0xaa42 ? 2 : 0)))
+  if ((sp & 1) || !vm.valid(sp, size))
     return fail("invalid stack");
-  if (op == 0xaa42) {  // GetAuxWin(nil, &handle)
-    if (vm.r32(sp + 4) != 0) return fail("only the default auxiliary window is available");
-    const u32 out = vm.r32(sp);
-    if (!out || (out & 1) || !vm.valid(out, 4)) return fail("invalid handle output");
-    vm.w32(out, canvas.aux_window);
-    vm.w8(sp + size, 0);
-  } else if (op == 0xa893 || op == 0xa891) {
+  if (op == 0xa893 || op == 0xa891) {
     const int16_t h = vm.r16(sp + 2), v = vm.r16(sp);
     if (op == 0xa891) {
-      if (current_port != canvas.manager_port) return fail("drawing outside the frame port");
+      if (!frame_port) return fail("drawing outside the frame port");
       if (pen.mode != 8 && pen.mode != 10) return fail("unsupported pen mode");
       int x = pen.h, y = pen.v;
       const int dx = std::abs(h - x), dy = -std::abs(v - y);
@@ -11495,18 +11792,9 @@ bool wdef_draw_trap(Runtime& vm, const Classic68kWDefCanvas& canvas,
     pen.pattern.fill(255);
   } else {
     const u32 ptr = vm.r32(sp + (op == 0xa8a5 ? 4 : 0));
-    const u32 bytes = op == 0xaa48 ? 4 : op == 0xa898 || op == 0xa899 ? 18 :
-                      (op >= 0xaa14 && op <= 0xaa1a) ? 6 : 8;
+    const u32 bytes = op == 0xa898 || op == 0xa899 ? 18 : 8;
     if (!ptr || (ptr & 1) || !vm.valid(ptr, bytes)) return fail("invalid QuickDraw pointer");
-    if (op == 0xaa48) {
-      vm.w32(ptr, canvas.manager_port);
-    } else if (op == 0xaa14 || op == 0xaa15 || op == 0xaa19 || op == 0xaa1a) {
-      auto& color = (op == 0xaa14 || op == 0xaa19) ? pen.fore : pen.back;
-      for (u32 i = 0; i < color.size(); ++i) {
-        if (op >= 0xaa19) vm.w16(ptr + i * 2, color[i]);
-        else color[i] = vm.r16(ptr + i * 2);
-      }
-    } else if (op == 0xa898 || op == 0xa899) {
+    if (op == 0xa898 || op == 0xa899) {
       if (op == 0xa898) {
         vm.w16(ptr, pen.v); vm.w16(ptr + 2, pen.h);
         vm.w16(ptr + 4, pen.height); vm.w16(ptr + 6, pen.width);
@@ -11521,7 +11809,7 @@ bool wdef_draw_trap(Runtime& vm, const Classic68kWDefCanvas& canvas,
         for (u32 i = 0; i < 8; ++i) pen.pattern[i] = vm.r8(ptr + 10 + i);
       }
     } else {
-      if (current_port != canvas.manager_port) return fail("drawing outside the frame port");
+      if (!frame_port) return fail("drawing outside the frame port");
       const int top = (int16_t)vm.r16(ptr), left = (int16_t)vm.r16(ptr + 2);
       const int bottom = (int16_t)vm.r16(ptr + 4), right = (int16_t)vm.r16(ptr + 6);
       auto pattern = pen.pattern;
@@ -11532,7 +11820,7 @@ bool wdef_draw_trap(Runtime& vm, const Classic68kWDefCanvas& canvas,
         for (u32 i = 0; i < 8; ++i) pattern[i] = vm.r8(source + i);
         mode = 8;
       } else if (op == 0xa8a3) {
-        pattern.fill(0);
+        pattern = pen.background_pattern;
         mode = 8;
       } else if (op == 0xa8a4) {
         pattern.fill(255);
@@ -11832,8 +12120,64 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
   };
   u32 trace_vbl_steps = 0;
   bool wdef_has_scratch = false;
-  WDefPen drawing_pen;
+  std::unordered_map<u32, WDefPen> drawing_pens;
   u32 wdef_port = wdef ? wdef->window : 0;
+  const auto set_wdef_pen_size = [&](u32 port, int16_t width, int16_t height) {
+    if (!port || port > UINT32_MAX - 56 || !runtime.valid(port, 56) ||
+        width < 0 || height < 0)
+      return false;
+    if (memory.set_pen_size && port != wdef->window)
+      return memory.set_pen_size(port, width, height);
+    runtime.w16(port + 52, height);
+    runtime.w16(port + 54, width);
+    return true;
+  };
+  const auto wdef_window_color = [&](u32 port, std::array<u16, 3>& color,
+                                     bool foreground, bool write) {
+    if (port > UINT32_MAX - 88 || !runtime.valid(port, 88)) return false;
+    if (runtime.r16(port + 6) & 0x8000) {
+      const u32 offset = foreground ? 36 : 42;
+      for (u32 i = 0; i < color.size(); ++i) {
+        if (write) runtime.w16(port + offset + 2 * i, color[i]);
+        else color[i] = runtime.r16(port + offset + 2 * i);
+      }
+    } else {
+      const u32 offset = foreground ? 80 : 84;
+      if (write)
+        runtime.w32(port + offset, (u32(color[0] >> 8) << 16) |
+                                   (u32(color[1] >> 8) << 8) | (color[2] >> 8));
+      const u32 packed = runtime.r32(port + offset);
+      color = {u16(((packed >> 16) & 255) * 257), u16(((packed >> 8) & 255) * 257),
+               u16((packed & 255) * 257)};
+    }
+    return true;
+  };
+  const auto load_wdef_color = [&](u32 port, WDefPen& pen, bool foreground) {
+    auto& loaded = foreground ? pen.fore_loaded : pen.back_loaded;
+    auto& color = foreground ? pen.fore : pen.back;
+    if (!loaded) {
+      if (port == wdef->window) {
+        if (!wdef_window_color(port, color, foreground, false)) return false;
+      } else if (memory.port_color &&
+                 !memory.port_color(port, color, foreground, false)) return false;
+      loaded = true;
+    }
+    return true;
+  };
+  u32 wdef_manager_port = 0;
+  u32 wdef_color_manager_port = 0;
+  const auto manager_port = [&]() {
+    if (!wdef_manager_port) {
+      wdef_manager_port = memory.window_manager_port ? memory.window_manager_port() :
+          wdef && wdef->canvas ? wdef->canvas->manager_port : 0;
+    }
+    return wdef_manager_port;
+  };
+  const auto color_manager_port = [&]() {
+    if (!wdef_color_manager_port && memory.color_window_manager_port)
+      wdef_color_manager_port = memory.color_window_manager_port();
+    return wdef_color_manager_port;
+  };
   constexpr u32 kDeviceLoopReturn = 0xfffffff8;
   u32 device_return_pc = 0, device_return_sp = 0;
   for (u64 instruction_count = 0; instruction_count < instruction_limit;
@@ -11871,7 +12215,7 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
       return true;
     }
     const bool trap_stub = (pc & 0xff000000u) == 0xff000000u;
-    if ((pc & 1) || (!trap_stub && !runtime.valid(pc, 2))) {
+    if (!trap_stub && ((pc & 1) || !runtime.valid(pc, 2))) {
       error = "68k callback reached an invalid PC";
       return false;
     }
@@ -11962,6 +12306,49 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         m68k_set_reg(M68K_REG_PC, return_pc);
         return true;
       };
+      if (wdef && (opcode == 0xa910 || opcode == 0xaa48)) {
+        if (!advance_trap()) {
+          error = "68k WDEF Window Manager port stub has an invalid return address";
+          return false;
+        }
+        const u32 args = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((args & 1) || !runtime.valid(args, 4)) {
+          error = "68k WDEF Window Manager port has an invalid stack";
+          return false;
+        }
+        const u32 output = runtime.r32(args);
+        const u32 port = opcode == 0xaa48 ? color_manager_port() : manager_port();
+        if (!output || (output & 1) || !runtime.valid(output, 4) || !port) {
+          error = "68k WDEF requires a valid output and Window Manager port";
+          return false;
+        }
+        runtime.w32(output, port);
+        m68k_set_reg(M68K_REG_SP, args + 4);
+        continue;
+      }
+      if (opcode == 0xaa2a) {  // GetMainDevice
+        if (!advance_trap()) {
+          error = "68k GetMainDevice stub has an invalid return address";
+          return false;
+        }
+        const u32 result_address = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((result_address & 1) || !runtime.valid(result_address, 4)) {
+          error = "68k GetMainDevice has an invalid result stack";
+          return false;
+        }
+        const u32 device = memory.main_graphics_device ? memory.main_graphics_device() : 0;
+        if (!device || (device & 1) || !runtime.valid(device, 4)) {
+          error = "68k GetMainDevice requires a valid shared device handle";
+          return false;
+        }
+        const u32 record = runtime.r32(device);
+        if (!record || (record & 1) || !runtime.valid(record, 62)) {
+          error = "68k GetMainDevice requires a valid shared device record";
+          return false;
+        }
+        runtime.w32(result_address, device);
+        continue;
+      }
       if (memory.toolbox_trap) {
         u32 trap_sp = m68k_get_reg(nullptr, M68K_REG_SP) + (trap_stub ? 4 : 0);
         u32 d0 = m68k_get_reg(nullptr, M68K_REG_D0);
@@ -11974,6 +12361,16 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
           }
           m68k_set_reg(M68K_REG_SP, trap_sp);
           m68k_set_reg(M68K_REG_D0, d0);
+          if (opcode == 0xa029 || opcode == 0xa02a ||
+              opcode == 0xa049 || opcode == 0xa04a ||
+              opcode == 0xa067 || opcode == 0xa068 ||
+              opcode == 0xa069 || opcode == 0xa06a) {
+            const bool failure = d0 == u32(-109) || d0 == u32(-111);
+            set_memory_error(failure ? static_cast<int32_t>(d0) : 0);
+            const u32 sr = m68k_get_reg(nullptr, M68K_REG_SR);
+            m68k_set_reg(M68K_REG_SR,
+                         (sr & ~0x0fu) | (static_cast<int32_t>(d0) < 0 ? 8u : d0 == 0 ? 4u : 0u));
+          }
           continue;
         }
         if (!error.empty()) return false;
@@ -12035,17 +12432,200 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         m68k_set_reg(M68K_REG_PC, target);
         continue;
       }
+      if (wdef && (opcode == 0xaa14 || opcode == 0xaa15 ||
+                   opcode == 0xaa19 || opcode == 0xaa1a)) {
+        if (!advance_trap()) {
+          error = "68k WDEF color stub has an invalid return address";
+          return false;
+        }
+        const u32 args = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((args & 1) || !runtime.valid(args, 4)) {
+          error = "68k WDEF color trap has an invalid stack";
+          return false;
+        }
+        const u32 address = runtime.r32(args);
+        if (!address || (address & 1) || !runtime.valid(address, 6)) {
+          error = "68k WDEF color trap has an invalid RGBColor";
+          return false;
+        }
+        const bool foreground = opcode == 0xaa14 || opcode == 0xaa19;
+        const bool write = opcode == 0xaa14 || opcode == 0xaa15;
+        auto& pen = drawing_pens[wdef_port];
+        auto& color = foreground ? pen.fore : pen.back;
+        auto& loaded = foreground ? pen.fore_loaded : pen.back_loaded;
+        if (write) {
+          for (u32 i = 0; i < color.size(); ++i) color[i] = runtime.r16(address + 2 * i);
+          if ((wdef_port == wdef->window &&
+               !wdef_window_color(wdef_port, color, foreground, true)) ||
+              (memory.port_color && wdef_port != wdef->window &&
+               !memory.port_color(wdef_port, color, foreground, true))) {
+            error = "68k WDEF could not set the selected port color";
+            return false;
+          }
+          loaded = true;
+        } else {
+          if (!load_wdef_color(wdef_port, pen, foreground)) {
+            error = "68k WDEF could not read the selected port color";
+            return false;
+          }
+          for (u32 i = 0; i < color.size(); ++i) runtime.w16(address + 2 * i, color[i]);
+        }
+        m68k_set_reg(M68K_REG_SP, args + 4);
+        continue;
+      }
+      if (wdef && opcode == 0xa89b) {
+        if (!advance_trap()) {
+          error = "68k WDEF PenSize stub has an invalid return address";
+          return false;
+        }
+        const u32 args = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((args & 1) || !runtime.valid(args, 4)) {
+          error = "68k WDEF PenSize has an invalid stack";
+          return false;
+        }
+        const int16_t height = runtime.r16(args), width = runtime.r16(args + 2);
+        if (height < 0 || width < 0) {
+          error = "68k WDEF PenSize received a negative size";
+          return false;
+        }
+        if (!set_wdef_pen_size(wdef_port, width, height)) {
+          error = "68k WDEF PenSize could not update the selected port";
+          return false;
+        }
+        auto& pen = drawing_pens[wdef_port];
+        pen.width = width;
+        pen.height = height;
+        m68k_set_reg(M68K_REG_SP, args + 4);
+        continue;
+      }
+      if (wdef && (opcode == 0xa89d || opcode == 0xa87c)) {
+        const bool background = opcode == 0xa87c;
+        const char* operation = background ? "BackPat" : "PenPat";
+        if (!advance_trap()) {
+          error = std::string("68k WDEF ") + operation + " stub has an invalid return address";
+          return false;
+        }
+        const u32 args = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((args & 1) || !runtime.valid(args, 4)) {
+          error = std::string("68k WDEF ") + operation + " has an invalid stack";
+          return false;
+        }
+        const u32 pattern = runtime.r32(args);
+        if (!pattern || (pattern & 1) || !runtime.valid(pattern, 8)) {
+          error = std::string("68k WDEF ") + operation + " has an invalid pattern";
+          return false;
+        }
+        auto& drawing_pen = drawing_pens[wdef_port];
+        auto& target = background ? drawing_pen.background_pattern : drawing_pen.pattern;
+        for (u32 i = 0; i < target.size(); ++i)
+          target[i] = runtime.r8(pattern + i);
+        const auto& bridge = background ? memory.background_pattern : memory.pen_pattern;
+        if (bridge && wdef_port != wdef->window &&
+            !bridge(wdef_port, target, true)) {
+          error = std::string("68k WDEF ") + operation + " could not update the selected port";
+          return false;
+        }
+        if (background) drawing_pen.background_loaded = true;
+        m68k_set_reg(M68K_REG_SP, args + 4);
+        continue;
+      }
+      if (wdef && opcode == 0xaa42) {
+        if (!advance_trap()) {
+          error = "68k WDEF GetAuxWin stub has an invalid return address";
+          return false;
+        }
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((sp & 1) || !runtime.valid(sp, 10)) {
+          error = "68k WDEF GetAuxWin has an invalid stack";
+          return false;
+        }
+        const u32 output = runtime.r32(sp);
+        if (!output || (output & 1) || !runtime.valid(output, 4)) {
+          error = "68k WDEF GetAuxWin has an invalid output";
+          return false;
+        }
+        u32 handle = 0;
+        bool found = false;
+        if (!memory.get_aux_window ||
+            !memory.get_aux_window(runtime.r32(sp + 4), handle, found)) {
+          error = "68k WDEF GetAuxWin requires shared auxiliary window records and a default color table";
+          return false;
+        }
+        if (!handle || (handle & 1) || !runtime.valid(handle, 4)) {
+          error = "68k WDEF GetAuxWin returned an invalid auxiliary handle";
+          return false;
+        }
+        const u32 record = runtime.r32(handle);
+        if (!record || (record & 1) || !runtime.valid(record, 28)) {
+          error = "68k WDEF GetAuxWin returned an invalid auxiliary record";
+          return false;
+        }
+        const u32 table = runtime.r32(record + 8);
+        if (!table || (table & 1) || !runtime.valid(table, 4)) {
+          error = "68k WDEF GetAuxWin returned an invalid color table handle";
+          return false;
+        }
+        const u32 data = runtime.r32(table);
+        if (!data || (data & 1) || !runtime.valid(data, 8)) {
+          error = "68k WDEF GetAuxWin returned an invalid color table";
+          return false;
+        }
+        const int16_t last = (int16_t)runtime.r16(data + 6);
+        if (last < -1 || !runtime.valid(data, 8 + u32(last + 1) * 8)) {
+          error = "68k WDEF GetAuxWin returned a truncated color table";
+          return false;
+        }
+        runtime.w32(output, handle);
+        runtime.write_boolean(sp + 8, found);
+        m68k_set_reg(M68K_REG_SP, sp + 8);
+        continue;
+      }
       if (wdef && wdef->canvas &&
           (opcode == 0xa891 || opcode == 0xa893 || opcode == 0xa898 ||
-           opcode == 0xa899 || opcode == 0xa89e || (opcode >= 0xa8a1 && opcode <= 0xa8a5) ||
-           opcode == 0xaa14 || opcode == 0xaa15 || opcode == 0xaa19 || opcode == 0xaa1a ||
-           opcode == 0xaa42 || opcode == 0xaa48)) {
+           opcode == 0xa899 || opcode == 0xa89e || (opcode >= 0xa8a1 && opcode <= 0xa8a5))) {
         if (!advance_trap()) {
           error = "68k WDEF drawing stub has an invalid return address";
           return false;
         }
-        if (!wdef_draw_trap(runtime, *wdef->canvas, drawing_pen, wdef_port, opcode,
+        auto& drawing_pen = drawing_pens[wdef_port];
+        if (!wdef_port || wdef_port > UINT32_MAX - 56 || !runtime.valid(wdef_port, 56)) {
+          error = "68k WDEF drawing received an invalid pen-size port";
+          return false;
+        }
+        drawing_pen.height = (int16_t)runtime.r16(wdef_port + 52);
+        drawing_pen.width = (int16_t)runtime.r16(wdef_port + 54);
+        if (drawing_pen.height < 0 || drawing_pen.width < 0) {
+          error = "68k WDEF drawing received a negative pen size";
+          return false;
+        }
+        if ((opcode == 0xa891 || (opcode >= 0xa8a1 && opcode <= 0xa8a5)) &&
+            (!load_wdef_color(wdef_port, drawing_pen, true) ||
+             !load_wdef_color(wdef_port, drawing_pen, false))) {
+          error = "68k WDEF could not read the selected port colors";
+          return false;
+        }
+        if (opcode == 0xa8a3 && !drawing_pen.background_loaded) {
+          if (memory.background_pattern && wdef_port != wdef->window &&
+              !memory.background_pattern(wdef_port, drawing_pen.background_pattern, false)) {
+            error = "68k WDEF could not read the selected port's background pattern";
+            return false;
+          }
+          drawing_pen.background_loaded = true;
+        }
+        if (!wdef_draw_trap(runtime, *wdef->canvas, drawing_pen, wdef_port,
+                            wdef_color_manager_port, opcode,
                             m68k_get_reg(nullptr, M68K_REG_SP), error)) return false;
+        if ((opcode == 0xa89e || opcode == 0xa899) &&
+            !set_wdef_pen_size(wdef_port, drawing_pen.width, drawing_pen.height)) {
+          error = "68k WDEF could not restore the selected port's pen size";
+          return false;
+        }
+        if ((opcode == 0xa899 || opcode == 0xa89e) && memory.pen_pattern &&
+            wdef_port != wdef->window &&
+            !memory.pen_pattern(wdef_port, drawing_pen.pattern, true)) {
+          error = "68k WDEF could not restore the selected port's pen pattern";
+          return false;
+        }
         continue;
       }
       if (wdef && !wdef->regions.empty() &&
@@ -12078,13 +12658,13 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         continue;
       }
       if (wdef && (opcode == 0xa870 || opcode == 0xa873 || opcode == 0xa874 ||
-                  opcode == 0xa8ad || opcode == 0xa8e8)) {
+                  opcode == 0xa8ad || opcode == 0xa8e8 || opcode == 0xa8e9)) {
         if (!advance_trap()) {
           error = "68k WDEF QuickDraw stub has an invalid return address";
           return false;
         }
         const u32 args = m68k_get_reg(nullptr, M68K_REG_SP);
-        const bool query = opcode == 0xa8ad || opcode == 0xa8e8;
+        const bool query = opcode == 0xa8ad || opcode == 0xa8e8 || opcode == 0xa8e9;
         if ((args & 1) || !runtime.valid(args, query ? 10 : 4)) {
           error = "68k WDEF QuickDraw trap has an invalid stack";
           return false;
@@ -12094,13 +12674,25 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
           const int16_t h = (int16_t)runtime.r16(args + 6);
           const int16_t v = (int16_t)runtime.r16(args + 4);
           bool inside;
-          if (opcode == 0xa8e8) {
+          if (opcode == 0xa8e8 || opcode == 0xa8e9) {
             classic_region::Region region;
             if (!runtime.read_region(address, region)) {
-              error = "68k WDEF PtInRgn received an invalid region";
+              error = opcode == 0xa8e9 ? "68k WDEF RectInRgn received an invalid region"
+                                       : "68k WDEF PtInRgn received an invalid region";
               return false;
             }
-            inside = classic_region::contains_point(region, h, v);
+            if (opcode == 0xa8e9) {
+              const u32 rect = runtime.r32(args + 4);
+              if (!rect || (rect & 1) || !runtime.valid(rect, 8)) {
+                error = "68k WDEF RectInRgn received an invalid rectangle";
+                return false;
+              }
+              inside = classic_region::intersects_rect(region, (int16_t)runtime.r16(rect),
+                  (int16_t)runtime.r16(rect + 2), (int16_t)runtime.r16(rect + 4),
+                  (int16_t)runtime.r16(rect + 6));
+            } else {
+              inside = classic_region::contains_point(region, h, v);
+            }
           } else {
             if (!address || (address & 1) || !runtime.valid(address, 8)) {
               error = "68k WDEF PtInRect received an invalid rectangle";
@@ -12109,17 +12701,25 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
             inside = v >= (int16_t)runtime.r16(address) && v < (int16_t)runtime.r16(address + 4) &&
                      h >= (int16_t)runtime.r16(address + 2) && h < (int16_t)runtime.r16(address + 6);
           }
-          runtime.w8(args + 8, inside);
+          runtime.write_boolean(args + 8, inside);
         } else {
           const u32 address = runtime.r32(args);
           const u32 size = opcode == 0xa873 ? 0 : 4;
           if (size ? (!address || (address & 1) || !runtime.valid(address, size))
-                   : address != wdef->window &&
-                         (!wdef->canvas || address != wdef->canvas->manager_port)) {
+                   : address != wdef->window && address != manager_port() &&
+                         address != color_manager_port()) {
             error = "68k WDEF QuickDraw trap received an unsupported port or pointer";
             return false;
           }
-          if (opcode == 0xa873) wdef_port = address;
+          if (opcode == 0xa873) {
+            const auto [pen, inserted] = drawing_pens.try_emplace(address);
+            if (inserted && memory.pen_pattern && address != wdef->window &&
+                !memory.pen_pattern(address, pen->second.pattern, false)) {
+              error = "68k WDEF SetPort could not read the selected port's pen pattern";
+              return false;
+            }
+            wdef_port = address;
+          }
           if (opcode == 0xa874) runtime.w32(address, wdef_port);
           if (opcode == 0xa870 && wdef_port == wdef->window) {
             runtime.w16(address, runtime.r16(address) + wdef->origin_v);
@@ -12303,6 +12903,24 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         m68k_set_reg(M68K_REG_PC, routine_address);
         continue;
       }
+      if (opcode == 0xa1ad) {
+        if (!memory.gestalt) {
+          error = "68k callback Gestalt has no environment bridge";
+          return false;
+        }
+        u32 response = 0;
+        const int gestalt_error = memory.gestalt(m68k_get_reg(nullptr, M68K_REG_D0), response);
+        m68k_set_reg(M68K_REG_A0, response);
+        m68k_set_reg(M68K_REG_D0, (u32)gestalt_error);
+        const u32 sr = m68k_get_reg(nullptr, M68K_REG_SR);
+        const u16 word = (u16)gestalt_error;
+        m68k_set_reg(M68K_REG_SR, (sr & ~0x0fu) | (word == 0 ? 4u : (word & 0x8000 ? 8u : 0u)));
+        if (!advance_trap()) {
+          error = "68k callback Gestalt stub has an invalid return address";
+          return false;
+        }
+        continue;
+      }
       if (opcode == 0xa746) {
         const u32 number = m68k_get_reg(nullptr, M68K_REG_D0);
         const u32 address = memory.get_trap_address
@@ -12330,6 +12948,27 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         m68k_set_reg(M68K_REG_SR, (sr & ~0x0fu) | (trap_error < 0 ? 8u : 4u));
         if (!advance_trap()) {
           error = "68k callback NewPtr stub has an invalid return address";
+          return false;
+        }
+        continue;
+      }
+      if (opcode == 0xa122 || opcode == 0xa322 ||
+          opcode == 0xa522 || opcode == 0xa722) {
+        if (!memory.new_handle) {
+          error = "68k callback NewHandle has no handle-allocation bridge";
+          return false;
+        }
+        u32 handle = 0;
+        const int trap_error =
+            memory.new_handle(m68k_get_reg(nullptr, M68K_REG_D0),
+                              (opcode & 0x0200) != 0, (opcode & 0x0400) != 0, handle);
+        set_memory_error(trap_error);
+        m68k_set_reg(M68K_REG_A0, handle);
+        m68k_set_reg(M68K_REG_D0, (u32)trap_error);
+        const u32 sr = m68k_get_reg(nullptr, M68K_REG_SR);
+        m68k_set_reg(M68K_REG_SR, (sr & ~0x0fu) | (trap_error < 0 ? 8u : 4u));
+        if (!advance_trap()) {
+          error = "68k callback NewHandle stub has an invalid return address";
           return false;
         }
         continue;
@@ -12407,21 +13046,23 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         }
         continue;
       }
-      if (opcode == 0xa992) {
-        if (!memory.detach_resource) {
-          error = "68k callback DetachResource has no resource-manager bridge";
+      if (opcode == 0xa992 || opcode == 0xa9a3) {
+        const auto& operation = opcode == 0xa992 ? memory.detach_resource : memory.release_resource;
+        const char* name = opcode == 0xa992 ? "DetachResource" : "ReleaseResource";
+        if (!operation) {
+          error = std::string("68k callback ") + name + " has no resource-manager bridge";
           return false;
         }
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
         const u32 stack_prefix = trap_stub ? 4 : 0;
         if ((sp & 1) || !runtime.valid(sp, stack_prefix + 4)) {
-          error = "68k callback DetachResource has an invalid stack";
+          error = std::string("68k callback ") + name + " has an invalid stack";
           return false;
         }
-        const int detach_error = memory.detach_resource(runtime.r32(sp + stack_prefix));
-        if (runtime.valid(0xa60, 2)) runtime.w16(0xa60, (u16)detach_error);
+        const int resource_error = operation(runtime.r32(sp + stack_prefix));
+        if (runtime.valid(0xa60, 2)) runtime.w16(0xa60, (u16)resource_error);
         if (!advance_trap()) {
-          error = "68k callback DetachResource stub has an invalid return address";
+          error = std::string("68k callback ") + name + " stub has an invalid return address";
           return false;
         }
         m68k_set_reg(M68K_REG_SP, sp + stack_prefix + 4);
@@ -12434,6 +13075,8 @@ bool run_callback(uint32_t procedure, uint32_t stack_top,
         const u32 data = handle && !(handle & 1) && runtime.valid(handle, 4)
             ? runtime.r32(handle) : 0;
         int value = !handle ? -109 : (data && runtime.valid(data, 1) ? 0 : -111);
+        if (opcode == 0xa025 && handle && !(handle & 1) && runtime.valid(handle, 4))
+          value = 0;
         if (opcode == 0xa025 && value == 0) {
           if (!memory.handle_size) {
             error = "68k callback GetHandleSize has no handle-size bridge";
@@ -13007,7 +13650,7 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
     std::vector<std::pair<u32, int16_t>> callbacks;
     size_t next = 0;
     int16_t selected = 0;
-    bool modal = false, filtering = false, redraw = false, updating = false;
+    bool modal = false, filtering = false, redraw = false, updating = false, alert = false;
   };
   std::vector<DialogFrame> dialog_frames;
   auto continue_dialog = [&]() {
@@ -13076,6 +13719,14 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         }
         runtime.w16(frame.output, (u16)frame.selected);
       }
+      if (frame.alert) {
+        runtime.w32(sp - 64, frame.window);
+        if (!runtime.dispose_dialog(sp - 64)) {
+          std::fprintf(stderr, "cocaine: cannot dispose filtered 68k alert dialog\n");
+          return false;
+        }
+        runtime.w16(0xa60, 0);
+      }
       runtime.w32(runtime.graf_global, frame.port);
       runtime.current_device = frame.device;
       m68k_set_reg(M68K_REG_SP, sp + frame.pop);
@@ -13083,6 +13734,26 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       dialog_frames.pop_back();
       return true;
     }
+  };
+  auto complete_alert = [&](u32 sp, Runtime::AlertPlan& plan, u32 return_pc) {
+    DialogFrame frame;
+    frame.sp = sp; frame.pop = 6; frame.return_pc = return_pc;
+    frame.port = runtime.r32(runtime.graf_global); frame.device = runtime.current_device;
+    frame.filter = plan.filter; frame.output = sp + 6;
+    frame.modal = frame.alert = true;
+    frame.sr = m68k_get_reg(nullptr, M68K_REG_SR);
+    for (size_t reg = 0; reg < frame.registers.size(); ++reg)
+      frame.registers[reg] = m68k_get_reg(nullptr, (m68k_register_t)(M68K_REG_D0 + reg));
+    if (!runtime.finish_alert(sp, plan, trace, frame.window)) return false;
+    if (!frame.window) {
+      m68k_set_reg(M68K_REG_SP, sp + 6);
+      m68k_set_reg(M68K_REG_PC, return_pc);
+      return true;
+    }
+    runtime.w32(runtime.graf_global, frame.window);
+    runtime.current_device = runtime.color_device;
+    dialog_frames.push_back(std::move(frame));
+    return continue_dialog();
   };
   if (integrated && !runtime.synchronize_integrated()) return 126;
   runtime.next_integrated_sync = std::chrono::steady_clock::now() +
@@ -13102,11 +13773,26 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           return runtime.new_pointer(size, m68k_get_reg(nullptr, M68K_REG_SP),
                                      clear, system, address);
         };
+    callback_memory.new_handle =
+        [&runtime](u32 size, bool clear, bool system, u32& handle) {
+          return runtime.new_handle(size, m68k_get_reg(nullptr, M68K_REG_SP),
+                                    clear, handle, system);
+        };
     callback_memory.pointer_operation = [&runtime](u32 address, bool dispose) {
       return runtime.pointer_operation(address, dispose);
     };
     callback_memory.get_trap_address = [](u32 number) {
       return 0xff000000u | classic68k_toolbox_trap_opcode(number);
+    };
+    callback_memory.window_manager_port = [&runtime] { return runtime.window_port; };
+    callback_memory.color_window_manager_port = [&runtime] {
+      return runtime.init_color_window_port(m68k_get_reg(nullptr, M68K_REG_SP))
+          ? runtime.window_color_port : 0u;
+    };
+    callback_memory.main_graphics_device = [&runtime] {
+      return runtime.init_color(m68k_get_reg(nullptr, M68K_REG_SP)) &&
+                     runtime.valid_color_device()
+          ? runtime.color_device : 0u;
     };
     callback_memory.get_resource = [&runtime](u32 type, u16 id) {
       const ClassicResource* resource = runtime.find(type, id, true);
@@ -13116,6 +13802,9 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
     };
     callback_memory.detach_resource = [&runtime](u32 handle) {
       return runtime.detach_resource(handle) ? 0 : -194;
+    };
+    callback_memory.release_resource = [&runtime](u32 handle) {
+      return runtime.release_resource(handle) ? (int16_t)runtime.r16(0xa60) : -194;
     };
     callback_memory.handle_size = [&runtime](u32 handle) {
       return runtime.handle_size(handle);
@@ -13378,10 +14067,8 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
       for (size_t reg = 0; reg < frame.registers.size(); ++reg)
         m68k_set_reg((m68k_register_t)(M68K_REG_D0 + reg), frame.registers[reg]);
       m68k_set_reg(M68K_REG_SR, frame.sr);
-      if (!runtime.finish_alert(frame.sp, frame.plan, trace)) break;
-      m68k_set_reg(M68K_REG_SP, frame.sp + 6);
-      m68k_set_reg(M68K_REG_PC, frame.return_pc);
-      pc = frame.return_pc;
+      if (!complete_alert(frame.sp, frame.plan, frame.return_pc)) break;
+      pc = m68k_get_reg(nullptr, M68K_REG_PC);
     }
     if (drag_callback_running && !vbl_running && !sound_callback_running &&
         !file_completion_running && pc == kDragCallbackReturn) {
@@ -13911,6 +14598,45 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         if (!runtime.paint_windows(sp, runtime.r32(sp + 4), runtime.r32(sp), op == 0xa90d)) break;
         m68k_set_reg(M68K_REG_SP, sp + 8);
         m68k_set_reg(M68K_REG_PC, trap_return);
+      } else if (op == 0xa903) {
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        if ((sp & 1) || !runtime.valid(sp, 2)) {
+          std::fprintf(stderr, "cocaine: invalid 68k SetFontLock stack\n");
+          break;
+        }
+        const u32 handle = runtime.r32(0x99a);
+        const auto entry = std::find_if(runtime.resource_handles.begin(), runtime.resource_handles.end(),
+            [handle](const LoadedResource& item) { return item.handle == handle; });
+        if (handle < kHandleStart || handle >= kHandleLimit || (handle & 3) ||
+            entry == runtime.resource_handles.end() ||
+            (entry->resource->type != 0x464f4e54 && entry->resource->type != 0x4e464e54 &&
+             entry->resource->type != 0x73666e74)) {
+          std::fprintf(stderr, "cocaine: 68k SetFontLock requires a current guest font resource\n");
+          break;
+        }
+        const auto& state = runtime.handle_states[(handle - kHandleStart) / 4];
+        if (runtime.r32(handle) != state.address || entry->address != state.address) {
+          std::fprintf(stderr, "cocaine: invalid 68k SetFontLock font handle\n");
+          break;
+        }
+        const bool lock = runtime.r8(sp) != 0;
+        if (lock) {
+          u32 loaded;
+          if (!runtime.get_resource(*entry->resource, loaded) || loaded != handle) break;
+          runtime.w16(0xa60, 0);
+        }
+        auto& current = runtime.handle_states[(handle - kHandleStart) / 4];
+        if (lock) {
+          current.flags &= ~0x40;
+          runtime.w16(0x220, 0);
+          runtime.memory[0x903] &= ~0x40;
+        } else {
+          current.flags |= 0x40;
+          runtime.w16(0x220, 0);
+          runtime.memory[0x903] |= 0x40;
+        }
+        m68k_set_reg(M68K_REG_SP, sp + 2);
+        m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xa900 || op == 0xa902) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
         if ((sp & 1) || !runtime.valid(sp, op == 0xa900 ? 8 : 6) || !runtime.quickdraw) {
@@ -14045,9 +14771,16 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           break;
         }
         classic_region::Region clip;
-        if (!runtime.init_color(sp) || !runtime.valid_color_device() ||
-            !runtime.valid_color_port(clip)) break;
+        if (!runtime.init_color(sp) || !runtime.valid_color_device()) break;
         const u32 port = runtime.r32(runtime.graf_global);
+        const bool mono = runtime.application_mono_port(port);
+        if (mono && setting) {
+          if (!runtime.mono_port_handles_intact(port)) {
+            std::fprintf(stderr, "cocaine: invalid 68k text port\n");
+            break;
+          }
+        } else if (!(mono ? runtime.valid_mono_bitmap_port(port, clip, true)
+                          : runtime.valid_color_port(clip))) break;
         if (setting) {
           if (op == 0xa888) runtime.w8(port + 70, (u8)runtime.r16(sp));
           else {
@@ -14111,12 +14844,64 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
               runtime.port_colors(port, foreground, background);
               const auto origin = runtime.color_bitmap_origin(port);
               const auto clipping = runtime.clip_rectangles(clip, origin[0], origin[1]);
-              const auto pixels = runtime.color_port_pixels(port);
-              const bool drawn = op == 0xa885
-                  ? runtime.quickdraw->draw_buffer(style, text, point, clipping,
-                                                   foreground, background, pixels)
-                  : runtime.quickdraw->draw_string(style, text, point, clipping,
-                                                   foreground, background, pixels);
+              const auto draw = [&](const ClassicClip& drawing_clip, std::span<u8> pixels) {
+                return op == 0xa885
+                    ? runtime.quickdraw->draw_buffer(style, text, point, drawing_clip,
+                                                     foreground, background, pixels)
+                    : runtime.quickdraw->draw_string(style, text, point, drawing_clip,
+                                                     foreground, background, pixels);
+              };
+              bool drawn;
+              u32 base = 0;
+              u16 row = 0, width = 0, height = 0;
+              if (mono && !runtime.mono_bitmap(port, base, row, width, height, true)) break;
+              const size_t used = (width + 7u) / 8;
+              if (mono && used > row) {
+                if ((style.mode != 1 && style.mode != 3) ||
+                    foreground != std::array<u16, 3>{0, 0, 0} ||
+                    background != std::array<u16, 3>{0xffff, 0xffff, 0xffff} ||
+                    runtime.quickdraw->region_recording()) {
+                  std::fprintf(stderr, "cocaine: unsupported 68k text on overlapping bitmap rows\n");
+                  break;
+                }
+                const size_t padded_row = (width + 15u) / 16 * 2;
+                std::vector<u8> staging(padded_row * height);
+                for (u32 y = 0; y < height; ++y)
+                  std::copy_n(runtime.memory.begin() + base + size_t(y) * row, used,
+                              staging.begin() + size_t(y) * padded_row);
+                const auto before = staging;
+                const ClassicClip empty_clip;
+                drawn = draw((int16_t)runtime.r16(port + 66) < 0 ? empty_clip : clipping, staging);
+                if (drawn) {
+                  for (u32 y = 0; y < height && drawn; ++y)
+                    for (size_t x = 0; x < used; ++x) {
+                      const size_t offset = size_t(y) * padded_row + x;
+                      u8 unexpected = style.mode == 1 ? before[offset] & ~staging[offset]
+                                                       : staging[offset] & ~before[offset];
+                      if (x + 1 == used && (width & 7)) unexpected &= 0xff << (8 - (width & 7));
+                      if (unexpected) {
+                        std::fprintf(stderr, "cocaine: unsupported 68k text transfer on overlapping rows\n");
+                        drawn = false;
+                        break;
+                      }
+                    }
+                }
+                if (drawn) {
+                  // srcOr and srcBic are commutative across aliased destination bits.
+                  for (u32 y = 0; y < height; ++y)
+                    for (size_t x = 0; x < used; ++x) {
+                      const size_t offset = size_t(y) * padded_row + x;
+                      u8 delta = style.mode == 1 ? staging[offset] & ~before[offset]
+                                                 : before[offset] & ~staging[offset];
+                      if (x + 1 == used && (width & 7)) delta &= 0xff << (8 - (width & 7));
+                      u8& dst = runtime.memory[base + size_t(y) * row + x];
+                      if (style.mode == 1) dst |= delta;
+                      else dst &= ~delta;
+                    }
+                }
+              } else {
+                drawn = draw(clipping, runtime.color_port_pixels(port));
+              }
               if (!drawn) {
                 std::fprintf(stderr, "cocaine: 68k text drawing failed (trap=0x%04x)\n", op);
                 break;
@@ -14862,13 +15647,60 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         runtime.w16(0xa60, (indexed || op == 0xa9ba) && !resource ? (u16)-192 : 0);
         m68k_set_reg(M68K_REG_SP, sp + argument_size);
         m68k_set_reg(M68K_REG_PC, trap_return);
-      } else if (op == 0xaa08 || op == 0xaa0c) {
+      } else if (op == 0xaa09 || op == 0xaa0a || op == 0xaa0b) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
-        if ((sp & 1) || !runtime.valid(sp, op == 0xaa0c ? 6 : 4)) {
+        const u32 size = op == 0xaa09 ? 8 : 4;
+        if ((sp & 1) || !runtime.valid(sp, size)) {
+          std::fprintf(stderr, "cocaine: invalid 68k pixel pattern copy stack\n");
+          break;
+        }
+        u32 target = runtime.r32(sp), source = runtime.r32(sp + (op == 0xaa09 ? 4 : 0));
+        if (op != 0xaa09) {
+          const u32 port = runtime.graf_initialized ? runtime.r32(runtime.graf_global) : 0;
+          const auto found = std::find_if(runtime.color_ports.begin(), runtime.color_ports.end(),
+              [port](const ColorPort& item) { return item.address == port; });
+          if (found == runtime.color_ports.end() || !runtime.color_port_handles_intact(*found)) {
+            std::fprintf(stderr, "cocaine: 68k PenPixPat/BackPixPat requires a managed color port\n");
+            break;
+          }
+          target = found->handles[op == 0xaa0a ? 5 : 4];
+        }
+        if (!runtime.copy_pixel_pattern(sp, source, target)) break;
+        m68k_set_reg(M68K_REG_SP, sp + size);
+        m68k_set_reg(M68K_REG_PC, trap_return);
+      } else if (op == 0xaa07 || op == 0xaa08 || op == 0xaa0c || op == 0xaa0d) {
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        const u32 size = op == 0xaa0c ? 6 : op == 0xaa0d ? 8 : 4;
+        if ((sp & 1) || !runtime.valid(sp, size)) {
           std::fprintf(stderr, "cocaine: invalid 68k pixel pattern stack\n");
           break;
         }
-        if (op == 0xaa0c) {
+        if (op == 0xaa07 || op == 0xaa0d) {
+          std::array<u16, 3> color{};
+          if (op == 0xaa0d) {
+            const u32 address = runtime.r32(sp);
+            if ((address & 1) || !runtime.valid(address, 6)) {
+              std::fprintf(stderr, "cocaine: invalid 68k MakeRGBPat color\n");
+              break;
+            }
+            for (unsigned i = 0; i < 3; ++i) color[i] = runtime.r16(address + 2 * i);
+          }
+          ClassicPixelPattern parts;
+          if (!runtime.quickdraw) {
+            std::fprintf(stderr, "cocaine: 68k pixel pattern allocation requires QuickDraw bridge\n");
+            break;
+          }
+          if (!runtime.quickdraw->make_pixel_pattern(op == 0xaa0d ? &color : nullptr,
+                                                     parts)) break;
+          if (op == 0xaa07) {
+            u32 handle;
+            if (!runtime.allocate_pixel_pattern(sp, parts, handle)) break;
+            runtime.w32(sp, handle);
+          } else {
+            if (!runtime.replace_pixel_pattern(sp, runtime.r32(sp + 4), parts)) break;
+            m68k_set_reg(M68K_REG_SP, sp + 8);
+          }
+        } else if (op == 0xaa0c) {
           u32 handle;
           if (!runtime.get_pixel_pattern(sp, runtime.r16(sp), handle)) break;
           runtime.w32(sp + 2, handle);
@@ -15061,8 +15893,26 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         if (!runtime.init_graf(runtime.r32(sp), m68k_get_reg(nullptr, M68K_REG_A5), sp)) break;
         m68k_set_reg(M68K_REG_SP, sp + 4);
         m68k_set_reg(M68K_REG_PC, trap_return);
-      } else if (op == 0xa876) {
-        if (!runtime.port_size(m68k_get_reg(nullptr, M68K_REG_SP))) break;
+      } else if (op == 0xa875) {
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        if (!runtime.graf_initialized || (sp & 1) || !runtime.valid(sp, 4)) {
+          std::fprintf(stderr, "cocaine: invalid 68k SetPortBits stack or QuickDraw state\n");
+          break;
+        }
+        const u32 bitmap = runtime.r32(sp), port = runtime.r32(runtime.graf_global);
+        if ((bitmap & 1) || bitmap < 0x1000 || !runtime.valid(bitmap, 14) ||
+            (runtime.r16(bitmap + 4) & 0xc000) || !runtime.mono_port_handles_intact(port)) {
+          std::fprintf(stderr, "cocaine: invalid 68k SetPortBits bitmap or monochrome port\n");
+          break;
+        }
+        std::array<u8, 14> bytes{};
+        std::copy_n(runtime.memory.begin() + bitmap, bytes.size(), bytes.begin());
+        std::copy(bytes.begin(), bytes.end(), runtime.memory.begin() + port + 2);
+        m68k_set_reg(M68K_REG_SP, sp + 4);
+        m68k_set_reg(M68K_REG_PC, trap_return);
+      } else if (op == 0xa876 || op == 0xa877) {
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        if (!(op == 0xa876 ? runtime.port_size(sp) : runtime.move_port_to(sp, trace))) break;
         m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xa870 || op == 0xa871 || op == 0xa878) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
@@ -15566,10 +16416,10 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         if (!runtime.init_dialogs(sp, runtime.r32(sp))) break;
         m68k_set_reg(M68K_REG_SP, sp + 4);
         m68k_set_reg(M68K_REG_PC, trap_return);
-      } else if (op == 0xa97c) {
+      } else if (op == 0xa97c || op == 0xa97d) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
-        if (!runtime.new_dialog(sp)) break;
-        m68k_set_reg(M68K_REG_SP, sp + 10);
+        if (!(op == 0xa97c ? runtime.get_new_dialog(sp) : runtime.new_dialog(sp))) break;
+        m68k_set_reg(M68K_REG_SP, sp + (op == 0xa97c ? 10 : 30));
         m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xa983) {
         if (!runtime.dispose_dialog(m68k_get_reg(nullptr, M68K_REG_SP))) break;
@@ -15826,9 +16676,13 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           m68k_set_reg(M68K_REG_PC, procedure);
           continue;
         }
-        if (plan.ready && !runtime.finish_alert(sp, plan, trace)) break;
-        m68k_set_reg(M68K_REG_SP, sp + 6);
-        m68k_set_reg(M68K_REG_PC, trap_return);
+        if (plan.ready) {
+          if (!complete_alert(sp, plan, trap_stub ? stub_return : trap_return)) break;
+          continue;
+        } else {
+          m68k_set_reg(M68K_REG_SP, sp + 6);
+          m68k_set_reg(M68K_REG_PC, trap_return);
+        }
       } else if (op == 0xa861) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
         if ((sp & 1) || !runtime.valid(sp, 2) || !runtime.graf_initialized) {
@@ -16467,7 +17321,11 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         const u32 destination = found == runtime.color_ports.end()
             ? port + (op == 0xa87c ? 32 : 58)
             : found->addresses[op == 0xa87c ? 4 : 5] + 20;
-        std::copy_n(runtime.memory.begin() + address, 8, runtime.memory.begin() + destination);
+        std::array<u8, 8> bytes{};
+        std::copy_n(runtime.memory.begin() + address, 8, bytes.begin());
+        if (found != runtime.color_ports.end() &&
+            !runtime.clear_port_pixel_pattern(found->handles[op == 0xa87c ? 4 : 5])) break;
+        std::copy(bytes.begin(), bytes.end(), runtime.memory.begin() + destination);
         m68k_set_reg(M68K_REG_SP, sp + 4);
         m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xa891 || op == 0xa892 || op == 0xa893 || op == 0xa894 ||
@@ -16510,14 +17368,14 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
               std::fprintf(stderr, "cocaine: invalid 68k pen-state size\n");
               break;
             }
-            std::copy_n(runtime.memory.begin() + address, 10, runtime.memory.begin() + port + 48);
+            std::array<u8, 18> state{};
+            std::copy_n(runtime.memory.begin() + address, state.size(), state.begin());
+            std::copy_n(state.begin(), 10, runtime.memory.begin() + port + 48);
             const u32 pattern = monochrome ? port + 58 : found->addresses[5] + 20;
             if (!monochrome) {
-              std::fill_n(runtime.memory.begin() + pattern - 20, 28, 0);
-              runtime.w16(pattern - 6, 0xffff);
+              if (!runtime.clear_port_pixel_pattern(found->handles[5])) break;
             }
-            std::copy_n(runtime.memory.begin() + address + 10, 8,
-                        runtime.memory.begin() + pattern);
+            std::copy_n(state.begin() + 10, 8, runtime.memory.begin() + pattern);
           }
         } else if (op == 0xa89a) {
           const u32 address = runtime.r32(sp);
@@ -16570,27 +17428,43 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           runtime.w16(port + 56, 8);
           const u32 pattern = monochrome ? port + 58 : found->addresses[5] + 20;
           if (!monochrome) {
-            std::fill_n(runtime.memory.begin() + pattern - 20, 28, 0);
-            runtime.w16(pattern - 6, 0xffff);
+            if (!runtime.clear_port_pixel_pattern(found->handles[5])) break;
           }
           runtime.w32(pattern, 0xffffffff);
           runtime.w32(pattern + 4, 0xffffffff);
         }
         m68k_set_reg(M68K_REG_SP, sp + size);
         m68k_set_reg(M68K_REG_PC, trap_return);
-      } else if (op == 0xa8d3 || op == 0xaa12) {
+      } else if (op == 0xa8d3 || op == 0xaa12 || op == 0xaa0e) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
-        const bool color_fill = op == 0xaa12;
+        const bool color_fill = op != 0xa8d3;
         const u32 size = color_fill ? 8 : 4;
         if ((sp & 1) || !runtime.valid(sp, size)) {
           std::fprintf(stderr, "cocaine: invalid 68k %s stack\n",
-                       color_fill ? "FillCRgn" : "PaintRgn");
+                       op == 0xaa0e ? "FillCRect" : color_fill ? "FillCRgn" : "PaintRgn");
           break;
         }
         classic_region::Region region, clip;
         std::vector<u8> pattern;
-        if (!runtime.read_region(runtime.r32(sp + (color_fill ? 4 : 0)), region) ||
-            (color_fill && !runtime.flatten_pixel_pattern(runtime.r32(sp), pattern)) ||
+        if (op == 0xaa0e) {
+          const u32 rect = runtime.r32(sp + 4);
+          if ((rect & 1) || !runtime.valid(rect, 8)) {
+            std::fprintf(stderr, "cocaine: invalid 68k FillCRect rectangle\n");
+            break;
+          }
+          const int16_t top = runtime.r16(rect), left = runtime.r16(rect + 2);
+          const int16_t bottom = runtime.r16(rect + 4), right = runtime.r16(rect + 6);
+          if (top < bottom && left < right) {
+            const std::array<classic_region::Band, 1> bands{
+                classic_region::Band{top, bottom, {{left, right}}}};
+            std::string error;
+            if (!classic_region::make_region(bands, region, &error)) {
+              std::fprintf(stderr, "cocaine: invalid 68k FillCRect region: %s\n", error.c_str());
+              break;
+            }
+          }
+        } else if (!runtime.read_region(runtime.r32(sp + (color_fill ? 4 : 0)), region)) break;
+        if ((color_fill && !runtime.flatten_pixel_pattern(runtime.r32(sp), pattern)) ||
             !runtime.init_color(sp) ||
             !runtime.valid_color_device() || !runtime.valid_color_port(clip)) break;
         const u32 port = runtime.r32(runtime.graf_global);
@@ -16642,8 +17516,11 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           break;
         }
         classic_region::Region clip;
-        if (!runtime.init_color(sp) || !runtime.valid_color_device() || !runtime.valid_color_port(clip)) break;
+        if (!runtime.init_color(sp) || !runtime.valid_color_device()) break;
         const u32 port = runtime.r32(runtime.graf_global);
+        const bool mono_erase = op == 0xa8a3 && runtime.application_mono_port(port);
+        if (!(mono_erase ? runtime.valid_mono_bitmap_port(port, clip, true)
+                         : runtime.valid_color_port(clip))) break;
         std::array<u8, 8> pen_pattern{}, background_pattern{};
         if (!runtime.color_patterns(port, pen_pattern, background_pattern)) break;
         std::array<int16_t, 4> rect{};
@@ -16666,13 +17543,45 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         for (u32 n = 0; n < 4; ++n) rect[n] = (int16_t)runtime.r16(address + 2 * n);
         runtime.port_colors(port, foreground, background);
         const auto origin = runtime.color_bitmap_origin(port);
-        if (!runtime.quickdraw->draw_shape(
-              shape, operation, rect, parameters,
-              runtime.clip_rectangles(clip, origin[0], origin[1]),
+        const ClassicClip clipping = runtime.clip_rectangles(clip, origin[0], origin[1]);
+        const auto draw = [&](const ClassicClip& drawing_clip, std::span<u8> pixels) {
+          return runtime.quickdraw->draw_shape(
+              shape, operation, rect, parameters, drawing_clip,
               (int16_t)runtime.r16(port + 54), (int16_t)runtime.r16(port + 52),
               (int16_t)runtime.r16(port + 56), (int16_t)runtime.r16(port + 66) >= 0,
-              foreground, background, pen_pattern, background_pattern, pattern,
-              runtime.color_port_pixels(port))) break;
+              foreground, background, pen_pattern, background_pattern, pattern, pixels);
+        };
+        bool drawn = true;
+        const int mono_width = mono_erase
+            ? (int16_t)runtime.r16(port + 14) - (int16_t)runtime.r16(port + 10) : 0;
+        const u32 used = (mono_width + 7) / 8;
+        if (mono_erase && used > runtime.r16(port + 6)) {
+          if (runtime.quickdraw->region_recording()) {
+            std::fprintf(stderr, "cocaine: overlapping 68k bitmap rows during region recording are unsupported\n");
+            break;
+          }
+          u32 base;
+          u16 row, width, height;
+          if (!runtime.mono_bitmap(port, base, row, width, height, true)) break;
+          const size_t padded_row = (width + 15u) / 16 * 2;
+          std::vector<u8> staging(padded_row * height);
+          // Each scanline must observe writes aliased by the preceding scanline.
+          for (int y = 0; y < height && drawn; ++y) {
+            ClassicClip line_clip;
+            for (const auto& r : clipping)
+              if (r[0] <= y && y < r[2])
+                line_clip.push_back({(int16_t)y, r[1], (int16_t)(y + 1), r[3]});
+            if (line_clip.empty()) continue;
+            auto source = runtime.memory.begin() + base + size_t(y) * row;
+            auto target = staging.begin() + size_t(y) * padded_row;
+            std::copy_n(source, used, target);
+            drawn = draw(line_clip, staging);
+            if (drawn) std::copy_n(target, used, source);
+          }
+        } else {
+          drawn = draw(clipping, runtime.color_port_pixels(port));
+        }
+        if (!drawn) break;
         m68k_set_reg(M68K_REG_SP, sp + size);
         m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xa8f6) {
@@ -17011,6 +17920,32 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
           runtime.color_table_snapshot.assign(contents.begin(), contents.end());
         }
         m68k_set_reg(M68K_REG_SP, sp + 10);
+        m68k_set_reg(M68K_REG_PC, trap_return);
+      } else if (op == 0xaa3d || op == 0xaa3e) {
+        const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);
+        const char* name = op == 0xaa3d ? "ProtectEntry" : "ReserveEntry";
+        if ((sp & 1) || !runtime.valid(sp, 4)) {
+          std::fprintf(stderr, "cocaine: invalid 68k %s stack\n", name);
+          break;
+        }
+        if (!runtime.init_color(sp) || !runtime.valid_color_device()) break;
+        if (runtime.current_device != runtime.color_device) {
+          std::fprintf(stderr, "cocaine: 68k %s requires the screen graphics device\n", name);
+          break;
+        }
+        std::vector<u8> table = runtime.color_table_snapshot;
+        const int16_t index = (int16_t)runtime.r16(sp + 2);
+        const bool enabled = runtime.r8(sp) != 0;
+        if (!(op == 0xaa3d ? runtime.quickdraw->protect_entry(index, enabled, table)
+                           : runtime.quickdraw->reserve_entry(index, enabled, table))) break;
+        if (table.size() != runtime.color_table_snapshot.size()) {
+          std::fprintf(stderr, "cocaine: invalid updated 68k color entry flags\n");
+          break;
+        }
+        std::copy(table.begin(), table.end(),
+                  runtime.memory.begin() + runtime.r32(runtime.color_table));
+        runtime.color_table_snapshot = std::move(table);
+        m68k_set_reg(M68K_REG_SP, sp + 4);
         m68k_set_reg(M68K_REG_PC, trap_return);
       } else if (op == 0xaa3f) {
         const u32 sp = m68k_get_reg(nullptr, M68K_REG_SP);

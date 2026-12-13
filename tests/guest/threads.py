@@ -13,6 +13,9 @@ def work(n):
 threads = [threading.Thread(target=work, args=(k,)) for k in range(1, 5)]
 for t in threads: t.start()
 for t in threads: t.join()
+# Python 2.5's join returns before the thread lets go of threading's own
+# lock; a fork in that moment leaves the child that lock held for good.
+while threading.activeCount() > 1: time.sleep(0.01)
 
 for blocked_in in ("read", "mach_msg"):
     child = os.fork()

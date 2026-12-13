@@ -6,7 +6,7 @@
 #include <string>
 
 int main() {
-  IntegratedMenus menus{17, true, {
+  IntegratedMenus menus{17, true, 3, 1, {
       {1, 0, kIntegratedMenuEnabled, 0, 0, "Application"},
       {2, 1, kIntegratedMenuEnabled | kIntegratedMenuChecked, 'q', 1, "Quit\nApplication"},
       {3, 1, kIntegratedMenuSeparator, 0, 0, ""},
@@ -15,7 +15,13 @@ int main() {
   }};
   IntegratedMenus decoded;
   if (!parse_integrated_menus(integrated_menu_records(menus), decoded) ||
-      decoded.revision != 17 || !decoded.active || decoded.items != menus.items) return 20;
+      decoded.revision != 17 || !decoded.active || decoded.ui_mode != 3 ||
+      decoded.ui_options != 1 || decoded.items != menus.items) return 20;
+  // Snapshots without a UI mode (from before it was added) still parse; a
+  // half-given one doesn't.
+  if (!parse_integrated_menus("S 1 1\nE\n", decoded) || decoded.ui_mode) return 22;
+  if (parse_integrated_menus("S 1 1 3\nE\n", decoded) ||
+      parse_integrated_menus("S 1 1 3 0 9\nE\n", decoded)) return 23;
   if (parse_integrated_menus("S 1 1\nM 1 1 1 0 0 QQ==\nE\n", decoded) ||
       parse_integrated_menus("S 1 1\nM 2 0 1 0 0 QQ==\nE\n", decoded) ||
       parse_integrated_menus("S 1 1\nM 1 0 1 0 0 !!!!\nE\n", decoded) ||

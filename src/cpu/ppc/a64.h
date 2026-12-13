@@ -25,6 +25,8 @@ constexpr u32 subw(int rd, int rn, int rm) { return rrr(0x4B000000, rd, rn, rm);
 constexpr u32 subsw(int rd, int rn, int rm, u32 lsl = 0) { return rrr(0x6B000000, rd, rn, rm, lsl); }
 constexpr u32 addx(int rd, int rn, int rm) { return rrr(0x8B000000, rd, rn, rm); }
 // a 64-bit register plus a 32-bit one, zero-extended: a host address from a guest one
+// adrp: rd = the 4 KB page `pages` pages from this instruction's own.
+constexpr u32 adrp(int rd, s64 pages) { return 0x90000000 | (u32)(pages & 3) << 29 | (u32)((pages >> 2) & 0x7FFFF) << 5 | (u32)rd; }
 constexpr u32 addx_uxtw(int rd, int rn, int rm) { return 0x8B204000 | (u32)rm << 16 | (u32)rn << 5 | (u32)rd; }
 constexpr u32 andw(int rd, int rn, int rm) { return rrr(0x0A000000, rd, rn, rm); }
 constexpr u32 bicw(int rd, int rn, int rm) { return rrr(0x0A200000, rd, rn, rm); }
@@ -162,6 +164,9 @@ constexpr u32 ldrx_scaled(int rt, int rn, int rm) { return 0xF8607800 | (u32)rm 
 // pairs, for the entry code: push with pre-decrement, pop with post-increment, and plain offsets
 constexpr u32 stp_pre(int r1, int r2, int rn, int off) { return 0xA9800000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
 constexpr u32 ldp_post(int r1, int r2, int rn, int off) { return 0xA8C00000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
+// The same for pairs of d registers, at an offset (no write-back).
+constexpr u32 stpd_at(int r1, int r2, int rn, int off) { return 0x6D000000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
+constexpr u32 ldpd_at(int r1, int r2, int rn, int off) { return 0x6D400000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
 constexpr u32 stp_at(int r1, int r2, int rn, int off) { return 0xA9000000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
 constexpr u32 ldp_at(int r1, int r2, int rn, int off) { return 0xA9400000 | ((u32)(off / 8) & 0x7F) << 15 | (u32)r2 << 10 | (u32)rn << 5 | (u32)r1; }
 
@@ -224,6 +229,8 @@ constexpr u32 cmpx_sxtw(int xn, int wm) { return 0xEB20C01F | (u32)wm << 16 | (u
 constexpr u32 fcselS(int fd, int fn, int fm, Cond c) { return 0x1E200C00 | (u32)fm << 16 | c << 12 | (u32)fn << 5 | (u32)fd; }
 constexpr u32 bicv(int vd, int vn, int vm) { return rrr(0x4E601C00, vd, vn, vm); }  // vn where vm has no bit
 constexpr u32 bslv(int vd, int vn, int vm) { return rrr(0x6E601C00, vd, vn, vm); }  // vn where vd has a bit, else vm
+constexpr u32 bitv(int vd, int vn, int vm) { return rrr(0x6EA01C00, vd, vn, vm); }  // vd gets vn where vm has a bit
+constexpr u32 bifv(int vd, int vn, int vm) { return rrr(0x6EE01C00, vd, vn, vm); }  // vd gets vn where vm has none
 // Four singles at once, or two doubles when `d`.
 constexpr u32 faddv(bool d, int vd, int vn, int vm) { return rrr(0x4E20D400 | (u32)d << 22, vd, vn, vm); }
 constexpr u32 fsubv(bool d, int vd, int vn, int vm) { return rrr(0x4EA0D400 | (u32)d << 22, vd, vn, vm); }
@@ -295,7 +302,51 @@ constexpr u32 ushlv(u32 size, int vd, int vn, int vm) { return rrr(0x6E204400 | 
 constexpr u32 negv(u32 size, int vd, int vn) { return 0x6E20B800 | size << 22 | (u32)vn << 5 | (u32)vd; }
 // Each element halved in width, into the low half (the high half cleared), or with `hi` into the high half (the low kept).
 constexpr u32 xtnv(u32 size, bool hi, int vd, int vn) { return 0x0E212800 | (u32)hi << 30 | size << 22 | (u32)vn << 5 | (u32)vd; }
+// Saturating adds and subtracts of each element: signed, or unsigned with `u`.
+constexpr u32 qaddv(bool u, u32 size, int vd, int vn, int vm) {
+  return rrr(0x4E200C00 | (u32)u << 29 | size << 22, vd, vn, vm);
+}
+constexpr u32 qsubv(bool u, u32 size, int vd, int vn, int vm) {
+  return rrr(0x4E202C00 | (u32)u << 29 | size << 22, vd, vn, vm);
+}
+// Halves to words: the products of the low four (or with `hi` the high four)
+// of each, signed; and a word vector plus the low (or high) halves widened.
+constexpr u32 smull_4s(bool hi, int vd, int vn, int vm) { return rrr(0x0E60C000 | (u32)hi << 30, vd, vn, vm); }
+constexpr u32 saddw_4s(bool hi, int vd, int vn, int vm) { return rrr(0x0E601000 | (u32)hi << 30, vd, vn, vm); }
+// Each element halved in width, saturating, placed as xtnv places them:
+// `kind` 0 signed to unsigned (SQXTUN), 1 unsigned (UQXTN), 2 signed (SQXTN).
+constexpr u32 qxtnv(u32 kind, u32 size, bool hi, int vd, int vn) {
+  constexpr u32 base[3] = {0x2E212800, 0x2E214800, 0x0E214800};
+  return base[kind] | (u32)hi << 30 | size << 22 | (u32)vn << 5 | (u32)vd;
+}
+// Each element of the low (or `hi` high) half doubled in width, signed or not.
+constexpr u32 xtlv(bool is_signed, u32 size, bool hi, int vd, int vn) {
+  return (is_signed ? 0x0F00A400 : 0x2F00A400) | (u32)hi << 30 | (0x80000u << size) | (u32)vn << 5 | (u32)vd;
+}
+// Words to halves, signed and saturating, as xtnv places them.
+constexpr u32 sqxtn_8h(bool hi, int vd, int vn) { return 0x0E614800 | (u32)hi << 30 | (u32)vn << 5 | (u32)vd; }
 constexpr u32 shlv(u32 size, int vd, int vn, u32 n) { return 0x4F005400 | ((8u << size) + n) << 16 | (u32)vn << 5 | (u32)vd; }
+// The same products as smull_4s, unsigned.
+constexpr u32 umull_4s(bool hi, int vd, int vn, int vm) { return rrr(0x2E60C000 | (u32)hi << 30, vd, vn, vm); }
+// Neighbouring elements of vn, then of vm, added in pairs: [n0+n1, n2+n3, ..., m0+m1, ...].
+constexpr u32 addpv(u32 size, int vd, int vn, int vm) { return rrr(0x4E20BC00 | size << 22, vd, vn, vm); }
+// The larger (or with `min` the smaller) of each pair, unsigned with `u`.
+constexpr u32 maxminv(bool u, bool min, u32 size, int vd, int vn, int vm) {
+  return rrr(0x4E206400 | (u32)u << 29 | (u32)min << 11 | size << 22, vd, vn, vm);
+}
+// (n + m + 1) >> 1 of each pair, without overflow; unsigned with `u`.
+constexpr u32 rhaddv(bool u, u32 size, int vd, int vn, int vm) { return rrr(0x4E201400 | (u32)u << 29 | size << 22, vd, vn, vm); }
+constexpr u32 cmhiv(u32 size, int vd, int vn, int vm) { return rrr(0x6E203400 | size << 22, vd, vn, vm); }  // unsigned n > m
+constexpr u32 sshlv(u32 size, int vd, int vn, int vm) { return rrr(0x4E204400 | size << 22, vd, vn, vm); }  // as ushlv, right shifts signed
+constexpr u32 tbl1(int vd, int vn, int vm) { return rrr(0x4E000000, vd, vn, vm); }  // bytes of vn picked by vm; 16 and up pick 0
+constexpr u32 umov_wb0(int wd, int vn) { return 0x0E013C00 | (u32)vn << 5 | (u32)wd; }  // vn's host byte 0
+// Neighbouring elements of `size` added into one of twice the width, unsigned with `u` (UADDLP, SADDLP).
+constexpr u32 addlpv(bool u, u32 size, int vd, int vn) { return 0x4E202800 | (u32)u << 29 | size << 22 | (u32)vn << 5 | (u32)vd; }
+// Each word of vd plus the four products of its bytes in vn and vm, unsigned (UDOT).
+constexpr u32 udotv(int vd, int vn, int vm) { return rrr(0x6E809400, vd, vn, vm); }
+// vn's low doubleword to a word, signed and saturating; the rest of vd cleared (scalar SQXTN).
+constexpr u32 sqxtn_sd(int vd, int vn) { return 0x5EA14800 | (u32)vn << 5 | (u32)vd; }
+constexpr u32 cmhsv(u32 size, int vd, int vn, int vm) { return rrr(0x6E203C00 | size << 22, vd, vn, vm); }  // unsigned n >= m
 
 // -- branches. Offsets are in bytes from the instruction itself. --
 constexpr u32 b(s64 off) { return 0x14000000 | ((u32)(off / 4) & 0x03FFFFFF); }

@@ -67,6 +67,7 @@ int main(int argc, char** argv)
 	const auto getKeys = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetKeys"));
 	const auto desktopBounds = reinterpret_cast<CGRect (*)()>(dlsym(library, "classix_desktop_bounds"));
 	const auto getWMgrPort = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetWMgrPort"));
+	const auto getCWMgrPort = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_GetCWMgrPort"));
 	const auto openCPort = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_OpenCPort"));
 	const auto closeCPort = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CloseCPort"));
 	const auto closePort = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_ClosePort"));
@@ -82,6 +83,7 @@ int main(int argc, char** argv)
 	const auto penPat = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_PenPat"));
 	const auto penMode = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_PenMode"));
 	const auto penNormal = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_PenNormal"));
+	const auto setPortBits = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_SetPortBits"));
 	const auto copyBits = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CopyBits"));
 	const auto copyMaskBits = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_CopyMask"));
 	const auto newGWorld = reinterpret_cast<Call>(dlsym(library, "InterfaceLib_NewGWorld"));
@@ -104,10 +106,10 @@ int main(int argc, char** argv)
 			!getHandleSize || !disposeHandle || !newHandleClear || !setGDevice || !protectEntry ||
 			!reserveEntry || !setClientID || !setDeviceAttribute || !getCTSeed || !qdError ||
 			!getTime || !getTicks || !tickCount || !getKeys || !desktopBounds ||
-			!getWMgrPort || !openCPort || !closeCPort || !closePort ||
+			!getWMgrPort || !getCWMgrPort || !openCPort || !closeCPort || !closePort ||
 			!clipRect || !foreColor || !rgbForeColor ||
 			!getForeColor || !backColor || !rgbBackColor || !getBackColor ||
-			!eraseRect || !paintRect || !penPat || !penMode || !penNormal ||
+			!eraseRect || !paintRect || !penPat || !penMode || !penNormal || !setPortBits ||
 			!copyBits || !copyMaskBits || !newGWorld || !disposeGWorld ||
 			!getGWorldPixMap || !getPixBaseAddr || !getCPixel ||
 			!setOrigin || !localToGlobal || !globalToLocal ||
@@ -622,6 +624,45 @@ int main(int argc, char** argv)
 		return 10;
 	state.r3 = allocator.ToIntPtr(&qd->thePort);
 	initGraf(globals, &state);
+	{
+		const uint32_t previous = qd->thePort.Get();
+		// This fixture has no UI channel; register screen-backed ports locally.
+		auto& a = static_cast<Common::Allocator&>(allocator);
+		auto* color = a.Allocate<InterfaceLib::UGrafPort>("test color manager port");
+		auto* gray = a.Allocate<InterfaceLib::UGrafPort>("test gray manager port");
+		const uint32_t colorManager = allocator.ToIntPtr(color);
+		const uint32_t grayManager = allocator.ToIntPtr(gray);
+		classix_open_cport(globals, colorManager);
+		globals->grafPorts.InitializeScreenGrayGrafPort(*gray);
+		globals->colorWindowManagerPortAddress = colorManager;
+		globals->windowManagerPortAddress = grayManager;
+		state.r3 = allocator.ToIntPtr(portOutput);
+		getCWMgrPort(globals, &state);
+		if (portOutput->Get() != colorManager || !color->IsColor() || qd->thePort.Get() != previous ||
+				globals->grafPorts.SurfaceOfGrafPort(*color) !=
+					globals->grafPorts.SurfaceOfGrafPort(globals->grafPorts.GetScreenPort()))
+			return 228;
+		state.r3 = allocator.ToIntPtr(portOutput);
+		getCWMgrPort(globals, &state);
+		if (portOutput->Get() != colorManager || qd->thePort.Get() != previous)
+			return 229;
+		state.r3 = allocator.ToIntPtr(portOutput);
+		getWMgrPort(globals, &state);
+		if (portOutput->Get() != grayManager || grayManager == colorManager || gray->IsColor() ||
+				qd->thePort.Get() != previous)
+			return 230;
+		state.r3 = 0;
+		bool invalid = false;
+		try { getCWMgrPort(globals, &state); }
+		catch (const std::invalid_argument&) { invalid = true; }
+		if (!invalid) return 231;
+		globals->colorWindowManagerPortAddress = 0;
+		globals->windowManagerPortAddress = 0;
+		classix_close_cport(globals, colorManager);
+		globals->grafPorts.DestroyGrafPort(*gray);
+		allocator.Deallocate(color);
+		allocator.Deallocate(gray);
+	}
 	auto* keyMap = static_cast<Common::Allocator&>(allocator).Allocate("KeyMap", 16);
 	state.r3 = allocator.ToIntPtr(keyMap);
 	rejected = false;
@@ -1560,6 +1601,70 @@ int main(int argc, char** argv)
 		.Allocate<InterfaceLib::UGrafPort>("QuickDraw test gray port");
 	globals->grafPorts.InitializeScreenGrayGrafPort(*gray);
 	globals->grafPorts.SetCurrentPort(*gray);
+	{
+		auto& a = static_cast<Common::Allocator&>(allocator);
+		auto* bits = a.Allocate<InterfaceLib::BitMap>("offscreen port bitmap");
+		auto* data = a.Allocate("offscreen port pixels", 16);
+		std::memset(data, 0xff, 16);
+		bits->baseAddr = allocator.ToIntPtr(data);
+		bits->rowBytes = 4;
+		bits->bounds.left = 0; bits->bounds.top = 0;
+		bits->bounds.right = 16; bits->bounds.bottom = 4;
+		const auto savedBits = gray->gray.portBits;
+		const auto savedBackground = gray->gray.bkColor.Get();
+		const std::vector<uint8_t> screenBefore(pixels, pixels + stride * height);
+		state.r3 = allocator.ToIntPtr(bits);
+		setPortBits(globals, &state);
+		gray->gray.bkColor = -1;
+		rect->left = 2; rect->top = 1; rect->right = 6; rect->bottom = 3;
+		state.r3 = allocator.ToIntPtr(rect);
+		eraseRect(globals, &state);
+		if (data[4] != 0xc3 || data[8] != 0xc3 ||
+				data[0] != 0xff || data[6] != 0xff || data[10] != 0xff ||
+				std::memcmp(pixels, screenBefore.data(), screenBefore.size()))
+			return 220;
+		auto* alias = a.Allocate<InterfaceLib::UGrafPort>("shared offscreen port");
+		globals->grafPorts.InitializeScreenGrayGrafPort(*alias);
+		globals->grafPorts.SetCurrentPort(*alias);
+		state.r3 = allocator.ToIntPtr(bits);
+		setPortBits(globals, &state);
+		alias->gray.bkColor = -1;
+		data[4] = 0xff;
+		rect->left = 6; rect->top = 1; rect->right = 8; rect->bottom = 2;
+		state.r3 = allocator.ToIntPtr(rect);
+		eraseRect(globals, &state);
+		if (data[4] != 0xfc || data[8] != 0xc3 ||
+				std::memcmp(pixels, screenBefore.data(), screenBefore.size()))
+			return 221;
+		auto* copied = a.Allocate("offscreen copy pixels", 16);
+		std::memset(copied, 0, 16);
+		auto* target = a.Allocate<InterfaceLib::BitMap>("offscreen copy bitmap");
+		*target = *bits;
+		target->baseAddr = allocator.ToIntPtr(copied);
+		auto* copyBounds = a.Allocate<InterfaceLib::Rect>("offscreen copy bounds");
+		*copyBounds = bits->bounds;
+		state.r3 = allocator.ToIntPtr(&gray->gray.portBits);
+		state.r4 = allocator.ToIntPtr(target);
+		state.r5 = state.r6 = allocator.ToIntPtr(copyBounds);
+		state.r7 = state.r8 = 0;
+		copyBits(globals, &state);
+		if (copied[4] != 0xfc || copied[8] != 0xc3 ||
+				copied[6] != 0 || copied[10] != 0)
+			return 222;
+		allocator.Deallocate(copyBounds);
+		allocator.Deallocate(target);
+		allocator.Deallocate(copied);
+		globals->grafPorts.SetCurrentPort(*gray);
+		*bits = savedBits;
+		state.r3 = allocator.ToIntPtr(bits);
+		setPortBits(globals, &state);
+		gray->gray.bkColor = savedBackground;
+		globals->grafPorts.DestroyGrafPort(*alias);
+		allocator.Deallocate(alias);
+		allocator.Deallocate(data);
+		allocator.Deallocate(bits);
+		rect->left = 10; rect->top = 10; rect->right = 11; rect->bottom = 11;
+	}
 	auto textAdvance = [](CGContextRef ctx) {
 		const CGPoint previous = CGContextGetTextPosition(ctx);
 		CGContextSaveGState(ctx);
