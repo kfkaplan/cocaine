@@ -1,4 +1,17 @@
 # ClassixPPCInterpreter patches; included in Classix execution order.
+  # Per-interpreter state for the execution loop: the cache its loads and
+  # stores pass to the allocator, and the running thread's guest callback
+  # poll counter (looked up once per Execute, not once per block).
+  set(classix_interpreter_header
+    ${classix_SOURCE_DIR}/ClassixCore/PPCVM/Interpreter/Interpreter.h)
+  file(READ "${classix_interpreter_header}" classix_interpreter_header_text)
+  if(NOT classix_interpreter_header_text MATCHES "accessCache")
+    classix_replace(
+      "std::atomic<const Common::UInt32*> branchAddress;\n"
+      "std::atomic<const Common::UInt32*> branchAddress;\n\t\t\tCommon::InstructionAccessCache accessCache;\n\t\t\tuint32_t* guestPollCounter = nullptr;\n"
+      classix_interpreter_header_text "${classix_interpreter_header_text}")
+    file(WRITE "${classix_interpreter_header}" "${classix_interpreter_header_text}")
+  endif()
   set(classix_native_call_source
     ${classix_SOURCE_DIR}/ClassixCore/PPCVM/Interpreter/Interpreter.cpp)
   set(classix_native_call_header
@@ -81,24 +94,25 @@ namespace]=]
     [=[void Interpreter::ExecuteUntilBranch(const UInt32* address)
 		{
 			static const bool recordFaultHistory = std::getenv("COCAINE_FAULT_CODE") != nullptr;
-			if (recordFaultHistory && classixFaultHistory.owner != this) {
-				classixFaultHistory = {};
-				classixFaultHistory.owner = this;
-			}]=]
-    classix_native_call_text "${classix_native_call_text}")
-  classix_replace(
-    "Instruction instruction = currentAddress->Get();\n\t\t\t\t\t\tDispatch(instruction);\n\t\t\t\t\t\tcurrentAddress++;"
-    [=[Instruction instruction = currentAddress->Get();
+			// The history is thread_local: touch it only when it is kept (these
+			// lambdas stay out of line so the loop never looks it up).
+			if (recordFaultHistory) [this]() __attribute__((noinline)) {
+				if (classixFaultHistory.owner != this) {
+					classixFaultHistory = {};
+					classixFaultHistory.owner = this;
+				}
+			}();
+			auto recordedDispatch = [this](Instruction instruction) __attribute__((noinline)) {
 						const bool indexedLoad = instruction.OPCD == 31 &&
 							(instruction.SUBOP10 == 343 || instruction.SUBOP10 == 375);
-						const bool traceLoad = recordFaultHistory &&
+						const bool traceLoad =
 							(instruction.OPCD == 42 || instruction.OPCD == 43 || indexedLoad);
 						const uint32_t loadBase = traceLoad && instruction.RA
 							? state.gpr[instruction.RA] : 0;
 						const uint32_t loadOffset = traceLoad
 							? (indexedLoad ? state.gpr[instruction.RB] :
 								static_cast<uint32_t>(instruction.SIMM_16)) : 0;
-						if (recordFaultHistory && instruction.OPCD == 18 && instruction.LK) {
+						if (instruction.OPCD == 18 && instruction.LK) {
 							auto& history = classixFaultHistory;
 							history.calls[history.nextCall] = {
 								allocator.ToIntPtr(currentAddress), state.r3, state.r4,
@@ -114,15 +128,89 @@ namespace]=]
 								loadBase, loadOffset,
 								state.gpr[instruction.RD], true};
 						}
+			};]=]
+    classix_native_call_text "${classix_native_call_text}")
+  classix_replace(
+    "Instruction instruction = currentAddress->Get();\n\t\t\t\t\t\tDispatch(instruction);\n\t\t\t\t\t\tcurrentAddress++;"
+    [=[Instruction instruction = currentAddress->Get();
+						if (__builtin_expect(recordFaultHistory, false))
+							recordedDispatch(instruction);
+						else
+						{
+@CLASSIX_DISPATCH_SWITCH@
+						}
 						currentAddress++;]=]
+    classix_native_call_text "${classix_native_call_text}")
+  # The loop dispatches with a switch made from InstructionDispatcher.h's
+  # tables, not a call through a member function pointer, and is compiled in
+  # one unit with the instructions (below) so it can inline them.
+  file(READ "${classix_SOURCE_DIR}/ClassixCore/PPCVM/InstructionDispatcher.h"
+    classix_dispatcher_text)
+  function(classix_dispatch_cases table indent output)
+    string(REGEX MATCH "::${table}\\[[0-9]+\\] =[^}]*" body "${classix_dispatcher_text}")
+    string(REGEX MATCHALL "\\[[0-9]+\\] = &TDispatchTo::[A-Za-z0-9_]+" entries "${body}")
+    list(LENGTH entries count)
+    if(count EQUAL 0)
+      message(FATAL_ERROR "Could not read Classix dispatch table ${table}")
+    endif()
+    set(cases "")
+    foreach(entry IN LISTS entries)
+      string(REGEX REPLACE "\\[([0-9]+)\\] = &TDispatchTo::([A-Za-z0-9_]+)"
+        "${indent}case \\1: \\2(instruction); break;\n" line "${entry}")
+      string(APPEND cases "${line}")
+    endforeach()
+    set(${output} "${cases}" PARENT_SCOPE)
+  endfunction()
+  set(classix_dispatch_indent "\t\t\t\t\t\t\t")
+  classix_dispatch_cases(primaryTable "${classix_dispatch_indent}\t" classix_dispatch_primary)
+  set(CLASSIX_DISPATCH_SWITCH
+    "${classix_dispatch_indent}switch (instruction.OPCD)\n${classix_dispatch_indent}{\n${classix_dispatch_primary}")
+  foreach(classix_dispatch_sub IN ITEMS "19;table19;SUBOP10" "31;table31;SUBOP10" "59;table59;SUBOP5" "63;table63;SUBOP10")
+    list(GET classix_dispatch_sub 0 classix_dispatch_opcode)
+    list(GET classix_dispatch_sub 1 classix_dispatch_table)
+    list(GET classix_dispatch_sub 2 classix_dispatch_field)
+    classix_dispatch_cases(${classix_dispatch_table} "${classix_dispatch_indent}\t\t\t" classix_dispatch_cases_text)
+    string(APPEND CLASSIX_DISPATCH_SWITCH
+      "${classix_dispatch_indent}\tcase ${classix_dispatch_opcode}:\n"
+      "${classix_dispatch_indent}\t\tswitch (instruction.${classix_dispatch_field})\n"
+      "${classix_dispatch_indent}\t\t{\n${classix_dispatch_cases_text}"
+      "${classix_dispatch_indent}\t\t\tdefault: unknown(instruction); break;\n"
+      "${classix_dispatch_indent}\t\t}\n${classix_dispatch_indent}\t\tbreak;\n")
+  endforeach()
+  string(APPEND CLASSIX_DISPATCH_SWITCH
+    "${classix_dispatch_indent}\tdefault: unknown(instruction); break;\n${classix_dispatch_indent}}")
+  classix_replace("@CLASSIX_DISPATCH_SWITCH@" "${CLASSIX_DISPATCH_SWITCH}"
+    classix_native_call_text "${classix_native_call_text}")
+  # Accesses trust the interpreter's cache only within a run of straight-line
+  # code: refreshed at its start (and after guest callbacks), dropped before
+  # a native call and when the run ends, however it ends.
+  classix_replace(
+    "\t\t\tcurrentAddress = address;\n\t\t\tbranchAddress = nullptr;\n\t\t\tdo"
+    [=[			struct AccessCacheScope
+			{
+				Common::InstructionAccessCache& cache;
+				~AccessCacheScope() { cache.base = nullptr; }
+			} accessCacheScope{accessCache};
+			allocator.RefreshInstructionAccessCache(accessCache);
+			currentAddress = address;
+			branchAddress = nullptr;
+			do]=]
+    classix_native_call_text "${classix_native_call_text}")
+  classix_replace(
+    "const UInt32* returnAddress = ExecuteNative(call);"
+    "accessCache.base = nullptr;\n\t\t\t\t\t\tconst UInt32* returnAddress = ExecuteNative(call);"
     classix_native_call_text "${classix_native_call_text}")
   if(NOT classix_native_call_text MATCHES "classixFaultHistory.loads\\[instruction.RD\\]")
     message(FATAL_ERROR "Could not patch Classix PPC fault history")
   endif()
   classix_replace(
-    [=[currentAddress = address;
-			branchAddress = nullptr;]=]
-    [=[try {
+    [=[const void* interrupt = *interruptAddress;
+			while (address != *endAddress)]=]
+    [=[static thread_local uint32_t guestPollInstructions = 0;
+			guestPollCounter = &guestPollInstructions;  // once: each thread_local access is a call
+			// Every later block starts where a branch or native call went: a guest
+			// address turned into a host pointer, so in the guest window.
+			try {
 				(void)allocator.ToIntPtr(address);
 			} catch (const std::out_of_range& error) {
 				std::fprintf(stderr,
@@ -132,8 +220,9 @@ namespace]=]
 					error.what());
 				throw;
 			}
-			currentAddress = address;
-			branchAddress = nullptr;]=]
+			const void* interrupt = *interruptAddress;
+			const void* const end = *endAddress;
+			while (address != end)]=]
     classix_native_call_text "${classix_native_call_text}")
   classix_replace(
     "assert(function->Tag == NativeTag && \"Invalid call header\");"
@@ -351,14 +440,15 @@ namespace]=]
     classix_native_call_text "${classix_native_call_text}")
   classix_replace(
     "void Interpreter::ExecuteUntilBranch(const UInt32* address)\n\t\t{"
-    "void Interpreter::ExecuteUntilBranch(const UInt32* address)\n\t\t{\n\t\t\tstatic thread_local uint32_t guestPollInstructions = 0;"
+    "void Interpreter::ExecuteUntilBranch(const UInt32* address)\n\t\t{\n\t\t\tuint32_t* const guestPolls = guestPollCounter;  // the running thread's, from Execute"
     classix_native_call_text "${classix_native_call_text}")
   classix_replace(
     "\t\t\t} while (branchAddress == nullptr);"
-    "\t\t\t\tif (++guestPollInstructions >= 1024) {\n\t\t\t\t\tguestPollInstructions = 0;\n\t\t\t\t\tallocator.PollGuestCallbacks(&state);\n\t\t\t\t}\n\t\t\t} while (branchAddress == nullptr);"
+    "\t\t\t\tif (++*guestPolls >= 1024) {\n\t\t\t\t\t*guestPolls = 0;\n\t\t\t\t\tallocator.PollGuestCallbacks(&state);\n\t\t\t\t\tallocator.RefreshInstructionAccessCache(accessCache);\n\t\t\t\t}\n\t\t\t} while (branchAddress == nullptr);"
     classix_native_call_text "${classix_native_call_text}")
   if(NOT classix_native_call_text MATCHES "allocator.PollGuestCallbacks" OR
-     NOT classix_native_call_text MATCHES "static thread_local uint32_t guestPollInstructions")
+     NOT classix_native_call_text MATCHES "static thread_local uint32_t guestPollInstructions"
+     OR NOT classix_native_call_text MATCHES "guestPolls = guestPollCounter")
     message(FATAL_ERROR "Could not patch Classix interpreter guest callback poll")
   endif()
   # bclrl must branch to the old LR, not the return address it just wrote.
@@ -369,6 +459,11 @@ namespace]=]
   if(NOT classix_native_call_text MATCHES "SetBranchAddress\\(target\\);")
     message(FATAL_ERROR "Could not patch Classix bclrl")
   endif()
+  # Execute (its only caller) runs one block after another in one frame.
+  classix_replace(
+    "\t\tvoid Interpreter::ExecuteUntilBranch(const UInt32* address)\n"
+    "\t\t__attribute__((always_inline)) inline void Interpreter::ExecuteUntilBranch(const UInt32* address)\n"
+    classix_native_call_text "${classix_native_call_text}")
   file(WRITE ${classix_native_call_patch} "${classix_native_call_text}")
   list(REMOVE_ITEM classix_interpreter_sources ${classix_native_call_source})
   list(APPEND classix_interpreter_sources ${classix_native_call_patch})
@@ -544,6 +639,13 @@ namespace PPCVM
     message(FATAL_ERROR "Could not patch Classix PPC low-memory reads")
   endif()
   set(classix_loadstore_text "${classix_load_prefix}${classix_loads}${classix_load_suffix}")
+  # Stores check through the allocator's GetInstructionWritePointer, which
+  # cocaine's allocator answers from a per-thread cache (see
+  # src/kernel/classix_allocator.h); the check itself is Bless's.
+  classix_replace(
+    "return allocator.Bless(allocator.ToPointer<T>(address));"
+    "return static_cast<T*>(allocator.GetInstructionWritePointer(address, sizeof(T)));"
+    classix_loadstore_text "${classix_loadstore_text}" 4)
   # stfdx stored the FPR numbered like its base GPR instead of frS.
   classix_replace(
     "*GetEffectivePointerX<Real64>(allocator, state, inst) = state.fpr[inst.RA];"
@@ -571,6 +673,47 @@ namespace PPCVM
      OR NOT classix_loadstore_text MATCHES "cr\\[0\\] = 0x2 \\| state.xer_so;")
     message(FATAL_ERROR "Could not patch Classix string loads/stores")
   endif()
+  # Loads and stores hand the allocator the interpreter's own access cache,
+  # and use what it remembers there without a call when they can.
+  classix_replace(
+    "using namespace Common;\n"
+    [=[using namespace Common;
+
+namespace
+{
+	inline void* CheckedRead(const Common::Allocator& allocator, Common::InstructionAccessCache& cache,
+		uint32_t address, size_t size)
+	{
+		if (void* pointer = cache.PassedRead(address, size)) return pointer;
+		return allocator.GetInstructionReadPointer(address, size, cache);
+	}
+	inline void* CheckedWrite(const Common::Allocator& allocator, Common::InstructionAccessCache& cache,
+		uint32_t address, size_t size)
+	{
+		if (void* pointer = cache.PassedWrite(address, size)) return pointer;
+		return allocator.GetInstructionWritePointer(address, size, cache);
+	}
+}
+]=]
+    classix_loadstore_text "${classix_loadstore_text}")
+  classix_replace(
+    "Common::Allocator& allocator, MachineState& state"
+    "Common::Allocator& allocator, Common::InstructionAccessCache& cache, MachineState& state"
+    classix_loadstore_text "${classix_loadstore_text}" ALL)
+  classix_replace("(allocator, state, inst" "(allocator, accessCache, state, inst"
+    classix_loadstore_text "${classix_loadstore_text}" ALL)
+  classix_replace(
+    "allocator.GetInstructionReadPointer(address, sizeof(T)))"
+    "CheckedRead(allocator, cache, address, sizeof(T)))"
+    classix_loadstore_text "${classix_loadstore_text}" 4)
+  classix_replace(
+    "allocator.GetInstructionReadPointer(address, sizeof(T) * count))"
+    "CheckedRead(allocator, cache, address, sizeof(T) * count))"
+    classix_loadstore_text "${classix_loadstore_text}")
+  classix_replace(
+    "allocator.GetInstructionWritePointer(address, sizeof(T)))"
+    "CheckedWrite(allocator, cache, address, sizeof(T)))"
+    classix_loadstore_text "${classix_loadstore_text}" 4)
   set(classix_loadstore_patch
     ${CMAKE_CURRENT_BINARY_DIR}/classix-compat/LoadStoreInstructions.cpp)
   file(WRITE ${classix_loadstore_patch} "${classix_loadstore_text}")
@@ -834,6 +977,25 @@ namespace
   file(WRITE ${classix_floating_point_patch} "${classix_floating_point_text}")
   list(REMOVE_ITEM classix_interpreter_sources ${classix_floating_point_source})
   list(APPEND classix_interpreter_sources ${classix_floating_point_patch})
+  # The interpreter loop and the instructions in one translation unit, so the
+  # loop's dispatch switch can inline them. Two files define their own
+  # GetCRBit in an anonymous namespace.
+  set(classix_interpreter_unity
+    ${CMAKE_CURRENT_BINARY_DIR}/classix-compat/InterpreterInstructions.cpp)
+  set(classix_interpreter_unity_text
+    "// Generated by cmake/ClassixPPCInterpreter.cmake.\n#include \"${classix_native_call_patch}\"\n#include \"${classix_integer_patch}\"\n#include \"${classix_loadstore_patch}\"\n#include \"${classix_floating_point_patch}\"\n#define GetCRBit ClassixSystemRegisterGetCRBit\n#include \"${classix_system_register_patch}\"\n#undef GetCRBit\n")
+  if(EXISTS ${classix_interpreter_unity})
+    file(READ ${classix_interpreter_unity} classix_interpreter_unity_old)
+  else()
+    set(classix_interpreter_unity_old "")
+  endif()
+  if(NOT classix_interpreter_unity_old STREQUAL classix_interpreter_unity_text)
+    file(WRITE ${classix_interpreter_unity} "${classix_interpreter_unity_text}")
+  endif()
+  list(REMOVE_ITEM classix_interpreter_sources ${classix_native_call_patch}
+    ${classix_integer_patch} ${classix_loadstore_patch} ${classix_floating_point_patch}
+    ${classix_system_register_patch})
+  list(APPEND classix_interpreter_sources ${classix_interpreter_unity})
   set(classix_file_mapping_header "${classix_SOURCE_DIR}/ClassixCore/Common/FileMapping.h")
   file(READ "${classix_file_mapping_header}" classix_file_mapping_text)
   if(NOT classix_file_mapping_text MATCHES "FileMapping\\(const void\\* data, size_t size\\)")

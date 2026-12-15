@@ -413,6 +413,16 @@ void move_window(GuestCall& c, u32 window, s32 x, s32 y) {
       const u32 display = c.call(c.symbol("CGMainDisplayID"), {});
       const s32 height = (s32)c.call(c.symbol("CGDisplayPixelsHigh"), {display});
       message(c, w, "setFrameTopLeftPoint:", {float_word((float)x), float_word((float)(height - y))});
+      // AppKit moves it with CGSMoveWindowWithGroup, which the window bridge
+      // doesn't see: without this the published place stayed where it was
+      // until the window was next drawn, and catching up then looked like a
+      // move of the guest's own (the native window jumped).
+      const u32 at = rects();
+      message_stret(c, at, w, "frame");
+      const float fx = word_float(c.mem.r32(at)), fy = word_float(c.mem.r32(at + 4));
+      const float fh = word_float(c.mem.r32(at + 12));
+      if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fh))
+        integrated_window_placed(window, (s32)std::lround(fx), (s32)std::lround((float)height - (fy + fh)));
       return;
     }
   }

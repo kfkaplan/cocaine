@@ -270,12 +270,28 @@ const HookSpec kSpecs[] = {
     {"CGSDeviceSynchronize", device_synchronized, true},
     {"CGSFlushWindowList", list_flushed, true},
     {"CGSMoveWindow", moved, true},
+    // AppKit's way to move a window (and the ones grouped with it): a drag's
+    // picture, as it follows the mouse, was otherwise known only from the
+    // window list, a tenth of a second or more behind (iMovie HD's clips).
+    {"CGSMoveWindowWithGroup", moved, true, true},
     {"CGSReleaseWindow", released, true},
 };
 const HookLibrary kLibraries[] = {
-    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kSpecs, 5, true},
+    {"/CoreGraphics.framework/Versions/A/CoreGraphics", "", kSpecs, 6, true},
 };
 }  // namespace
+
+void integrated_window_placed(u32 window, s32 x, s32 y) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  const auto found = g_surfaces.find(window);
+  if (found == g_surfaces.end() || !found->second.header) return;
+  IntegratedSurfaceHeader* h = found->second.header;
+  if (h->x == x && h->y == y) return;
+  begin_write(h);
+  h->x = x;
+  h->y = y;
+  end_write(h);
+}
 
 void integrated_window_framed(u32 window, u32 frame, u32 title_height, u32 parent) {
   std::lock_guard<std::mutex> lk(g_mu);

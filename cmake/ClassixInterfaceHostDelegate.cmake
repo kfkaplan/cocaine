@@ -7,6 +7,29 @@
   if(NOT classix_ui_channel_text MATCHES "writeFd.str\\(\\).c_str\\(\\), dockName.c_str\\(\\)")
     message(FATAL_ERROR "Could not forward the Classic application path to InterfaceLibHead")
   endif()
+  # The head's path and arguments are worked out before fork: the child of a
+  # threaded process may only exec. CoreFoundation in the child crashed
+  # ("multi-threaded process forked") whenever another thread held a lock
+  # it needed, and the parent then read a closed pipe.
+  classix_replace(
+    "\tvoid LaunchHead(const std::string& dockName, int readPipe, int writePipe) noexcept\n"
+    "\tstruct HeadCommand { std::string path, readFd, writeFd, dockName; };\n\n\tHeadCommand MakeHeadCommand(const std::string& dockName, int readPipe, int writePipe)\n"
+    classix_ui_channel_text "${classix_ui_channel_text}")
+  classix_replace(
+    "\t\texecl(processPath.str().c_str(),\n\t\t\t  processPath.str().c_str(), readFd.str().c_str(), writeFd.str().c_str(), dockName.c_str(), nullptr);\n"
+    "\t\tCFRelease(url);\n\t\treturn {processPath.str(), readFd.str(), writeFd.str(), dockName};\n"
+    classix_ui_channel_text "${classix_ui_channel_text}")
+  classix_replace(
+    "\t\thead = fork();\n"
+    "\t\tconst HeadCommand command = MakeHeadCommand(dockName, write.read, read.write);\n\t\thead = fork();\n"
+    classix_ui_channel_text "${classix_ui_channel_text}")
+  classix_replace(
+    "\t\t\tLaunchHead(dockName, write.read, read.write);\n"
+    "\t\t\texecl(command.path.c_str(), command.path.c_str(), command.readFd.c_str(),\n\t\t\t\tcommand.writeFd.c_str(), command.dockName.c_str(), nullptr);\n\t\t\t_exit(127);\n"
+    classix_ui_channel_text "${classix_ui_channel_text}")
+  if(NOT classix_ui_channel_text MATCHES "MakeHeadCommand\\(dockName, write.read")
+    message(FATAL_ERROR "Could not move InterfaceLibHead's launch work before fork")
+  endif()
   file(WRITE "${classix_ui_channel_cpp}" "${classix_ui_channel_text}")
   set(classix_head_main "${classix_SOURCE_DIR}/InterfaceLibHead/main.m")
   file(READ "${classix_head_main}" classix_head_main_text)

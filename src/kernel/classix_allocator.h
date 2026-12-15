@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,12 @@ class ClassixGuestAllocator final : public Common::Allocator {
   uint32_t GetAllocationOffset(uint32_t address) const override;
   uint32_t LargestClassixHandlePayload() const override;
   void* GetInstructionReadPointer(uint32_t address, size_t size) const override;
+  void* GetInstructionWritePointer(uint32_t address, size_t size) const override;
+  void* GetInstructionReadPointer(uint32_t address, size_t size,
+                                  Common::InstructionAccessCache& cache) const override;
+  void* GetInstructionWritePointer(uint32_t address, size_t size,
+                                   Common::InstructionAccessCache& cache) const override;
+  void RefreshInstructionAccessCache(Common::InstructionAccessCache& cache) const override;
   size_t GetContiguousAccessibleSize(uint32_t address, size_t maximum,
                                      bool writable = true) const override;
   bool IsGuestMemoryAccessible(uint32_t address, size_t size) const override;
@@ -57,6 +64,23 @@ class ClassixGuestAllocator final : public Common::Allocator {
 
   GuestMemory& memory_;
   std::shared_ptr<const Common::AllocationDetails> low_memory_details_;
+  // Every load and store the interpreter makes is checked here, and the
+  // checks take locks. Each interpreter (or, for callers without one, each
+  // thread) remembers a few ranges a check passed for (a page or less), until
+  // this or the guest memory's generation moves: frees here, mappings and
+  // protections there.
+  using Passed = Common::InstructionAccessCache::Entry;
+  bool passed(const Passed* cache, uint32_t address, size_t size, uint64_t generation,
+              uint64_t memory_generation) const;
+  void pass(Passed* cache, uint32_t address, size_t size, uint32_t lo, uint64_t hi,
+            uint64_t generation, uint64_t memory_generation) const;
+  void* read_pointer(uint32_t address, size_t size, Passed* cache) const;
+  void* write_pointer(uint32_t address, size_t size, Passed* cache) const;
+  // Starts where no earlier allocator's did: one made at a freed one's
+  // address must not match what threads remember of that one.
+  std::atomic<uint64_t> generation_{next_generation()};
+  static uint64_t next_generation();
+
   mutable std::mutex mutex_;
   std::map<uint32_t, Range> ranges_;
   std::map<uint32_t, uint64_t> heap_regions_;

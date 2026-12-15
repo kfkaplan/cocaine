@@ -32,6 +32,11 @@ struct MachImage {
   bool has_entry = false;  // LC_UNIXTHREAD gives the start address directly
   u32 entry = 0;
   bool has_main = false;  // LC_MAIN (10.8+): entry is found by dyld
+  // The first load command Leopard's dyld must understand but doesn't (it
+  // stops with "unknown required load command"), or 0: the sign of a program
+  // built for Mac OS X 10.6 or later.
+  u32 too_new_command = 0;
+  u32 min_os = 0;  // LC_VERSION_MIN_MACOSX, as 0xXXXXYYZZ (10.6 is 0x000A0600), or 0
   std::string dylinker;   // empty for static executables
   std::vector<std::string> dylibs;
 

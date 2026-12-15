@@ -6,7 +6,10 @@
 // host's own. The exception inside a home directory is its Library and its
 // dot-files, which the guest system keeps a private set of.
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <removefile.h>
+#include <signal.h>
 #include <pwd.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -147,7 +150,69 @@ std::string mounted_volume(unsigned long long device) {
   return "";
 }
 
+// The guest folders a real Mac starts afresh at each boot, which every
+// session keeps for itself (see session_files_dir). Each daemon a session runs
+// writes there as if it were the only one of its kind: its pid file, its
+// socket (syslog's, which the session server binds), or a database it builds
+// again at start. securityd builds the Security framework's module directory
+// that way, deleting and rewriting its files; two sessions' securityds doing
+// that at once saw each other's half-written files and aborted.
+struct SessionFolder {
+  const char* guest;
+  const char* sub;
+};
+const SessionFolder kSessionFolders[] = {{"/private/var/run", "/run"}, {"/private/var/tmp/mds", "/mds"}};
+
+std::string& session_slot() {
+  static std::string dir;
+  return dir;
+}
+
+std::string temp_folder() {
+  char tmp[PATH_MAX];
+  if (!confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp)) strlcpy(tmp, "/tmp/", sizeof tmp);
+  return tmp;
+}
+
 }  // namespace
+
+std::string session_files_dir(int root_pid) {
+  return temp_folder() + "cocaine-run-" + std::to_string(root_pid);
+}
+
+void set_session_files(int root_pid) {
+  const std::string dir = session_files_dir(root_pid);
+  mkdir(dir.c_str(), 0700);
+  mkdir((dir + "/run").c_str(), 0755);
+  // As Leopard has it: securityd refuses a module directory that anyone can't
+  // write to or that lacks the sticky bit ("bad owner/mode").
+  mkdir((dir + "/mds").c_str(), 01777);
+  chmod((dir + "/mds").c_str(), 01777);
+  mkdir((dir + "/mds/system").c_str(), 0755);
+  // As the host kernel spells it (with /private), so that paths it hands
+  // back, from F_GETPATH or realpath, are recognised.
+  char real[PATH_MAX];
+  session_slot() = realpath(dir.c_str(), real) ? real : dir;
+}
+
+void remove_session_files(int root_pid, bool stale) {
+  removefile_state_t state = removefile_state_alloc();
+  if (!stale) {
+    removefile(session_files_dir(root_pid).c_str(), state, REMOVEFILE_RECURSIVE);
+  } else {
+    const std::string tmp = temp_folder();
+    if (DIR* d = opendir(tmp.c_str())) {
+      while (const dirent* e = readdir(d)) {
+        int pid = 0;
+        if (sscanf(e->d_name, "cocaine-run-%d", &pid) != 1 || pid <= 0 || pid == root_pid) continue;
+        if (kill(pid, 0) == 0 || errno != ESRCH) continue;  // still running
+        removefile((tmp + e->d_name).c_str(), state, REMOVEFILE_RECURSIVE);
+      }
+      closedir(d);
+    }
+  }
+  removefile_state_free(state);
+}
 
 const std::string& real_home() { return home_slot(); }
 void set_real_home_for_tests(const std::string& dir) { home_slot() = dir; }
@@ -343,6 +408,11 @@ std::string guest_to_host_path(const std::string& root, const std::string& guest
     }
     if (restarted) continue;
 
+    if (!session_slot().empty()) {
+      for (const SessionFolder& f : kSessionFolders) {
+        if (under(done, f.guest)) return session_slot() + f.sub + done.substr(strlen(f.guest));
+      }
+    }
     const std::string in_root = root + done;
     if (overlay && !system && access(in_root.c_str(), F_OK) != 0) return path;
     return in_root;
@@ -351,6 +421,13 @@ std::string guest_to_host_path(const std::string& root, const std::string& guest
 }
 
 std::string host_to_guest_path(const std::string& root, const std::string& host) {
+  const std::string& own = session_slot();
+  if (!own.empty() && under(host, own.c_str())) {
+    for (const SessionFolder& f : kSessionFolders) {
+      const std::string dir = own + f.sub;
+      if (under(host, dir.c_str())) return f.guest + host.substr(dir.size());
+    }
+  }
   if (!root.empty() && host.compare(0, root.size(), root) == 0 &&
       (host.size() == root.size() || host[root.size()] == '/')) {
     return host.size() == root.size() ? "/" : host.substr(root.size());

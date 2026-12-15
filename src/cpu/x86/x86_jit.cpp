@@ -36,6 +36,7 @@
 #include <cstring>
 #include <deque>
 #include <atomic>
+#include <unistd.h>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -59,6 +60,33 @@ constexpr int ST = 19;   // the X86State
 constexpr int MEM = 20;  // host address of guest address 0
 constexpr int G(int r) { return 21 + r; }  // guest register r: eax ecx edx ebx esp ebp esi edi
 constexpr int T0 = 12, T1 = 13, T2 = 14, S0 = 16, S1 = 17;  // scratch
+constexpr int CY = 15;  // the carry going into adc, sbb, inc or dec (carry_bit)
+// The countdown (X86State::jit_budget) lives in x29 while translated code
+// runs, shifted up 12 bits: kept in memory, its load, subtract and store at
+// the top of every block made a chain from one block to the next. Its low 10
+// bits are the byte offset of the newest entry in X86State::jit_ring (see
+// call_ring). Everything translated code calls keeps x29 (the helpers are
+// ordinary functions, and the stubs put it away around theirs), and the way
+// out stores the countdown back.
+constexpr int BUD = 29;
+constexpr u32 kBudShift = 12, kRingMask = 0x3F0;  // 64 entries of 16 bytes
+
+// Encoders this translator alone uses (a64.h is shared with the PowerPC one).
+constexpr u32 subsx_i12(int rd, int rn, u32 imm) { return 0xF1400000 | imm << 10 | (u32)rn << 5 | (u32)rd; }  // subs, imm << 12
+constexpr u32 subx_i(int rd, int rn, u32 imm) { return 0xD1000000 | imm << 10 | (u32)rn << 5 | (u32)rd; }
+constexpr u32 asrx_i(int rd, int rn, u32 n) { return 0x9340FC00 | n << 16 | (u32)rn << 5 | (u32)rd; }
+constexpr u32 and_ring(int rd, int rn) { return 0x92400000 | 60u << 16 | 5u << 10 | (u32)rn << 5 | (u32)rd; }  // and #0x3F0
+constexpr u32 ldrh_at(int rt, int rn, u32 off) { return 0x79400000 | (off / 2) << 10 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 strh_at(int rt, int rn, u32 off) { return 0x79000000 | (off / 2) << 10 | (u32)rn << 5 | (u32)rt; }
+// ldur and stur (a signed 9-bit byte offset), by size: 4, 2 or 1 bytes.
+constexpr u32 ldur(int sz, int rt, int rn, s32 off) {
+  return (sz == 4 ? 0xB8400000u : sz == 2 ? 0x78400000u : 0x38400000u) | ((u32)off & 0x1FF) << 12 | (u32)rn << 5 | (u32)rt;
+}
+constexpr u32 stur(int sz, int rt, int rn, s32 off) {
+  return (sz == 4 ? 0xB8000000u : sz == 2 ? 0x78000000u : 0x38000000u) | ((u32)off & 0x1FF) << 12 | (u32)rn << 5 | (u32)rt;
+}
+static_assert(kRingMask == 0x3F0 && sizeof(X86State::JitReturn) == 16, "and_ring's mask");
+static_assert(__builtin_offsetof(X86State, jit_ring) <= 504, "the ring within reach of an stp's offset");
 constexpr int kEsp = 4, kEbp = 5;
 
 enum Reason : u32 { kLookup, kBudget, kLink, kStop, kStale };
@@ -67,6 +95,12 @@ enum Reason : u32 { kLookup, kBudget, kLink, kStop, kStale };
 
 struct Site {
   u32 patch, stub, target;
+  bool call = false;  // patched with a bl, not a b
+  // A conditional jump's: the b.cond in the block (0: none), which goes to
+  // the b at `patch` in the cold code, or straight to the target when that
+  // is in its reach (a megabyte), so the way on costs no taken branch.
+  u32 cond_at = 0;
+  Cond cond = AL;
 };
 struct Block {
   u32 pc = 0, bytes = 0, code = 0, code_end = 0;
@@ -86,8 +120,8 @@ struct Jit {
   std::map<u32, u32> by_code;
   std::unordered_map<u32, std::vector<u32>> by_page;
   u32 t_enter = 0, t_exit = 0, t_lookup = 0, t_lookup_kept = 0, t_budget = 0, t_link = 0, t_stop = 0,
-      t_stale = 0, t_step = 0, t_alu = 0, t_incdec = 0, t_shift = 0, t_x87 = 0, t_flush = 0, t_verify = 0,
-      t_poison = 0, t_inline = 0;
+      t_stale = 0, t_step = 0, t_shift = 0, t_x87 = 0, t_flush = 0, t_verify = 0,
+      t_poison = 0, t_inline = 0, t_miss = 0;
 };
 Jit g;
 thread_local X86Stop tl_stop;
@@ -118,10 +152,11 @@ std::unordered_map<u32, u64> g_stepped;
 // was and what it was given (lazy_kind, lazy_a, lazy_b in the X86State),
 // and the flags are worked out from the note if somebody does want them.
 // The low byte of the note is one more than the operation's number among
-// the eight, or kLazyInc and up for inc and dec; the next byte is the
-// operand size in bits. Everything outside translated code calls this
+// the eight, or kLazyInc and up for inc and dec, or kLazyShift and up for
+// shifts (the count in lazy_b); the next byte is the operand size in bits. Everything outside translated code calls this
 // first, so only translated code ever sees a note.
 constexpr u32 kLazyInc = 16;
+constexpr u32 kLazyShift = 32;  // and up: shl, shr, sal, sar by a constant other than 0, by kind
 constexpr u32 kPoison = 0xFF;  // see COCAINE_JIT_POISON
 inline void flush_flags(X86State* s) {
   const u32 note = s->lazy_kind;
@@ -129,27 +164,35 @@ inline void flush_flags(X86State* s) {
   s->lazy_kind = 0;
   if (note == kPoison) return;
   const u32 code = note & 0xFF, bits = note >> 8;
-  if (code >= kLazyInc) {
+  if (code >= kLazyShift) {
+    x86_shift(s, code - kLazyShift, s->lazy_a, s->lazy_b, bits);
+  } else if (code >= kLazyInc) {
     x86_incdec(s, s->lazy_a, code - kLazyInc, bits);
   } else {
     x86_alu(s, code - 1, s->lazy_a, s->lazy_b, bits);
   }
 }
-u32 helper_flush(X86State* s) {
+// With COCAINE_JIT_STATS: how often each place had waiting flags worked out.
+const u8* g_mem = nullptr;  // guest memory, for COCAINE_JIT_MAP
+std::atomic<u64> g_exits[5];  // why translated code was left, by Reason
+std::unordered_map<u32, u64> g_flushed;
+std::unordered_map<u32, u32> g_flushed_note;
+const u8* g_flushed_mem = nullptr;
+u32 helper_flush(X86State* s, u32 at) {
+  if (g_counting) {
+    std::lock_guard<std::mutex> lk(g_count_mu);
+    g_flushed[at]++;
+    g_flushed_note[at] = s->lazy_kind;
+    g_flushed_mem = s->mem;
+  }
   flush_flags(s);
   return 0;
 }
-// The interpreter's arithmetic, for translated code: the ones that read or
-// keep some of the old flags need them worked out first.
-u32 helper_alu(X86State* s, u32 op, u32 a, u32 b, u32 bits) {
-  flush_flags(s);
-  return x86_alu(s, op, a, b, bits);
-}
-u32 helper_incdec(X86State* s, u32 a, u32 dec, u32 bits) {
-  flush_flags(s);
-  return x86_incdec(s, a, dec, bits);
-}
+// The interpreter's shifts, for translated code: the ones that keep some of
+// the old flags need them worked out first.
+std::atomic<u64> g_shifted;  // calls of this, with COCAINE_JIT_STATS
 u32 helper_shift(X86State* s, u32 kind, u32 a, u32 count, u32 bits) {
+  if (g_counting) g_shifted++;
   flush_flags(s);
   return x86_shift(s, kind, a, count, bits);
 }
@@ -159,7 +202,23 @@ u32 helper_shift(X86State* s, u32 kind, u32 a, u32 count, u32 bits) {
 // the registers compared afterwards. The first few differences are reported.
 bool g_verify = false;
 bool g_barriers = false;  // COCAINE_JIT_BARRIERS=1
+// Intel's memory ordering (COCAINE_JIT_TSO=0 turns it off): an Intel
+// processor never lets one thread see another's stores out of order, nor
+// does it move a load ahead of an earlier one, and multithreaded programs
+// count on it without saying so: a lock let go by a plain store, an object
+// published by storing its pointer after filling it in. ARM promises neither,
+// and iMovie HD lost reference counts between its threads (objects released
+// twice, a crash a few minutes in). So the translator's integer loads are
+// load-acquires and its stores store-releases, which together keep that
+// order, as other Intel translators for ARM do. Stack pushes and pops, and
+// SSE and x87 operands, stay plain: synchronising goes through integers, and
+// a release store orders everything before it.
+int g_tso = 0;  // 1: loads, 2: stores
 bool g_writable_interpreted = false;
+bool g_slots = true;   // COCAINE_JIT_SLOTS=0: no base registers kept as host addresses (slot_access)
+bool g_returns = true;
+bool g_budget_all = false;
+bool g_cond_sites = true;  // COCAINE_JIT_CONDSITES=0: conditional jumps over an unconditional one (Site::cond_at)  // COCAINE_JIT_BUDGET=1: count down at the top of every block (budget_to)  // COCAINE_JIT_RETURNS=0: returns through the table only (call_ring)
 // COCAINE_JIT_FLAGS: 3 (the usual) skips flags nobody reads (1) and fuses
 // compares with the branches after them (2); 0 does neither.
 int g_flags_mode = 3;
@@ -294,6 +353,10 @@ void emit_common() {
   m.e(0);
 
   g.t_exit = m.here();  // w0: the reason
+  m.e(asrx_i(S0, BUD, kBudShift));
+  m.e(strx_at(S0, ST, XOFF(jit_budget)));
+  m.e(and_ring(S0, BUD));
+  m.e(strw_at(S0, ST, XOFF(jit_ring_top)));
   m.e(ldp_at(19, 20, SP, 16));
   m.e(ldp_at(21, 22, SP, 32));
   m.e(ldp_at(23, 24, SP, 48));
@@ -311,6 +374,10 @@ void emit_common() {
   m.e(stp_at(27, 28, SP, 80));
   m.e(movx(ST, 0));
   m.e(ldrx_at(MEM, ST, XOFF(mem)));
+  m.e(ldrx_at(BUD, ST, XOFF(jit_budget)));
+  m.e(lslx_i(BUD, BUD, kBudShift));
+  m.e(ldrw_at(S0, ST, XOFF(jit_ring_top)));
+  m.e(orrx(BUD, BUD, S0));
   m.e(movx(S0, 1));
   m.fill();
   m.e(br(S0));
@@ -331,6 +398,9 @@ void emit_common() {
   g.t_link = leave(false, true, kLink);
   g.t_stop = leave(true, false, kStop);
   g.t_stale = leave(false, false, kStale);
+  g.t_miss = m.here();  // a lookup of the guest address in T0
+  m.e(movw(S0, T0));
+  m.jump(g.t_lookup);
 
   // The interpreter for one instruction at w17: it wants the registers in
   // the X86State, and may change any of them. Its answer comes back in w16.
@@ -377,8 +447,6 @@ void emit_common() {
     m.e(br(S0));
     return at;
   };
-  g.t_alu = leaf((const void*)&helper_alu);
-  g.t_incdec = leaf((const void*)&helper_incdec);
   g.t_shift = leaf((const void*)&helper_shift);
   g.t_flush = leaf((const void*)&helper_flush);
   g.t_poison = leaf((const void*)&helper_poisoned);
@@ -397,8 +465,12 @@ bool start() {  // with the lock held
   void* region = mmap(nullptr, kRegionSize, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (region == MAP_FAILED) return false;
-  g.table = (u64*)calloc((size_t)1 << kTableBits, sizeof(u64));
-  if (!g.table) return false;
+  // The table goes right after the code, where an adrp reaches it (see
+  // indirect); anywhere else works too, through the X86State.
+  const size_t table_size = ((size_t)1 << kTableBits) * sizeof(u64);
+  void* table = mmap((u8*)region + kRegionSize, table_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (table == MAP_FAILED) return false;
+  g.table = (u64*)table;
   g.base = (u8*)region;
   Writing w;
   emit_common();
@@ -412,6 +484,7 @@ enum Kind {
   kAluRmR, kAluRRm, kAluAImm, kGroup1, kIncDecReg, kPushReg, kPopReg, kPushImm, kJcc, kTestRmR, kTestAImm,
   kMovRmR, kMovRRm, kLea, kMovRImm, kMovRmImm, kMovAMem, kMovMemA, kShift, kRet, kCall, kJmp, kGroup5,
   kGroup3, kLeave, kNop, kCdq, kMovX, kImul2, kImul3, kSetcc, kCmov, kSse, kX87, kBitScan, kHostInline,
+  kBswap, kXchg, kCwde, kCld,
 };
 
 struct Ins {
@@ -511,6 +584,11 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
       n.disp += rd32();
     }
   };
+  auto rd16 = [&] {
+    const u32 v = (u32)p[i] | (u32)p[i + 1] << 8;
+    i += 2;
+    return v;
+  };
   if (p[0] == 0xCD && p[1] == kX86HostCallVector) {  // a host call
     const u32 id = (u32)p[2] | (u32)p[3] << 8;
     if (id >= 64 || !g_inline[id].load(std::memory_order_relaxed)) return false;
@@ -540,8 +618,17 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
       return true;
     }
   }
+  // 16-bit operands: 66 before anything but an SSE instruction's 0F. Only
+  // the plainer instructions are translated that way (see the end).
+  bool o16 = false;
+  if (p[i] == 0x66 && p[i + 1] != 0x0F && p[i + 1] != 0x66) {
+    o16 = true;
+    i++;
+  }
+  const int full = o16 ? 2 : 4;  // the size of a "whole register" operand
+  auto rdimm = [&] { return o16 ? rd16() : rd32(); };
   u8 prefix = 0;  // of an SSE instruction: 66, F2 or F3 before the 0F
-  if ((p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3) && p[i + 1] == 0x0F) prefix = p[i++];
+  if (!o16 && (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3) && p[i + 1] == 0x0F) prefix = p[i++];
   const u8 op = n.op = p[i++];
   if (op == 0x0F && sse_known(prefix, p[i])) {
     n.kind = kSse;
@@ -561,7 +648,7 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     return false;
   } else if (op < 0x40 && (op & 7) <= 5) {  // the eight arithmetic operations
     const u32 form = op & 7, which = op >> 3;
-    n.sz = (form & 1) ? 4 : 1;
+    n.sz = (form & 1) ? full : 1;
     n.reg = (u8)which;  // overwritten by modrm for the first four forms; kept for the last two
     if (form < 4) {
       modrm();
@@ -569,7 +656,7 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
       n.kind = form < 2 ? kAluRmR : kAluRRm;
     } else {
       n.kind = kAluAImm;
-      const u32 v = n.sz == 4 ? rd32() : p[i++];
+      const u32 v = n.sz != 1 ? rdimm() : p[i++];
       n.disp = v;
       n.imm = which;
     }
@@ -577,6 +664,7 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     n.defs = true;
   } else if (op >= 0x40 && op <= 0x4F) {
     n.kind = kIncDecReg;  // changes five flags and reads none: neither uses nor defs
+    n.sz = full;
   } else if (op >= 0x50 && op <= 0x57) {
     n.kind = kPushReg;
   } else if (op >= 0x58 && op <= 0x5F) {
@@ -599,19 +687,22 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     n.uses = true;
   } else if (op == 0x80 || op == 0x81 || op == 0x83) {
     n.kind = kGroup1;
-    n.sz = op == 0x80 ? 1 : 4;
+    n.sz = op == 0x80 ? 1 : full;
     modrm();
-    n.imm = op == 0x81 ? rd32() : op == 0x80 ? p[i++] : (u32)(s32)(s8)p[i++];
+    n.imm = op == 0x81 ? rdimm() : op == 0x80 ? p[i++] : (u32)(s32)(s8)p[i++];
     n.uses = n.reg == 2 || n.reg == 3;
     n.defs = true;
   } else if (op == 0x84 || op == 0x85) {
     n.kind = kTestRmR;
-    n.sz = op == 0x84 ? 1 : 4;
+    n.sz = op == 0x84 ? 1 : full;
     modrm();
     n.defs = true;
+  } else if (op == 0x87) {  // xchg: with memory, a locked swap
+    n.kind = kXchg;
+    modrm();
   } else if (op >= 0x88 && op <= 0x8B) {
     n.kind = op < 0x8A ? kMovRmR : kMovRRm;
-    n.sz = (op & 1) ? 4 : 1;
+    n.sz = (op & 1) ? full : 1;
     modrm();
   } else if (op == 0x8D) {
     n.kind = kLea;
@@ -619,6 +710,10 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     if (n.mod == 3) return false;
   } else if (op == 0x90) {
     n.kind = kNop;
+  } else if (op == 0x98) {
+    n.kind = kCwde;
+  } else if (op == 0xFC) {
+    n.kind = kCld;
   } else if (op == 0x99) {
     n.kind = kCdq;
   } else if (op == 0xA1 || op == 0xA3) {
@@ -626,18 +721,20 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     n.disp = rd32();
   } else if (op == 0xA8 || op == 0xA9) {
     n.kind = kTestAImm;
-    n.sz = op == 0xA8 ? 1 : 4;
-    n.imm = n.sz == 4 ? rd32() : p[i++];
+    n.sz = op == 0xA8 ? 1 : full;
+    n.imm = n.sz != 1 ? rdimm() : p[i++];
     n.defs = true;
   } else if (op >= 0xB0 && op <= 0xBF) {
     n.kind = kMovRImm;
-    n.sz = op >= 0xB8 ? 4 : 1;
-    n.imm = n.sz == 4 ? rd32() : p[i++];
-  } else if (op == 0xC1 || op == 0xD1 || op == 0xD3) {
+    n.sz = op >= 0xB8 ? full : 1;
+    n.imm = n.sz != 1 ? rdimm() : p[i++];
+  } else if (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) {
     n.kind = kShift;
+    n.sz = (op & 1) ? full : 1;
     modrm();
-    n.imm = op == 0xC1 ? p[i++] & 31u : 1;
-    const bool by_cl = op == 0xD3, plain = n.reg >= 4;
+    if (n.reg == 6) return false;  // not an instruction
+    n.imm = op <= 0xC1 ? p[i++] & 31u : 1;
+    const bool by_cl = op >= 0xD2, plain = n.reg >= 4;
     // A count of zero changes nothing; rotates leave most flags alone; and
     // nobody knows what a count in cl will be.
     n.defs = plain && !by_cl && n.imm != 0;
@@ -651,17 +748,19 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     n.ends = true;
   } else if (op == 0xC6 || op == 0xC7) {
     n.kind = kMovRmImm;
-    n.sz = op == 0xC7 ? 4 : 1;
+    n.sz = op == 0xC7 ? full : 1;
     modrm();
     if (n.reg != 0) return false;
-    n.imm = n.sz == 4 ? rd32() : p[i++];
+    n.imm = n.sz != 1 ? rdimm() : p[i++];
   } else if (op == 0xC9) {
     n.kind = kLeave;
   } else if (op == 0xE8 || op == 0xE9 || op == 0xEB) {
     n.kind = op == 0xE8 ? kCall : kJmp;
     const s32 rel = op == 0xEB ? (s32)(s8)p[i++] : (s32)rd32();
     n.imm = pc + i + (u32)rel;
-    n.ends = true;
+    // A call to the very next instruction is how position-independent
+    // code finds itself (call; pop ebx): a push, and the block goes on.
+    n.ends = !(op == 0xE8 && n.imm == pc + i);
   } else if (op >= 0xD8 && op <= 0xDF) {
     if (!g_maths) return false;
     n.kind = kX87;
@@ -679,11 +778,15 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     } else if (n.sz == 4 && n.reg == 2) {  // not
     } else if (n.sz == 4 && n.reg == 3) {  // neg
       n.defs = true;
+    } else if (n.sz == 4) {
+      // mul, imul (carry and overflow only, as with the other multiplies:
+      // neither uses nor defs), div, idiv (flags left as they were)
     } else {
       return false;
     }
   } else if (op == 0xFF) {
     n.kind = kGroup5;
+    n.sz = full;
     modrm();
     if (n.reg == 0 || n.reg == 1) {
       // inc and dec: as above, neither uses nor defs
@@ -713,6 +816,8 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     } else if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
       n.kind = kMovX;
       modrm();
+    } else if (op2 >= 0xC8 && op2 <= 0xCF) {
+      n.kind = kBswap;  // neither reads nor sets a flag
     } else if (op2 == 0xBC || op2 == 0xBD) {
       n.kind = kBitScan;
       modrm();
@@ -722,6 +827,18 @@ bool decode(const u8* mem, u32 pc, Ins& n) {
     }
   } else {
     return false;
+  }
+  if (o16) {  // translated with 16-bit operands: the plain moves, arithmetic and shifts
+    switch (n.kind) {
+      case kAluRmR: case kAluRRm: case kAluAImm: case kGroup1: case kTestRmR: case kTestAImm:
+      case kMovRmR: case kMovRRm: case kMovRImm: case kMovRmImm: case kShift: case kIncDecReg:
+        break;
+      case kGroup5:  // inc and dec
+        if (n.reg > 1) return false;
+        break;
+      default:
+        return false;
+    }
   }
   n.len = i;
   return true;
@@ -737,11 +854,11 @@ class Translator : Emitter {
     const u32 first = pc_;
     block.pc = first;
     block.code = here();
-    e(ldrx_at(S0, ST, XOFF(jit_budget)));
-    u32* const count = p;
-    e(0);
-    e(strx_at(S0, ST, XOFF(jit_budget)));
-    cold_.push_back({kColdBudget, forward(bcond(MI, 0), 19), first, 0});
+    u32* const count = g_budget_all ? p : nullptr;
+    if (count) {
+      e(0);
+      cold_.push_back({kColdBudget, forward(bcond(MI, 0), 19), first, 0});
+    }
 
     // Code the guest could overwrite (Leopard's Intel graphics libraries
     // write drawing routines at run time, and reuse the memory for others):
@@ -767,18 +884,25 @@ class Translator : Emitter {
 
     bool ended = false;
     u32 n = 0;
-    const u32 limit = checked ? 1 : kMaxBlock;
-    while (!ended && n < limit) {
+    // A block may go a little past its length while ARM's flags still hold
+    // a compare's answer, so the compare and its branch are never split:
+    // the branch starting the next block would need the flags worked out.
+    const u32 limit = checked ? 1 : kMaxBlock, slack = checked ? 0 : 8;
+    while (!ended && (n < limit || (native_ != kNoCls && n < limit + slack))) {
       block.at.push_back({here(), pc_});
       Ins ins;
       n++;
-      room_ = limit - n;
+      n_ = n;
+      room_ = limit + slack - n;
       keep_ = false;
+      ins_start_ = p;
+      cold_mark_ = cold_.size();
       if (!decode(mem_, pc_, ins) || !one(ins)) {
         fallback();
         ended = true;
         break;
       }
+      after_slots();
       // ARM's flags go on meaning the guest's only through instructions
       // whose translation leaves them alone.
       if (!keep_ && !transparent(ins.kind)) native_ = kNoCls;
@@ -787,7 +911,7 @@ class Translator : Emitter {
       ended = ins.ends;
     }
     if (!ended) site(pc_);
-    *count = subsx_i(S0, S0, n);
+    if (count) *count = subsx_i12(BUD, BUD, n);
     block.bytes = (checked ? 16 : 0) + (pc_ > first ? pc_ - first : 1) + 16;
 
     for (const Cold& c : cold_) {
@@ -795,6 +919,19 @@ class Translator : Emitter {
       switch (c.kind) {
         case kColdBudget:
           imm(S0, c.a);
+          jump(g.t_budget);
+          break;
+        case kColdCondSite:  // the b.cond comes here, to the b that point_site changes
+          bind(c.fix);
+          g.sites[c.b].patch = here();
+          e(b(4));
+          g.sites[c.b].stub = here();
+          imm(S0, c.a);
+          imm(S1, c.b);
+          jump(g.t_link);
+          break;
+        case kColdBudgetT0:
+          e(movw(S0, T0));
           jump(g.t_budget);
           break;
         case kColdStale:
@@ -814,6 +951,9 @@ class Translator : Emitter {
           e(movw(S0, T0));
           jump(g.t_lookup);
           break;
+        case kColdLookup:  // a return the ring didn't know, or an indirect call's target
+          lookup(true);
+          break;
         case kColdPoison:  // COCAINE_JIT_POISON: flags read that were thought unread
           e(movx(0, ST));
           imm(1, c.a);
@@ -822,6 +962,7 @@ class Translator : Emitter {
           break;
         case kColdFlush:  // flags were waiting, and are wanted
           e(movx(0, ST));
+          if (g_counting) imm(1, c.a);
           call(g.t_flush);
           e(b((s64)((u8*)c.back - (u8*)p)));
           break;
@@ -842,7 +983,7 @@ class Translator : Emitter {
     u32* at;
     int bits;
   };
-  enum { kColdBudget, kColdStale, kColdSite, kColdStop, kColdMiss, kColdStep, kColdFlush, kColdPoison };
+  enum { kColdBudget, kColdStale, kColdSite, kColdStop, kColdMiss, kColdStep, kColdFlush, kColdPoison, kColdLookup, kColdBudgetT0, kColdCondSite };
   struct Cold {
     int kind;
     Fix fix;
@@ -896,7 +1037,7 @@ class Translator : Emitter {
   // flags alone. The guest's own flags are another matter: if nothing can
   // read them they are skipped, and otherwise a note is left for
   // flush_flags (above).
-  enum { kNoCls, kSubCls, kAddCls, kLogicCls, kStepCls, kFloatCls };
+  enum { kNoCls, kSubCls, kAddCls, kLogicCls, kStepCls, kFloatCls, kZSCls, kZCls };
   int native_ = kNoCls;
   bool keep_ = false;          // the instruction being translated leaves native_ true
   bool checked_ = false;       // translating code the guest can write
@@ -912,6 +1053,8 @@ class Translator : Emitter {
   static int native_cond(int cls, u32 cc) {
     const bool sub = cls == kSubCls, add = cls == kAddCls, logic = cls == kLogicCls, fp = cls == kFloatCls;
     if (cls == kNoCls) return -1;
+    if (cls == kZSCls) return cc == 4 ? EQ : cc == 5 ? NE : cc == 8 ? MI : cc == 9 ? PL : -1;  // a test of a shift's result
+    if (cls == kZCls) return cc == 4 ? EQ : cc == 5 ? NE : -1;  // the zero flag alone (bsf, bsr)
     switch (cc) {
       case 0: return fp ? -1 : VS;
       case 1: return fp ? -1 : VC;
@@ -936,6 +1079,7 @@ class Translator : Emitter {
     switch (kind) {
       case kPushReg: case kPopReg: case kPushImm: case kMovRmR: case kMovRRm: case kLea: case kMovRImm:
       case kMovRmImm: case kMovAMem: case kMovMemA: case kLeave: case kNop: case kCdq: case kMovX:
+      case kBswap: case kXchg: case kCwde: case kCld:
         return true;
       default:
         return false;
@@ -965,12 +1109,55 @@ class Translator : Emitter {
         at = n.imm;
         continue;
       }
+      // No flag is passed into a call or back out of a return: the calling
+      // convention keeps none, and compiled code never reads them there.
+      // Nor through a jump to a register: a switch's cases and a tail call
+      // start afresh.
+      // (Python's reference counts are inc and dec on memory, which keep the
+      // carry; without this each one before a call had every flag worked
+      // out by a host call.)
+      if (!(g_flags_mode & 4) && ((n.kind == kCall && n.ends) || n.kind == kRet || (n.kind == kGroup5 && (n.reg == 2 || n.reg == 4))))
+        return true;
       if (n.ends) return false;
       at += n.len;
     }
     return false;
   }
   bool flags_dead(const Ins& after) { return dead_from(pc_ + after.len); }
+  // Whether the carry alone, as it stands before `at`, is overwritten before
+  // anything reads it. An inc or dec keeps the carry and sets the rest, so
+  // the flags before one need working out only for a carry somebody reads,
+  // which is seldom: `inc esi; dec ecx; jns` reads the sign of the dec.
+  static bool reads_carry(u32 cc) {
+    cc &= 15;
+    return cc == 2 || cc == 3 || cc == 6 || cc == 7;
+  }
+  bool carry_dead_from(u32 at, int depth = 0) {
+    if (checked_ || !(g_flags_mode & 1) || (g_flags_mode & 4)) return false;
+    for (int k = 0; k < 16; k++) {
+      Ins n;
+      if (!decode(mem_, at, n)) return false;
+      if (reads_cc(n.kind)) {
+        if (reads_carry(n.op)) return false;
+        // A branch that doesn't read it: the carry must be dead both ways.
+        if (n.kind == kJcc && (depth >= 2 || !readable(n.imm) || !carry_dead_from(n.imm, depth + 1)))
+          return false;
+        at += n.len;
+        continue;
+      }
+      if (n.uses) return false;
+      if (n.defs) return true;
+      if (n.kind == kJmp) {
+        if (!readable(n.imm)) return false;
+        at = n.imm;
+        continue;
+      }
+      if ((n.kind == kCall && n.ends) || n.kind == kRet || (n.kind == kGroup5 && (n.reg == 2 || n.reg == 4))) return true;
+      if (n.ends) return false;
+      at += n.len;
+    }
+    return false;
+  }
 
   // Whether, close behind a flag-setting instruction of kind `cls` at pc_,
   // something reads a condition that ARM's flags can answer, with only
@@ -981,7 +1168,9 @@ class Translator : Emitter {
     // ARM's flags before a compare's branch could read them.
     if (g_verify && after.kind == kSse) return false;
     u32 at = pc_ + after.len;
-    for (u32 k = 0; k < room_ && k < 4; k++) {
+    // (Compilers put up to a handful of moves between a compare and its
+    // branch: Python's has four.)
+    for (u32 k = 0; k < room_ && k < 8; k++) {
       Ins n;
       if (!decode(mem_, at, n)) return false;
       if (reads_cc(n.kind)) return native_cond(cls, n.op & 15) >= 0;
@@ -995,7 +1184,7 @@ class Translator : Emitter {
   bool dead_after_chain(const Ins& after, int cls) {
     u32 at = pc_ + after.len;
     std::vector<u32> counted;
-    for (u32 k = 0; k < room_ && k < 8; k++) {
+    for (u32 k = 0; k < room_ && k < 12; k++) {
       Ins n;
       if (!decode(mem_, at, n)) return false;
       if (reads_cc(n.kind)) {
@@ -1034,7 +1223,13 @@ class Translator : Emitter {
     return f;
   }
   static int cls_of(u32 which) { return which == 0 ? kAddCls : which == 5 || which == 7 ? kSubCls : kLogicCls; }
-  Plan plan_alu(const Ins& n, u32 which) { return which == 2 || which == 3 ? Plan() : plan(n, cls_of(which)); }
+  Plan plan_alu(const Ins& n, u32 which) {
+    if (which != 2 && which != 3) return plan(n, cls_of(which));
+    Plan f;  // adc and sbb: their flags are worked out from a note, never ARM's
+    f.record = !flags_dead(n);
+    carry_in();
+    return f;
+  }
 
   // COCAINE_JIT_POISON: this instruction's flags are being skipped.
   void poison() {
@@ -1074,34 +1269,179 @@ class Translator : Emitter {
   void ensure() {
     if (known_clear_) return;
     e(ldrw_at(S0, ST, XOFF(lazy_kind)));
-    cold_.push_back({kColdFlush, forward(cbnzw(S0, 0), 19), 0, 0});
+    cold_.push_back({kColdFlush, forward(cbnzw(S0, 0), 19), pc_, 0});
     cold_.back().back = p;
     known_clear_ = true;
     native_ = kNoCls;
   }
 
+  // Whether the guest's condition `cc` holds, as 0 or 1 in `out`. From
+  // eflags; or, when a note is waiting from a 32-bit compare, subtract or
+  // and (test) — nearly every note a branch at the start of a block finds —
+  // from the note itself, by doing the same on ARM's flags: the usual way,
+  // working every flag out by a host call, cost about a tenth of Python's
+  // time. Anything else still goes the usual way. Uses S0, S1 and `out`;
+  // ARM's flags are lost.
+  void cond_bit(u32 cc, int out) {
+    const int sub_c = native_cond(kSubCls, cc), and_c = native_cond(kLogicCls, cc);
+    std::vector<Fix> done;
+    if (!known_clear_) {
+      e(ldrw_at(S0, ST, XOFF(lazy_kind)));
+      if (g_poison || sub_c < 0 || and_c < 0) {
+        cold_.push_back({kColdFlush, forward(cbnzw(S0, 0), 19), pc_, 0});
+        cold_.back().back = p;
+        known_clear_ = true;
+      } else {
+        const Fix none = forward(cbzw(S0, 0), 19);
+        imm(S1, 8 | 32u << 8);  // cmp
+        e(cmpw(S0, S1));
+        const Fix cmp = forward(bcond(EQ, 0), 19);
+        imm(S1, 6 | 32u << 8);  // sub
+        e(cmpw(S0, S1));
+        const Fix sub = forward(bcond(EQ, 0), 19);
+        imm(S1, 5 | 32u << 8);  // and, test
+        e(cmpw(S0, S1));
+        const Fix test = forward(bcond(EQ, 0), 19);
+        const size_t flush = cold_.size();
+        cold_.push_back({kColdFlush, forward(b(0), 26), pc_, 0});
+        bind(cmp);
+        bind(sub);
+        e(ldrw_at(out, ST, XOFF(lazy_a)));
+        e(ldrw_at(S1, ST, XOFF(lazy_b)));
+        e(cmpw(out, S1));
+        e(csetw(out, (Cond)sub_c));
+        done.push_back(forward(b(0), 26));
+        bind(test);
+        e(ldrw_at(out, ST, XOFF(lazy_a)));
+        e(ldrw_at(S1, ST, XOFF(lazy_b)));
+        e(tstw(out, S1));
+        e(csetw(out, (Cond)and_c));
+        done.push_back(forward(b(0), 26));
+        bind(none);
+        cold_[flush].back = p;
+      }
+    }
+    e(ldrw_at(S0, ST, XOFF(eflags)));
+    e(movzw(out, 0));
+    const Fix skip = unless(cc);
+    e(movzw(out, 1));
+    bind(skip);
+    for (const Fix& f : done) bind(f);
+    native_ = kNoCls;
+  }
+
+  // x86's carry flag, 0 or 1, into `out`, for the instructions that take
+  // it in or keep it (adc, sbb, inc, dec). Straight from a note when it is
+  // a compare, subtract or add of any size, a logic operation
+  // (no carry), or an inc or dec (which left the carry in eflags);
+  // anything else works the flags out. Before an instruction's operands
+  // are loaded, as it may call out. Uses S0, S1 and `out`; ARM's flags are
+  // lost.
+  void carry_bit(int out) {
+    std::vector<Fix> done;
+    if (!known_clear_) {
+      e(ldrw_at(S0, ST, XOFF(lazy_kind)));
+      if (g_poison) {
+        cold_.push_back({kColdFlush, forward(cbnzw(S0, 0), 19), pc_, 0});
+        cold_.back().back = p;
+        known_clear_ = true;
+      } else {
+        const Fix none = forward(cbzw(S0, 0), 19);
+        e(ubfxw(S1, S0, 0, 8));
+        e(cmpw_i(S1, kLazyShift));
+        const size_t flush2 = cold_.size();
+        cold_.push_back({kColdFlush, forward(bcond(HS, 0), 19), pc_, 0});
+        e(cmpw_i(S1, kLazyInc));
+        const Fix kept = forward(bcond(HS, 0), 19);
+        std::vector<Fix> sub, logic;
+        for (const u32 code : {6u, 8u}) {
+          e(cmpw_i(S1, code));
+          sub.push_back(forward(bcond(EQ, 0), 19));
+        }
+        for (const u32 code : {2u, 5u, 7u}) {
+          e(cmpw_i(S1, code));
+          logic.push_back(forward(bcond(EQ, 0), 19));
+        }
+        e(cmpw_i(S1, 1));
+        const Fix add = forward(bcond(EQ, 0), 19);
+        const size_t flush = cold_.size();
+        cold_.push_back({kColdFlush, forward(b(0), 26), pc_, 0});
+        for (const Fix& f : sub) bind(f);
+        e(ldrw_at(out, ST, XOFF(lazy_a)));  // the operands as they were, zero-extended
+        e(ldrw_at(S1, ST, XOFF(lazy_b)));
+        e(cmpw(out, S1));
+        e(csetw(out, LO));
+        done.push_back(forward(b(0), 26));
+        bind(add);  // the carry out of the operand's size: in a 64-bit sum, at bit `bits`
+        e(ldrw_at(out, ST, XOFF(lazy_a)));
+        e(ldrw_at(S1, ST, XOFF(lazy_b)));
+        e(addx_uxtw(out, out, S1));
+        e(lsrw_i(S1, S0, 8));
+        e(lsrvx(out, out, S1));
+        e(andw_i(out, out, mask32(1)));
+        done.push_back(forward(b(0), 26));
+        for (const Fix& f : logic) bind(f);
+        e(movzw(out, 0));
+        done.push_back(forward(b(0), 26));
+        bind(none);
+        bind(kept);
+        cold_[flush].back = p;
+        cold_[flush2].back = p;
+      }
+    }
+    e(ldrw_at(out, ST, XOFF(eflags)));
+    e(ubfxw(out, out, 0, 1));
+    for (const Fix& f : done) bind(f);
+    native_ = kNoCls;
+  }
+  // Before an instruction that takes the carry in.
+  void carry_in() {
+    unfused();
+    check_poison();
+    carry_bit(CY);
+  }
+  // Puts CY into eflags' carry, for a note whose working-out keeps or takes
+  // it in from there. The other arithmetic flags there may be stale: the
+  // note replaces them all.
+  void carry_out() {
+    e(ldrw_at(S0, ST, XOFF(eflags)));
+    e(bfiw(S0, CY, 0, 1));
+    e(strw_at(S0, ST, XOFF(eflags)));
+  }
+
   // ---- operands ----
   // The address a memory operand names, into T0.
-  void ea(const Ins& n, bool segment = true) {
+  void ea(const Ins& n, bool segment = true, int rd = T0) {
     if (n.has_base && n.index != 4) {
-      e(addw(T0, G(n.base), G(n.index), n.scale));
-      add_imm(T0, T0, n.disp);
+      e(addw(rd, G(n.base), G(n.index), n.scale));
+      add_imm(rd, rd, n.disp);
     } else if (n.has_base) {
-      add_imm(T0, G(n.base), n.disp);
+      add_imm(rd, G(n.base), n.disp);
     } else if (n.index != 4) {
-      e(lslw_i(T0, G(n.index), n.scale));
-      add_imm(T0, T0, n.disp);
+      e(lslw_i(rd, G(n.index), n.scale));
+      add_imm(rd, rd, n.disp);
     } else {
-      imm(T0, n.disp);
+      imm(rd, n.disp);
     }
     if (n.gs && segment) {
       e(ldrw_at(S1, ST, XOFF(seg_base) + 4 * (u32)X86State::GS));
-      e(addw(T0, T0, S1));
+      e(addw(rd, rd, S1));
     }
+  }
+  // The register holding a memory operand's address: the base register
+  // itself for a plain [reg], else T0 with the address worked out.
+  int addr(const Ins& n) {
+    if (n.has_base && n.index == 4 && n.disp == 0 && !n.gs) return G(n.base);
+    ea(n);
+    return T0;
   }
   // A register's value, for reading only. Byte registers are al cl dl bl ah ch dh bh.
   int reg_load(int r, int sz, int scratch) {
     if (sz == 4) return G(r);
+    if (sz == 2) {
+      e(ubfxw(scratch, G(r), 0, 16));
+      return scratch;
+    }
     if (r < 4) {
       e(ubfxw(scratch, G(r), 0, 8));
     } else {
@@ -1112,16 +1452,119 @@ class Translator : Emitter {
   void reg_store(int r, int sz, int from) {
     if (sz == 4) {
       if (G(r) != from) e(movw(G(r), from));
+    } else if (sz == 2) {
+      e(bfiw(G(r), from, 0, 16));
     } else if (r < 4) {
       e(bfiw(G(r), from, 0, 8));
     } else {
       e(bfiw(G(r - 4), from, 8, 8));
     }
   }
+  // ---- base registers kept as host addresses ----
+  // An operand [reg+disp] is two instructions: the guest address worked
+  // out, then the access at guest memory plus it. Compiled Intel code is
+  // full of them on one base (ebp's locals, esp's arguments, an object's
+  // fields), so the host address of a base, plus a bias, is kept in a slot
+  // (x9-x11, which nothing else here uses) and each access after the first
+  // is one instruction with an offset. A slot is forgotten when its guest
+  // register may have been written (any instruction made whose destination
+  // field names it) and when anything was called (a helper, or cold code that
+  // calls one and comes back), which may change x9-x11. The address is
+  // worked out in 64 bits where Intel's wraps at 4 GB, so only for a
+  // displacement under 4 KB: compiled code does wrap with larger ones (a
+  // negative index register plus an array's address), but a wrap by less
+  // lands in the first or last 4 KB of the address space, where nothing is
+  // mapped, and faults on both (here in the guard around guest memory).
+  static constexpr int kSlots = 3, kSlotReg = 9;
+  struct Slot {
+    int reg = -1;
+    s32 bias = 0;
+    u32 age = 0;
+  };
+  Slot slots_[kSlots];
+  u32 age_ = 0;
+  u32* ins_start_ = nullptr;  // the translation of the instruction under way
+  size_t cold_mark_ = 0;      // and its first cold entry
+  void forget_slots() {
+    for (Slot& s : slots_) s.reg = -1;
+  }
+  // Whether this instruction's translation so far calls out, or may.
+  bool called_here() const {
+    for (const u32* w = ins_start_; w < p; w++) {
+      if ((*w & 0xFC000000u) == 0x94000000u || (*w & 0xFFFFFC1Fu) == 0xD63F0000u) return true;  // bl, blr
+    }
+    for (size_t k = cold_mark_; k < cold_.size(); k++) {
+      const int kind = cold_[k].kind;
+      if (kind == kColdFlush || kind == kColdPoison || kind == kColdStep) return true;
+    }
+    return false;
+  }
+  void after_slots() {  // after an instruction: forget what it may have changed
+    if (called_here()) {
+      forget_slots();
+      return;
+    }
+    for (const u32* w = ins_start_; w < p; w++) {
+      for (Slot& s : slots_) {
+        if (s.reg >= 0 && (int)(*w & 31) == G(s.reg)) s.reg = -1;
+      }
+    }
+  }
+  static bool slot_fits(s32 off, int sz) {
+    return (off >= 0 && off % sz == 0 && off / sz < 4096) || (off >= -256 && off < 256);
+  }
+  // A load into or store from `rt` through a slot; false if the operand
+  // isn't one for it.
+  bool slot_access(const Ins& n, int sz, int rt, bool store) {
+    if (!g_slots || g_tso || checked_ || n.mod == 3 || !n.has_base || n.index != 4 || n.gs) return false;
+    const s32 disp = (s32)n.disp;
+    if (disp == 0 || disp <= -4096 || disp >= 4096) return false;  // a plain [reg] is one instruction already
+    if (called_here()) {
+      forget_slots();
+      return false;
+    }
+    int at = -1;
+    for (int k = 0; k < kSlots; k++) {
+      if (slots_[k].reg == n.base && slot_fits(disp - slots_[k].bias, sz)) at = k;
+    }
+    if (at < 0) {
+      // No bias if the displacement suits an offset as it is; else one
+      // that leaves 0 to 15 (an unaligned 0xc07, or below -256).
+      const s32 bias = slot_fits(disp, sz) ? 0 : (s32)(disp & ~15);
+      if (bias < -4095 || bias > 4095) return false;
+      at = 0;
+      for (int k = 1; k < kSlots; k++) {
+        if (slots_[k].age < slots_[at].age) at = k;
+      }
+      e(addx_lsl(kSlotReg + at, MEM, G(n.base), 0));  // (guest registers are kept zero-extended)
+      if (bias < 0) e(subx_i(kSlotReg + at, kSlotReg + at, (u32)-bias));
+      if (bias > 0) e(addx_i(kSlotReg + at, kSlotReg + at, (u32)bias));
+      slots_[at].reg = n.base;
+      slots_[at].bias = bias;
+    }
+    slots_[at].age = ++age_;
+    const int h = kSlotReg + at;
+    const s32 off = disp - slots_[at].bias;
+    if (off >= 0 && off % sz == 0 && off / sz < 4096) {
+      if (sz == 4) e(store ? strw_at(rt, h, (u32)off) : ldrw_at(rt, h, (u32)off));
+      else if (sz == 2) e(store ? strh_at(rt, h, (u32)off) : ldrh_at(rt, h, (u32)off));
+      else e(store ? strb_at(rt, h, (u32)off) : ldrb_at(rt, h, (u32)off));
+    } else {
+      e(store ? stur(sz, rt, h, off) : ldur(sz, rt, h, off));
+    }
+    return true;
+  }
+
   int rm_load(const Ins& n, int sz, int scratch) {
     if (n.mod == 3) return reg_load(n.rm, sz, scratch);
-    ea(n);
-    e(sz == 4 ? ldrw_idx(scratch, MEM, T0) : ldrb_idx(scratch, MEM, T0));
+    if (slot_access(n, sz, scratch, false)) return scratch;
+    const int at = addr(n);
+    if (g_tso & 1) {
+      e(addx_uxtw(S1, MEM, at));
+      e(sz == 4 ? ldaprw(scratch, S1) : sz == 2 ? ldaprh(scratch, S1) : ldaprb(scratch, S1));
+      return scratch;
+    }
+    e(sz == 4 ? ldrw_idx(scratch, MEM, at) : sz == 2 ? ldrh_idx(scratch, MEM, at) : ldrb_idx(scratch, MEM, at));
     return scratch;
   }
   void rm_store(const Ins& n, int sz, int from) {  // `from` must not be T0
@@ -1129,14 +1572,27 @@ class Translator : Emitter {
       reg_store(n.rm, sz, from);
       return;
     }
-    ea(n);
-    e(sz == 4 ? strw_idx(from, MEM, T0) : strb_idx(from, MEM, T0));
+    if (slot_access(n, sz, from, true)) return;
+    const int at = addr(n);
+    if (g_tso & 2) {
+      e(addx_uxtw(S1, MEM, at));
+      e(sz == 4 ? stlrw(from, S1) : sz == 2 ? stlrh(from, S1) : stlrb(from, S1));
+      return;
+    }
+    e(sz == 4 ? strw_idx(from, MEM, at) : sz == 2 ? strh_idx(from, MEM, at) : strb_idx(from, MEM, at));
   }
 
-  void push(int value) {  // the store first, so a fault leaves esp alone
-    e(subw_i(S0, G(kEsp), 4));
-    e(strw_idx(value, MEM, S0));
-    e(movw(G(kEsp), S0));
+  // (esp is moved first: a fault is the end of the process, and its report
+  // shows esp 4 lower. A push of esp itself pushes its value before.)
+  void push(int value) {
+    if (value == G(kEsp)) {
+      e(subw_i(S0, G(kEsp), 4));
+      e(strw_idx(value, MEM, S0));
+      e(movw(G(kEsp), S0));
+      return;
+    }
+    e(subw_i(G(kEsp), G(kEsp), 4));
+    e(strw_idx(value, MEM, G(kEsp)));
   }
 
   // ---- the ways out ----
@@ -1145,18 +1601,96 @@ class Translator : Emitter {
     g.sites.push_back({here(), 0, target});
     cold_.push_back({kColdSite, forward(b(0), 26), target, index});
   }
-  void indirect() {  // to the guest address in T0
-    e(ldrx_at(S0, ST, XOFF(jit_table)));
+  // The page distance from here to `to`, if an adrp reaches it.
+  bool pages_to(const void* to, s64& pages) const {
+    pages = (s64)((uintptr_t)to >> 12) - (s64)((uintptr_t)p >> 12);
+    return pages >= -(1 << 20) && pages < (1 << 20);
+  }
+  void indirect() { lookup(false); }
+  // To the guest address in T0, by the table; a miss goes to the cold code,
+  // or (`cold`: this is the cold code) straight out.
+  void lookup(bool cold) {
+    // The table and the code's base by adrp (both start on a page, and the
+    // table is mapped just after the code), rather than loaded from the
+    // X86State: two loads fewer on the way to every return and jump through
+    // a register.
+    s64 pages;
+    if (pages_to(g.table, pages)) e(adrp(S0, pages));
+    else e(ldrx_at(S0, ST, XOFF(jit_table)));
     e(ubfxw(S1, T0, 0, kTableBits));
     e(ldrx_scaled(S1, S0, S1));
-    e(lsrx_i(S0, S1, 32));
-    e(cmpw(S0, T0));
-    cold_.push_back({kColdMiss, forward(bcond(NE, 0), 19), 0, 0});
-    e(ldrx_at(S0, ST, XOFF(jit_base)));
+    e(rrr(0xEB400000, ZR, T0, S1, 32));  // cmp x(T0), x(S1), lsr #32: T0 is zero-extended
+    if (cold) {
+      e(bcond(EQ, 8));
+      jump(g.t_miss);
+    } else {
+      cold_.push_back({kColdMiss, forward(bcond(NE, 0), 19), 0, 0});
+    }
+    if (pages_to(g.base, pages)) e(adrp(S0, pages));
+    else e(ldrx_at(S0, ST, XOFF(jit_base)));
     e(addx_uxtw(S0, S0, S1));
     e(br(S0));
   }
+  // Calls and returns. A guest call pushes its return address and the host
+  // code just after a host `bl` on the ring (X86State::jit_ring), then makes
+  // that `bl` to the callee, and the code after it goes on to the return
+  // address. A `ret` to the address on the top of the ring is then a host
+  // `ret` to that code, which the host's return predictor gets right where
+  // the jump through the table (an indirect branch from one place for all
+  // of a function's callers) often went wrong. Anything else (a longjmp, a
+  // thread switched, code entered part way down its calls) finds a
+  // different address there and goes through the table, as before. An
+  // entry stays right however stale: its host code was made for its guest
+  // address and is never freed; if that address's code is dropped, the jump
+  // from there is unlinked like any other.
+  // The ring's top is the low bits of BUD, moved by adding and subtracting
+  // 16 there: a carry into the countdown above, or a borrow from it, only
+  // nudges where the slice ends (by one instruction in 256 calls more than
+  // returns). Pushed with T1 = the return address (zero-extended, so the
+  // entry's pad stays 0); the bl must come right after.
+  void ring_push() {
+    e(addx_i(BUD, BUD, 16));
+    e(and_ring(S0, BUD));
+    e(addx_lsl(S0, ST, S0, 0));
+    e(adr(S1, 12));  // past itself, the store and the bl
+    e(stp_at(S1, T1, S0, XOFF(jit_ring)));
+  }
+  void call_site(u32 target) {  // a bl, linked like a b
+    const u32 index = (u32)g.sites.size();
+    g.sites.push_back({here(), 0, target, true});
+    cold_.push_back({kColdSite, forward(bl(0), 26), target, index});
+  }
+  void ring_return() {  // to the guest address in T0
+    e(and_ring(S0, BUD));
+    e(subx_i(BUD, BUD, 16));
+    e(addx_lsl(S0, ST, S0, 0));
+    e(ldp_at(30, S1, S0, XOFF(jit_ring)));
+    e(cmpw(S1, T0));
+    cold_.push_back({kColdLookup, forward(bcond(NE, 0), 19), 0, 0});
+    e(ret());
+  }
+
+  // The countdown. Every loop goes back to a lower address somewhere, by a
+  // jump, call, or jump through a register (ret among them), so the block's
+  // instructions so far are counted, and the countdown checked, only on
+  // those ways out, not at the top of every block as at first (two
+  // instructions in every block, a tenth of them). The count of
+  // instructions run comes out lower than it was (forward ways out aren't
+  // counted), but the slices of time it measures stay bounded.
+  u32 n_ = 0;
+  void budget_to(u32 target) {  // the way out to `target` is taken
+    if (g_budget_all || target > pc_) return;
+    e(subsx_i12(BUD, BUD, n_));
+    cold_.push_back({kColdBudget, forward(bcond(MI, 0), 19), target, 0});
+  }
+  void budget_t0() {  // ... to the guest address in T0
+    if (g_budget_all) return;
+    e(subsx_i12(BUD, BUD, n_));
+    cold_.push_back({kColdBudgetT0, forward(bcond(MI, 0), 19), 0, 0});
+  }
+
   void fallback() {  // the instruction at pc_ by the interpreter; the block ends
+    if (!g_budget_all) e(subsx_i12(BUD, BUD, n_));  // (the way out checks it)
     imm(S1, pc_);
     call(g.t_step);
     cold_.push_back({kColdStop, forward(cbnzw(S0, 0), 19), 0, 0});
@@ -1165,23 +1699,24 @@ class Translator : Emitter {
 
   // ---- arithmetic ----
   // One of the eight operations on `a` and either `b` (a register) or a
-  // constant, the result in T1: not for a compare, and for a test only if
-  // `result`. The ones that take the carry in go to the interpreter's
-  // routine, which sets the flags as it goes.
-  void alu(u32 which, int a, int b, u32 constant, int sz, const Plan& f, bool result = true) {
+  // constant, the result in `rd` (T1, or for a 32-bit operation the guest
+  // register it goes to: no move after): not for a compare, and for a test only if
+  // `result`. The two that take the carry in find it in CY (plan_alu put
+  // it there), and their note takes it from eflags.
+  void alu(u32 which, int a, int b, u32 constant, int sz, const Plan& f, bool result = true, int rd = T1) {
     if (which == 2 || which == 3) {
-      e(movw(2, a));
-      if (b >= 0) {
-        e(movw(3, b));
-      } else {
-        imm(3, constant);
+      if (b < 0) {
+        imm(T2, constant);
+        b = T2;
       }
-      e(movx(0, ST));
-      imm(1, which);
-      imm(4, (u32)sz * 8);
-      call(g.t_alu);
-      e(movw(T1, 0));
-      known_clear_ = true;
+      if (f.record) {
+        carry_out();
+        record(which + 1, sz * 8, a, b, 0);
+      } else {
+        poison();
+      }
+      e(which == 2 ? addw(rd, a, b) : subw(rd, a, b));
+      e(which == 2 ? addw(rd, rd, CY) : subw(rd, rd, CY));
       return;
     }
     if (f.record) {
@@ -1194,28 +1729,28 @@ class Translator : Emitter {
       if (!result) return;
       if (b < 0) {
         if (which == 0) {
-          add_imm(T1, a, constant);
+          add_imm(rd, a, constant);
           return;
         }
         if (which == 5) {
-          add_imm(T1, a, 0u - constant);
+          add_imm(rd, a, 0u - constant);
           return;
         }
         if (which == 1 || which == 4 || which == 6) {
           if (constant == 0) {
-            if (which == 4) e(movzw(T1, 0));
-            else e(movw(T1, a));
+            if (which == 4) e(movzw(rd, 0));
+            else e(movw(rd, a));
             return;
           }
           if (constant == 0xFFFFFFFFu) {
-            if (which == 1) e(mvnw(T1, ZR));
-            else if (which == 4) e(movw(T1, a));
-            else e(mvnw(T1, a));
+            if (which == 1) e(mvnw(rd, ZR));
+            else if (which == 4) e(movw(rd, a));
+            else e(mvnw(rd, a));
             return;
           }
           if (const Mask m = mask32(constant); m.ok) {
-            e(which == 1 ? orrw_i(T1, a, m) : which == 4 ? andw_i(T1, a, m)
-                                                       : eorw_i(T1, a, m));
+            e(which == 1 ? orrw_i(rd, a, m) : which == 4 ? andw_i(rd, a, m)
+                                                       : eorw_i(rd, a, m));
             return;
           }
         }
@@ -1223,11 +1758,11 @@ class Translator : Emitter {
         b = T2;
       }
       switch (which) {
-        case 0: e(addw(T1, a, b)); break;
-        case 1: e(orrw(T1, a, b)); break;
-        case 4: e(andw(T1, a, b)); break;
-        case 5: e(subw(T1, a, b)); break;
-        default: e(eorw(T1, a, b)); break;
+        case 0: e(addw(rd, a, b)); break;
+        case 1: e(orrw(rd, a, b)); break;
+        case 4: e(andw(rd, a, b)); break;
+        case 5: e(subw(rd, a, b)); break;
+        default: e(eorw(rd, a, b)); break;
       }
       return;
     }
@@ -1236,37 +1771,43 @@ class Translator : Emitter {
       const bool shifted = constant >= 4096 && (constant & 0xFFF) == 0 && (constant >> 12) < 4096;
       if ((sum || diff) && b < 0 && (constant < 4096 || shifted)) {
         const u32 value = shifted ? constant >> 12 : constant;
-        if (sum) e(addsw_i(T1, a, value, shifted));
-        else e(subsw_i(which == 5 ? T1 : ZR, a, value, shifted));
+        if (sum) e(addsw_i(rd, a, value, shifted));
+        else e(subsw_i(which == 5 ? rd : ZR, a, value, shifted));
+      } else if ((sum || diff) && b < 0 && 0u - constant < 4096) {
+        // A small negative constant (cmp eax, -1): the other operation by
+        // its negative, whose flags are the same, ARM's carry included, for
+        // any but 0 and 0x80000000.
+        if (sum) e(subsw_i(rd, a, 0u - constant));
+        else e(addsw_i(which == 5 ? rd : ZR, a, 0u - constant));
       } else {
         bool direct = false;
         if (b < 0 && which == 4) {
           if (const Mask m = mask32(constant); m.ok) {
             if (result) {
-              e(andw_i(T1, a, m));
-              e(tstw(T1, T1));
+              e(andw_i(rd, a, m));
+              e(tstw(rd, rd));
             } else {
               e(tstw_i(a, m));
             }
             direct = true;
           } else if (constant == 0) {
-            e(andsw(result ? T1 : ZR, a, ZR));
+            e(andsw(result ? rd : ZR, a, ZR));
             direct = true;
           } else if (constant == 0xFFFFFFFFu) {
-            e(andsw(result ? T1 : ZR, a, a));
+            e(andsw(result ? rd : ZR, a, a));
             direct = true;
           }
         } else if (b < 0 && (which == 1 || which == 6)) {
           if (constant == 0) {
-            e(andsw(T1, a, a));
+            e(andsw(rd, a, a));
             direct = true;
           } else if (constant == 0xFFFFFFFFu) {
-            e(which == 1 ? mvnw(T1, ZR) : mvnw(T1, a));
-            e(tstw(T1, T1));
+            e(which == 1 ? mvnw(rd, ZR) : mvnw(rd, a));
+            e(tstw(rd, rd));
             direct = true;
           } else if (const Mask m = mask32(constant); m.ok) {
-            e(which == 1 ? orrw_i(T1, a, m) : eorw_i(T1, a, m));
-            e(tstw(T1, T1));
+            e(which == 1 ? orrw_i(rd, a, m) : eorw_i(rd, a, m));
+            e(tstw(rd, rd));
             direct = true;
           }
         }
@@ -1276,59 +1817,69 @@ class Translator : Emitter {
             b = T2;
           }
           switch (which) {
-            case 0: e(addsw(T1, a, b)); break;
-            case 5: e(subsw(T1, a, b)); break;
+            case 0: e(addsw(rd, a, b)); break;
+            case 5: e(subsw(rd, a, b)); break;
             case 7: e(cmpw(a, b)); break;
-            case 4: e(andsw(T1, a, b)); break;
+            case 4: e(andsw(rd, a, b)); break;
             default:
-              e(which == 1 ? orrw(T1, a, b) : eorw(T1, a, b));
-              e(tstw(T1, T1));
+              e(which == 1 ? orrw(rd, a, b) : eorw(rd, a, b));
+              e(tstw(rd, rd));
               break;
           }
         }
       }
     } else if (sum || diff || which == 4) {
-      // A byte: done at the top of the register, where ARM's flags come out
-      // as an 8-bit operation's would.
-      u32 up = 24;
-      e(lslw_i(S0, a, 24));
+      // A byte or a 16-bit word: done at the top of the register, where
+      // ARM's flags come out as an 8- or 16-bit operation's would.
+      const u32 top = 32 - 8 * (u32)sz;
+      u32 up = top;
+      e(lslw_i(S0, a, top));
       if (b < 0) {
-        imm(T2, constant << 24);
+        imm(T2, constant << top);
         b = T2;
         up = 0;
       }
       e(sum ? addsw(S0, S0, b, up) : diff ? subsw(S0, S0, b, up) : andsw(S0, S0, b, up));
-      if (result) e(lsrw_i(T1, S0, 24));
+      if (result) e(lsrw_i(rd, S0, top));
     } else {
       if (b < 0) {
         imm(T2, constant);
         b = T2;
       }
-      e(which == 1 ? orrw(T1, a, b) : eorw(T1, a, b));
-      e(lslw_i(S0, T1, 24));
+      e(which == 1 ? orrw(rd, a, b) : eorw(rd, a, b));
+      e(lslw_i(S0, rd, 32 - 8 * (u32)sz));
       e(tstw(S0, S0));
     }
     native_ = cls_of(which);
     keep_ = true;
   }
   // inc and dec, the result in T1. They leave the carry flag as it was, so
-  // their note needs the carry worked out before it is left: the caller has
-  // called ensure() for that, before loading anything.
-  void inc_dec(int a, bool dec, const Plan& f) {
+  // when it may be read their note needs it in eflags: `carry` says the
+  // caller has put it in CY (carry_in, before loading anything).
+  // `a` comes zero-extended; a 16-bit one's flags come from the top of the
+  // register, as with the other arithmetic.
+  void inc_dec(int a, bool dec, const Plan& f, bool carry, int sz = 4, int rd = T1) {
     if (f.record) {
+      if (carry) carry_out();
       e(strw_at(a, ST, XOFF(lazy_a)));
-      imm(S1, (kLazyInc + (dec ? 1u : 0u)) | 32u << 8);
+      imm(S1, (kLazyInc + (dec ? 1u : 0u)) | (u32)sz * 8 << 8);
       e(strw_at(S1, ST, XOFF(lazy_kind)));
       known_clear_ = false;
     } else {
       poison();
     }
-    if (f.native) {
-      e(dec ? subsw_i(T1, a, 1) : addsw_i(T1, a, 1));
+    if (f.native && sz == 2) {
+      e(lslw_i(S0, a, 16));
+      e(dec ? subsw_i(S0, S0, 16, true) : addsw_i(S0, S0, 16, true));  // one, at bit 16
+      e(lsrw_i(T1, S0, 16));
+      native_ = kStepCls;
+      keep_ = true;
+    } else if (f.native) {
+      e(dec ? subsw_i(rd, a, 1) : addsw_i(rd, a, 1));
       native_ = kStepCls;
       keep_ = true;
     } else {
-      e(dec ? subw_i(T1, a, 1) : addw_i(T1, a, 1));
+      e(dec ? subw_i(rd, a, 1) : addw_i(rd, a, 1));
     }
   }
   // After a multiply whose full product is in x0: the carry and overflow
@@ -1384,32 +1935,36 @@ class Translator : Emitter {
 bool Translator::one(const Ins& n) {
   const u32 next = pc_ + n.len;
   const int sz = n.sz;
-  const u32 mask = sz == 4 ? 0xFFFFFFFFu : 0xFFu;
+  const u32 mask = sz == 4 ? 0xFFFFFFFFu : sz == 2 ? 0xFFFFu : 0xFFu;
   switch (n.kind) {
     case kAluRmR: {
       const Plan f = plan_alu(n, n.imm);
       const int a = rm_load(n, sz, T1), b = reg_load(n.reg, sz, T2);
-      alu(n.imm, a, b, 0, sz, f);
-      if (n.imm != 7) rm_store(n, sz, T1);
+      const int rd = n.mod == 3 && sz == 4 ? G(n.rm) : T1;
+      alu(n.imm, a, b, 0, sz, f, true, rd);
+      if (n.imm != 7) rm_store(n, sz, rd);
       return true;
     }
     case kAluRRm: {
       const Plan f = plan_alu(n, n.imm);
       const int b = rm_load(n, sz, T2), a = reg_load(n.reg, sz, T1);
-      alu(n.imm, a, b, 0, sz, f);
-      if (n.imm != 7) reg_store(n.reg, sz, T1);
+      const int rd = sz == 4 ? G(n.reg) : T1;
+      alu(n.imm, a, b, 0, sz, f, true, rd);
+      if (n.imm != 7) reg_store(n.reg, sz, rd);
       return true;
     }
     case kAluAImm: {
       const Plan f = plan_alu(n, n.imm);
-      alu(n.imm, reg_load(0, sz, T1), -1, n.disp & mask, sz, f);
-      if (n.imm != 7) reg_store(0, sz, T1);
+      const int rd = sz == 4 ? G(0) : T1;
+      alu(n.imm, reg_load(0, sz, T1), -1, n.disp & mask, sz, f, true, rd);
+      if (n.imm != 7) reg_store(0, sz, rd);
       return true;
     }
     case kGroup1: {
       const Plan f = plan_alu(n, n.reg);
-      alu(n.reg, rm_load(n, sz, T1), -1, n.imm & mask, sz, f);
-      if (n.reg != 7) rm_store(n, sz, T1);
+      const int rd = n.mod == 3 && sz == 4 ? G(n.rm) : T1;
+      alu(n.reg, rm_load(n, sz, T1), -1, n.imm & mask, sz, f, true, rd);
+      if (n.reg != 7) rm_store(n, sz, rd);
       return true;
     }
     case kTestRmR: {
@@ -1434,9 +1989,11 @@ bool Translator::one(const Ins& n) {
     case kIncDecReg: {
       const int r = n.op & 7;
       const Plan f = plan(n, kStepCls);
-      if (f.record) ensure();
-      inc_dec(G(r), n.op >= 0x48, f);
-      e(movw(G(r), T1));
+      const bool carry = f.record && !carry_dead_from(pc_ + n.len);
+      if (carry) carry_in();
+      const int rd = sz == 4 ? G(r) : T1;
+      inc_dec(reg_load(r, sz, T2), n.op >= 0x48, f, carry, sz, rd);
+      reg_store(r, sz, rd);
       return true;
     }
     case kPushReg:
@@ -1452,8 +2009,16 @@ bool Translator::one(const Ins& n) {
       return true;
     case kJcc: {
       const int c = native_cond(native_, n.op & 15);
+      if (c >= 0 && g_cond_sites && (g_budget_all || n.imm > pc_)) {  // straight from ARM's flags, to a site of its own
+        const u32 index = (u32)g.sites.size();
+        g.sites.push_back({0, 0, n.imm, false, here(), (Cond)c});
+        cold_.push_back({kColdCondSite, forward(bcond((Cond)c, 0), 19), n.imm, index});
+        keep_ = true;
+        return true;
+      }
       if (c >= 0) {  // straight from ARM's flags
         const Fix skip = forward(bcond(invert((Cond)c), 0), 19);
+        budget_to(n.imm);
         site(n.imm);
         bind(skip);
         keep_ = true;
@@ -1461,9 +2026,17 @@ bool Translator::one(const Ins& n) {
       }
       unfused();
       check_poison();
-      ensure();
-      e(ldrw_at(S0, ST, XOFF(eflags)));
-      const Fix skip = unless(n.op & 15);
+      if (known_clear_) {
+        e(ldrw_at(S0, ST, XOFF(eflags)));
+        const Fix skip = unless(n.op & 15);
+        budget_to(n.imm);
+        site(n.imm);
+        bind(skip);
+        return true;
+      }
+      cond_bit(n.op & 15, T1);
+      const Fix skip = forward(cbzw(T1, 0), 19);
+      budget_to(n.imm);
       site(n.imm);
       bind(skip);
       return true;
@@ -1472,21 +2045,27 @@ bool Translator::one(const Ins& n) {
       rm_store(n, sz, reg_load(n.reg, sz, T1));
       return true;
     case kMovRRm:
-      reg_store(n.reg, sz, rm_load(n, sz, T1));
+      // A whole register loads straight into the guest's register.
+      reg_store(n.reg, sz, rm_load(n, sz, sz == 4 ? G(n.reg) : T1));
       return true;
     case kLea:
-      ea(n, false);
-      e(movw(G(n.reg), T0));
+      ea(n, false, G(n.reg));
       return true;
     case kMovRImm:
       if (sz == 4) {
         imm(G(n.op & 7), n.imm);
       } else {
         imm(T1, n.imm);
-        reg_store(n.op & 7, 1, T1);
+        reg_store(n.op & 7, sz, T1);
       }
       return true;
     case kMovRmImm:
+      // x86 never lets a store overtake earlier loads and stores, so a plain
+      // store of zero can release a lock (Leopard's _spin_unlock, which
+      // guards malloc): the host would let another core see the lock free
+      // before what was written under it, and the heap was corrupted. With
+      // g_tso every store is a release already.
+      if (!(g_tso & 2) && n.mod != 3 && n.imm == 0 && sz == 4) e(0xD5033BBFu);  // dmb ish
       imm(T1, n.imm);
       rm_store(n, sz, T1);
       return true;
@@ -1497,20 +2076,73 @@ bool Translator::one(const Ins& n) {
       at.has_base = false;
       at.index = 4;
       ea(at);
+      if (g_tso & (n.kind == kMovAMem ? 1 : 2)) {
+        e(addx_uxtw(S1, MEM, T0));
+        e(n.kind == kMovAMem ? ldaprw(G(0), S1) : stlrw(G(0), S1));
+        return true;
+      }
       e(n.kind == kMovAMem ? ldrw_idx(G(0), MEM, T0) : strw_idx(G(0), MEM, T0));
       return true;
     }
     case kShift: {
-      const bool by_cl = n.op == 0xD3;
+      const bool by_cl = n.op == 0xD2 || n.op == 0xD3;
       if (!by_cl && n.imm == 0) return true;
-      if (!by_cl && (n.reg == 4 || n.reg == 5 || n.reg == 7) && flags_dead(n)) {
-        const int a = rm_load(n, 4, T1);
-        e(n.reg == 4 ? lslw_i(T1, a, n.imm) : n.reg == 5 ? lsrw_i(T1, a, n.imm) : asrw_i(T1, a, n.imm));
+      const bool plain = n.reg == 4 || n.reg == 5 || n.reg == 7, rotate = sz == 4 && n.reg <= 1;
+      if ((plain || rotate) && flags_dead(n)) {
+        // The operand comes in zero-extended, which a right shift wants; an
+        // arithmetic one wants it sign-extended. A count past the operand's
+        // width leaves nothing (or the sign) in it, as x86's does. ARM takes
+        // a count in a register modulo 32, as x86 does; a count of 0 changes
+        // nothing, and the flags it would have left alone are dead anyway.
+        int a = rm_load(n, sz, T1);
+        if (n.reg == 7 && sz != 4) {
+          e(sz == 2 ? sxthw(T1, a) : sxtbw(T1, a));
+          a = T1;
+        }
+        const int d = n.mod == 3 && sz == 4 ? G(n.rm) : T1;
+        if (by_cl) {
+          if (n.reg == 0) {  // rol: ror by the count's negative
+            e(negw(S1, G(1)));
+            e(rorvw(d, a, S1));
+          } else {
+            e(n.reg == 1 ? rorvw(d, a, G(1)) : n.reg == 4 ? lslvw(d, a, G(1)) : n.reg == 5 ? lsrvw(d, a, G(1))
+                                                                                           : asrvw(d, a, G(1)));
+          }
+        } else if (rotate) {
+          e(rorw_i(d, a, n.reg == 1 ? n.imm : 32 - n.imm));
+        } else {
+          e(n.reg == 4 ? lslw_i(d, a, n.imm) : n.reg == 5 ? lsrw_i(d, a, n.imm) : asrw_i(d, a, n.imm));
+        }
         poison();
-        rm_store(n, 4, T1);
+        rm_store(n, sz, d);
         return true;
       }
-      e(movw(2, rm_load(n, 4, T1)));
+      if (plain && !by_cl) {
+        // By a constant other than 0, the flags are the result's and the
+        // shift's alone: a note, and for a whole register ARM's zero and
+        // sign flags for a branch close behind.
+        const Plan f = plan(n, sz == 4 ? kZSCls : kNoCls);
+        int a = rm_load(n, sz, T1);
+        if (f.record) {
+          record(kLazyShift + n.reg, sz * 8, a, -1, n.imm);
+        } else {
+          poison();
+        }
+        if (n.reg == 7 && sz != 4) {
+          e(sz == 2 ? sxthw(T1, a) : sxtbw(T1, a));
+          a = T1;
+        }
+        const int d = n.mod == 3 && sz == 4 ? G(n.rm) : T1;
+        e(n.reg == 4 ? lslw_i(d, a, n.imm) : n.reg == 5 ? lsrw_i(d, a, n.imm) : asrw_i(d, a, n.imm));
+        if (f.native) {
+          e(tstw(d, d));
+          native_ = kZSCls;
+          keep_ = true;
+        }
+        rm_store(n, sz, d);
+        return true;
+      }
+      e(movw(2, rm_load(n, sz, T1)));
       if (by_cl) {
         e(movw(3, G(1)));
       } else {
@@ -1518,28 +2150,65 @@ bool Translator::one(const Ins& n) {
       }
       e(movx(0, ST));
       imm(1, n.reg);
-      imm(4, 32);
+      imm(4, (u32)sz * 8);
       call(g.t_shift);
       e(movw(T1, 0));
       known_clear_ = true;
-      rm_store(n, 4, T1);
+      rm_store(n, sz, T1);
       return true;
     }
+    case kBswap:
+      e(revw(G(n.op & 7), G(n.op & 7)));
+      return true;
+    case kXchg:
+      if (n.mod == 3) {
+        if (n.rm != n.reg) {
+          e(movw(T1, G(n.reg)));
+          e(movw(G(n.reg), G(n.rm)));
+          e(movw(G(n.rm), T1));
+        }
+        return true;
+      }
+      // With memory, x86 locks it: one atomic swap, a barrier both ways.
+      ea(n);
+      e(addx_uxtw(S0, MEM, T0));
+      e(swpalw(G(n.reg), T1, S0));
+      e(movw(G(n.reg), T1));
+      return true;
     case kRet:
       e(ldrw_idx(T0, MEM, G(kEsp)));
       add_imm(G(kEsp), G(kEsp), 4 + n.imm);
-      indirect();
+      budget_t0();
+      if (g_returns) ring_return();
+      else indirect();
       return true;
     case kCall:
       imm(T1, next);
       push(T1);
-      site(n.imm);
+      if (n.imm == next) return true;  // see decode
+      budget_to(n.imm);
+      if (g_returns) {
+        ring_push();
+        call_site(n.imm);
+        site(next);
+      } else {
+        site(n.imm);
+      }
+      return true;
+    case kCwde:
+      e(sxthw(G(0), G(0)));
+      return true;
+    case kCld:  // the direction flag, which no note touches
+      e(ldrw_at(S0, ST, XOFF(eflags)));
+      e(andw_i(S0, S0, mask32(~0x400u)));
+      e(strw_at(S0, ST, XOFF(eflags)));
       return true;
     case kHostInline:
       imm(S1, n.imm);
       call(g.t_inline);
       return true;
     case kJmp:
+      budget_to(n.imm);
       site(n.imm);
       return true;
     case kGroup5:
@@ -1547,9 +2216,11 @@ bool Translator::one(const Ins& n) {
         case 0:
         case 1: {
           const Plan f = plan(n, kStepCls);
-          if (f.record) ensure();
-          inc_dec(rm_load(n, 4, T1), n.reg == 1, f);
-          rm_store(n, 4, T1);
+          const bool carry = f.record && !carry_dead_from(pc_ + n.len);
+          if (carry) carry_in();
+          const int rd = n.mod == 3 && sz == 4 ? G(n.rm) : T1;
+          inc_dec(rm_load(n, sz, T1), n.reg == 1, f, carry, sz, rd);
+          rm_store(n, sz, rd);
           return true;
         }
         case 2:  // call through a register or memory: the target is read first
@@ -1557,11 +2228,19 @@ bool Translator::one(const Ins& n) {
           imm(T1, next);
           push(T1);
           e(movw(T0, T2));
-          indirect();
+          budget_t0();
+          if (g_returns) {
+            ring_push();
+            cold_.push_back({kColdLookup, forward(bl(0), 26), 0, 0});
+            site(next);
+          } else {
+            indirect();
+          }
           return true;
         case 4:
           e(movw(T2, rm_load(n, 4, T1)));
           e(movw(T0, T2));
+          budget_t0();
           indirect();
           return true;
         default:
@@ -1594,6 +2273,63 @@ bool Translator::one(const Ins& n) {
         rm_store(n, 4, T1);
         return true;
       }
+      if (n.reg == 4 || n.reg == 5) {  // mul, imul: edx:eax = eax times it
+        const bool sign = n.reg == 5;
+        const bool dead = flags_dead(n);
+        if (!dead) ensure();
+        const int v = rm_load(n, 4, T1);
+        e(sign ? smull(0, G(0), v) : umull(0, G(0), v));
+        if (dead) {
+          poison();
+        } else if (sign) {
+          imul_flags();
+        } else {  // the carry and overflow say whether anything reached edx
+          e(lsrx_i(T2, 0, 32));
+          e(cmpw_i(T2, 0));
+          e(csetw(S1, NE));
+          e(ldrw_at(S0, ST, XOFF(eflags)));
+          imm(T2, 0x801);
+          e(bicw(S0, S0, T2));
+          e(orrw(S0, S0, S1));
+          e(orrw(S0, S0, S1, 11));
+          e(strw_at(S0, ST, XOFF(eflags)));
+        }
+        e(movw(G(0), 0));
+        e(lsrx_i(G(2), 0, 32));
+        return true;
+      }
+      if (n.reg == 6 || n.reg == 7) {  // div, idiv: edx:eax by it, quotient to eax, remainder to edx
+        // Dividing by nought, or a quotient too big for eax, is the
+        // interpreter's to do, fault and all; the flags stay as they were.
+        const bool sign = n.reg == 7;
+        const int v = rm_load(n, 4, T1);
+        e(movw(S1, G(0)));
+        e(lslx_i(T2, G(2), 32));
+        e(orrx(T2, T2, S1));  // the dividend
+        if (sign) {
+          e(sxtw(S0, v));
+          cold_.push_back({kColdStep, forward(cbzw(S0, 0), 19), pc_, 0});
+          const size_t zero = cold_.size() - 1;
+          e(sdivx(S1, T2, S0));
+          e(cmpx_sxtw(S1, S1));  // fits in 32 bits, signed
+          cold_.push_back({kColdStep, forward(bcond(NE, 0), 19), pc_, 0});
+          const size_t big = cold_.size() - 1;
+          e(msubx(T2, S1, S0, T2));
+          e(movw(G(0), S1));
+          e(movw(G(2), T2));
+          cold_[zero].back = cold_[big].back = p;
+        } else {
+          e(cmpw(G(2), v));  // the high half at least the divisor: too big, or nought
+          cold_.push_back({kColdStep, forward(bcond(HS, 0), 19), pc_, 0});
+          e(movw(S0, v));
+          e(udivx(S1, T2, S0));
+          e(msubx(T2, S1, S0, T2));
+          e(movw(G(0), S1));
+          e(movw(G(2), T2));
+          cold_.back().back = p;
+        }
+        return true;
+      }
       {
         const int a = rm_load(n, 4, T1);
         e(mvnw(T1, a));
@@ -1612,19 +2348,20 @@ bool Translator::one(const Ins& n) {
       return true;
     case kMovX: {
       const bool word = n.op & 1, sign = n.op >= 0xBE;
+      // Straight into the guest's register: loads and extracts zero-extend.
+      const int r = G(n.reg);
       if (!word) {
-        const int v = rm_load(n, 1, T1);
-        e(sign ? sxtbw(T1, v) : movw(T1, v));
+        const int v = rm_load(n, 1, r);
+        if (sign) e(sxtbw(r, v));
+        else if (v != r) e(movw(r, v));
       } else {
         if (n.mod == 3) {
-          e(ubfxw(T1, G(n.rm), 0, 16));
-        } else {
-          ea(n);
-          e(ldrh_idx(T1, MEM, T0));
+          e(ubfxw(r, G(n.rm), 0, 16));
+        } else if (!slot_access(n, 2, r, false)) {
+          e(ldrh_idx(r, MEM, addr(n)));
         }
-        if (sign) e(sxthw(T1, T1));
+        if (sign) e(sxthw(r, r));
       }
-      e(movw(G(n.reg), T1));
       return true;
     }
     case kImul2:
@@ -1674,7 +2411,11 @@ bool Translator::one(const Ins& n) {
     case kX87:
       return x87(n);
     case kBitScan: {  // the number of the lowest or highest set bit; with none, the register is left alone
-      const bool dead = flags_dead(n);
+      // Only the zero flag changes: with a jz or cmovz close behind and
+      // the flags dead after it, that reads ARM's, and the note before
+      // (zlib's bsf follows a shift) needn't be worked out.
+      const Plan f = plan(n, kZCls);
+      const bool dead = f.native ? !f.record : flags_dead(n);
       if (!dead) ensure();
       const int v = rm_load(n, 4, T1);
       if (n.op == 0xBC) {
@@ -1684,8 +2425,8 @@ bool Translator::one(const Ins& n) {
         e(clzw(T2, v));
         e(eorw_i(T2, T2, mask32(31)));
       }
-      e(cmpw_i(v, 0));
       if (!dead) {
+        e(cmpw_i(v, 0));
         e(ldrw_at(S0, ST, XOFF(eflags)));
         e(csetw(S1, EQ));
         e(bfiw(S0, S1, 6, 1));
@@ -1693,7 +2434,12 @@ bool Translator::one(const Ins& n) {
       } else {
         poison();
       }
+      e(cmpw_i(v, 0));
       e(cselw(G(n.reg), G(n.reg), T2, EQ));
+      if (f.native) {
+        native_ = kZCls;
+        keep_ = true;
+      }
       return true;
     }
     case kSetcc: {
@@ -1706,12 +2452,7 @@ bool Translator::one(const Ins& n) {
       }
       unfused();
       check_poison();
-      ensure();
-      e(ldrw_at(S0, ST, XOFF(eflags)));
-      e(movzw(T1, 0));
-      const Fix skip = unless(n.op & 15);
-      e(movzw(T1, 1));
-      bind(skip);
+      cond_bit(n.op & 15, T1);
       rm_store(n, 1, T1);
       return true;
     }
@@ -1725,10 +2466,9 @@ bool Translator::one(const Ins& n) {
       }
       unfused();
       check_poison();
-      ensure();
+      cond_bit(n.op & 15, T2);
       const int v = rm_load(n, 4, T1);  // read whether or not it is moved
-      e(ldrw_at(S0, ST, XOFF(eflags)));
-      const Fix skip = unless(n.op & 15);
+      const Fix skip = forward(cbzw(T2, 0), 19);
       e(movw(G(n.reg), v));
       bind(skip);
       return true;
@@ -2209,8 +2949,17 @@ bool Translator::sse(const Ins& n) {
 // ---- keeping blocks ----------------------------------------------------------
 
 void point_site(u32 index, u32 to) {
-  u32* const at = (u32*)(g.base + g.sites[index].patch);
-  *at = b((s64)to - (s64)g.sites[index].patch);
+  const Site& site = g.sites[index];
+  u32* const at = (u32*)(g.base + site.patch);
+  const s64 off = (s64)to - (s64)site.patch;
+  *at = site.call ? bl(off) : b(off);
+  if (site.cond_at) {
+    u32* const c = (u32*)(g.base + site.cond_at);
+    const s64 direct = (s64)to - (s64)site.cond_at;
+    const bool reach = to != site.stub && direct >= -(1 << 20) && direct < (1 << 20);
+    *c = bcond(site.cond, reach ? direct : (s64)site.patch - (s64)site.cond_at);
+    sys_icache_invalidate(c, 4);
+  }
   sys_icache_invalidate(at, 4);
 }
 
@@ -2275,8 +3024,13 @@ bool enabled() {
     if (const char* m = getenv("COCAINE_JIT_MATHS")) g_maths = atoi(m) != 0;
     g_verify = getenv("COCAINE_JIT_VERIFY") != nullptr;
     g_barriers = getenv("COCAINE_JIT_BARRIERS") != nullptr;
+    if (const char* t = getenv("COCAINE_JIT_TSO")) g_tso = atoi(t);
     g_poison = getenv("COCAINE_JIT_POISON") != nullptr;
     if (const char* w = getenv("COCAINE_JIT_WRITABLE")) g_writable_interpreted = atoi(w) == 0;
+    if (const char* r = getenv("COCAINE_JIT_RETURNS")) g_returns = atoi(r) != 0;
+    if (const char* r = getenv("COCAINE_JIT_SLOTS")) g_slots = atoi(r) != 0;
+    if (const char* r = getenv("COCAINE_JIT_BUDGET")) g_budget_all = atoi(r) != 0;
+    if (const char* r = getenv("COCAINE_JIT_CONDSITES")) g_cond_sites = atoi(r) != 0;
     if (const char* f = getenv("COCAINE_JIT_FLAGS")) g_flags_mode = atoi(f) & 15;
     if (const char* k = getenv("COCAINE_JIT_SKIP")) {
       for (const char* q = k; *q;) {
@@ -2346,6 +3100,35 @@ bool x86_jit_fault(const void* context, X86State& s) {
   return found;
 }
 
+bool x86_jit_unaligned(void* context) {
+  auto* uc = (ucontext_t*)context;
+  if (!uc || !uc->uc_mcontext || !g.base) return false;
+  auto& ss = uc->uc_mcontext->__ss;
+  u8* const at = (u8*)__darwin_arm_thread_state64_get_pc(ss);
+  if (at < g.base || at + 4 > g.base + kRegionSize) return false;
+  u32 ins;
+  memcpy(&ins, at, 4);
+  const bool load = (ins & 0x3FFFFC00u) == 0x38BFC000u;   // ldapr, ldaprh, ldaprb
+  const bool store = (ins & 0x3FFFFC00u) == 0x089FFC00u;  // stlr, stlrh, stlrb
+  if (!load && !store) return false;
+  const int bytes = 1 << (ins >> 30), rn = (int)(ins >> 5) & 31, rt = (int)ins & 31;
+  if (rn == 31) return false;
+  u8* const p = (u8*)ss.__x[rn];
+  if (((uintptr_t)p & 15) + (uintptr_t)bytes <= 16) return false;  // not split: a real fault
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (load) {
+    u32 v = 0;
+    memcpy(&v, p, (size_t)bytes);
+    if (rt != 31) ss.__x[rt] = v;
+  } else {
+    const u32 v = rt == 31 ? 0 : (u32)ss.__x[rt];
+    memcpy(p, &v, (size_t)bytes);
+  }
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __darwin_arm_thread_state64_set_pc_fptr(ss, (void*)(at + 4));
+  return true;
+}
+
 void x86_jit_inline_call(u16 id, X86InlineCall fn) {
   if (id < 64) g_inline[id].store(fn, std::memory_order_relaxed);
 }
@@ -2392,7 +3175,13 @@ X86Stop x86_run(X86State& s, u64 max_insns) {
     }
     s.jit_table = g.table;
     s.jit_base = g.base;
+    if (!s.jit_ring_ready) {  // (an entry for guest address 0 at first: a lookup)
+      for (X86State::JitReturn& r : s.jit_ring) r = {(u64)(uintptr_t)(g.base + g.t_miss), 0, 0};
+      s.jit_ring_ready = true;
+    }
+    g_mem = s.mem;
     const u64 reason = ((u64 (*)(X86State*, void*))(g.base + g.t_enter))(&s, code);
+    if (g_counting && reason < 5) g_exits[reason].fetch_add(1, std::memory_order_relaxed);
     flush_flags(&s);
     switch ((Reason)reason) {
       case kLookup:
@@ -2414,11 +3203,53 @@ X86Stop x86_run(X86State& s, u64 max_insns) {
 }
 
 void x86_jit_report() {
+  // COCAINE_JIT_MAP=file, for working on the translator: where each guest
+  // instruction's translation is, to put names to a host profile's addresses
+  // ("base" then lines of host address, guest address, and the bytes there).
+  if (const char* path = getenv("COCAINE_JIT_MAP"); path && g.base) {
+    if (FILE* f = fopen(path, "w")) {
+      std::lock_guard<std::mutex> lk(g.mu);
+      for (const Block& b : g.blocks) {
+        for (size_t i = 0; i < b.at.size(); i++) {
+          const auto [code, guest] = b.at[i];
+          std::fprintf(f, "%llx %08x", (unsigned long long)(uintptr_t)(g.base + code), guest);
+          for (u32 k = 0; k < 8 && g_mem; k++) std::fprintf(f, " %02x", g_mem[guest + k]);
+          // and the host words made for it
+          const u32 to = i + 1 < b.at.size() ? b.at[i + 1].first : b.code_end;
+          std::fprintf(f, " :");
+          for (u32 w = code; w < to && w < code + 4 * 64; w += 4) std::fprintf(f, " %08x", *(const u32*)(g.base + w));
+          std::fprintf(f, "\n");
+        }
+        std::fprintf(f, "%llx end\n", (unsigned long long)(uintptr_t)(g.base + b.code_end));
+      }
+      fclose(f);
+    }
+  }
   if (!g_counting) return;
   std::vector<std::pair<u64, u32>> order;
   {
     std::lock_guard<std::mutex> lk(g_count_mu);
     for (const auto& e : g_stepped) order.push_back({e.second, e.first});
+  }
+  std::fprintf(stderr, "translator: %zu blocks; left translated code %llu times to look a block up, %llu for the "
+               "countdown, %llu to link, %llu stopped (system calls, host calls, the interpreter)\n",
+               g.blocks.size(), (unsigned long long)g_exits[kLookup].load(), (unsigned long long)g_exits[kBudget].load(),
+               (unsigned long long)g_exits[kLink].load(), (unsigned long long)g_exits[kStop].load());
+  std::fprintf(stderr, "translator: the interpreter's shifts called %llu times\n",
+               (unsigned long long)g_shifted.load());
+  std::vector<std::pair<u64, u32>> flushed;
+  {
+    std::lock_guard<std::mutex> lk(g_count_mu);
+    for (const auto& e : g_flushed) flushed.push_back({e.second, e.first});
+  }
+  std::sort(flushed.rbegin(), flushed.rend());
+  for (size_t i = 0; i < flushed.size() && i < 24; i++) {
+    const u32 at = flushed[i].second;
+    std::fprintf(stderr, "translator: %10llu flag workings-out for 0x%08x (note %04x):",
+                 (unsigned long long)flushed[i].first, at, g_flushed_note[at]);
+    for (u32 k = 0; k < 24 && g_flushed_mem; k++)
+      std::fprintf(stderr, k == 12 ? " | %02x" : " %02x", g_flushed_mem[at - 12 + k]);
+    std::fprintf(stderr, "\n");
   }
   std::sort(order.rbegin(), order.rend());
   for (size_t i = 0; i < order.size() && i < 24; i++) {

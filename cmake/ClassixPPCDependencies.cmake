@@ -222,6 +222,22 @@
       message(FATAL_ERROR "Could not patch Classix instruction memory reads")
     endif()
   endif()
+  # Stores (and the interpreter's other blessed accesses) through one call
+  # an allocator can answer quickly; by default exactly Bless's check.
+  if(NOT classix_allocator_text MATCHES "virtual void\\* GetInstructionWritePointer")
+    classix_replace(
+      "virtual bool IsGuestMemoryAccessible(uint32_t address, size_t size) const"
+      [=[virtual void* GetInstructionWritePointer(uint32_t address, size_t size) const
+		{
+			AccessViolationException::Check(*this, address, size);
+			return IntPtrToPointer(address);
+		}
+		virtual bool IsGuestMemoryAccessible(uint32_t address, size_t size) const]=]
+      classix_allocator_text "${classix_allocator_text}")
+    if(NOT classix_allocator_text MATCHES "virtual void\\* GetInstructionWritePointer")
+      message(FATAL_ERROR "Could not patch Classix instruction memory writes")
+    endif()
+  endif()
   if(NOT classix_allocator_text MATCHES "virtual uint32_t LargestClassixHandlePayload")
     classix_replace(
       "virtual uint32_t GetAllocationOffset(uint32_t address) const = 0;"
@@ -267,6 +283,74 @@
       classix_allocator_text "${classix_allocator_text}")
     if(NOT classix_allocator_text MATCHES "GuestNativeDepth")
       message(FATAL_ERROR "Could not patch Classix native call depth")
+    endif()
+  endif()
+  # The interpreter's loads and stores pass a cache the interpreter owns
+  # (one per Interpreter, so no thread_local lookups): an allocator may
+  # remember there which ranges a check passed for. The interpreter trusts
+  # an entry inline while its generations are the ones it read at the start
+  # of the run of straight-line code (RefreshInstructionAccessCache); within
+  # one nothing on that thread frees or remaps memory.
+  if(NOT classix_allocator_text MATCHES "InstructionAccessCache")
+    classix_replace(
+      "#pragma mark -\n\t// we're not using C++ allocators"
+      [=[struct InstructionAccessCache
+	{
+		struct Entry
+		{
+			const void* owner = nullptr;
+			uint64_t generation = 0, memoryGeneration = 0;
+			uint32_t lo = 0;
+			uint64_t hi = 0;
+		};
+		static constexpr unsigned Slots = 4;
+		Entry read[Slots], write[Slots];
+		// Host address of guest 0 while the generations below are current; null
+		// outside a run of straight-line code, where every access asks.
+		uint8_t* base = nullptr;
+		uint64_t generation = 0, memoryGeneration = 0;
+		
+		void* PassedRead(uint32_t address, size_t size) const
+		{
+			const Entry& e = read[(address >> 12) & (Slots - 1)];
+			if (base != nullptr && e.generation == generation &&
+				e.memoryGeneration == memoryGeneration && address >= e.lo &&
+				uint64_t(address) + size <= e.hi)
+				return base + address;
+			return nullptr;
+		}
+		void* PassedWrite(uint32_t address, size_t size) const
+		{
+			// Stores are checked against allocations only, not mappings.
+			const Entry& e = write[(address >> 12) & (Slots - 1)];
+			if (base != nullptr && e.generation == generation && address >= e.lo &&
+				uint64_t(address) + size <= e.hi)
+				return base + address;
+			return nullptr;
+		}
+	};
+
+#pragma mark -
+	// we're not using C++ allocators]=]
+      classix_allocator_text "${classix_allocator_text}")
+    classix_replace(
+      "virtual bool IsGuestMemoryAccessible(uint32_t address, size_t size) const"
+      [=[virtual void* GetInstructionReadPointer(uint32_t address, size_t size, InstructionAccessCache&) const
+		{
+			return GetInstructionReadPointer(address, size);
+		}
+		virtual void* GetInstructionWritePointer(uint32_t address, size_t size, InstructionAccessCache&) const
+		{
+			return GetInstructionWritePointer(address, size);
+		}
+		virtual void RefreshInstructionAccessCache(InstructionAccessCache& cache) const
+		{
+			cache.base = nullptr;
+		}
+		virtual bool IsGuestMemoryAccessible(uint32_t address, size_t size) const]=]
+      classix_allocator_text "${classix_allocator_text}")
+    if(NOT classix_allocator_text MATCHES "InstructionAccessCache&\\) const")
+      message(FATAL_ERROR "Could not patch Classix instruction access caches")
     endif()
   endif()
   file(WRITE "${classix_allocator_header}" "${classix_allocator_text}")

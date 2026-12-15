@@ -119,6 +119,7 @@ constexpr u32 tstw_i(int rn, Mask m) { return logic_i(0x72000000, ZR, rn, m); }
 // -- shifts by a register, multiply, divide, counting, byte order --
 constexpr u32 lslvw(int rd, int rn, int rm) { return rrr(0x1AC02000, rd, rn, rm); }
 constexpr u32 lsrvw(int rd, int rn, int rm) { return rrr(0x1AC02400, rd, rn, rm); }
+constexpr u32 lsrvx(int rd, int rn, int rm) { return rrr(0x9AC02400, rd, rn, rm); }
 constexpr u32 asrvw(int rd, int rn, int rm) { return rrr(0x1AC02800, rd, rn, rm); }
 constexpr u32 rorvw(int rd, int rn, int rm) { return rrr(0x1AC02C00, rd, rn, rm); }
 constexpr u32 lslvx(int rd, int rn, int rm) { return rrr(0x9AC02000, rd, rn, rm); }
@@ -128,6 +129,22 @@ constexpr u32 smull(int rd, int rn, int rm) { return rrr(0x9B207C00, rd, rn, rm)
 constexpr u32 umull(int rd, int rn, int rm) { return rrr(0x9BA07C00, rd, rn, rm); }
 constexpr u32 udivw(int rd, int rn, int rm) { return rrr(0x1AC00800, rd, rn, rm); }
 constexpr u32 sdivw(int rd, int rn, int rm) { return rrr(0x1AC00C00, rd, rn, rm); }
+constexpr u32 udivx(int rd, int rn, int rm) { return rrr(0x9AC00800, rd, rn, rm); }
+constexpr u32 sdivx(int rd, int rn, int rm) { return rrr(0x9AC00C00, rd, rn, rm); }
+// x = a - n * m
+constexpr u32 msubx(int rd, int rn, int rm, int ra) {
+  return 0x9B008000 | (u32)rm << 16 | (u32)ra << 10 | (u32)rn << 5 | (u32)rd;
+}
+// w(rt) = [xn], [xn] = w(rs), atomically, ordered both ways (LSE)
+constexpr u32 swpalw(int rs, int rt, int rn) { return 0xB8E08000 | (u32)rs << 16 | (u32)rn << 5 | (u32)rt; }
+// Load-acquire (RCpc) and store-release, base register only: Intel's
+// ordering for the Intel translator's loads and stores.
+constexpr u32 ldaprw(int rt, int rn) { return 0xB8BFC000 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 ldaprh(int rt, int rn) { return 0x78BFC000 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 ldaprb(int rt, int rn) { return 0x38BFC000 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 stlrw(int rt, int rn) { return 0x889FFC00 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 stlrh(int rt, int rn) { return 0x489FFC00 | (u32)rn << 5 | (u32)rt; }
+constexpr u32 stlrb(int rt, int rn) { return 0x089FFC00 | (u32)rn << 5 | (u32)rt; }
 constexpr u32 clzw(int rd, int rn) { return 0x5AC01000 | (u32)rn << 5 | (u32)rd; }
 constexpr u32 revw(int rd, int rn) { return 0x5AC00800 | (u32)rn << 5 | (u32)rd; }
 constexpr u32 rev16w(int rd, int rn) { return 0x5AC00400 | (u32)rn << 5 | (u32)rd; }
@@ -135,6 +152,7 @@ constexpr u32 revx(int rd, int rn) { return 0xDAC00C00 | (u32)rn << 5 | (u32)rd;
 
 // -- choosing by condition --
 constexpr u32 cselw(int rd, int rn, int rm, Cond c) { return 0x1A800000 | (u32)rm << 16 | c << 12 | (u32)rn << 5 | (u32)rd; }
+constexpr u32 ccmpw(int rn, int rm, u32 nzcv, Cond c) { return 0x7A400000 | (u32)rm << 16 | c << 12 | (u32)rn << 5 | nzcv; }
 constexpr u32 csetw(int rd, Cond c) { return 0x1A9F07E0 | invert(c) << 12 | (u32)rd; }
 
 // -- memory. `at` forms: an offset from a register, which must be a multiple
@@ -360,6 +378,8 @@ constexpr u32 tbnzw(int rt, u32 bit, s64 off) { return 0x37000000 | bit << 19 | 
 constexpr u32 br(int rn) { return 0xD61F0000 | (u32)rn << 5; }
 constexpr u32 blr(int rn) { return 0xD63F0000 | (u32)rn << 5; }
 constexpr u32 ret() { return 0xD65F03C0; }
+constexpr u32 dmb_ish() { return 0xD5033BBF; }    // loads and stores before, before those after
+constexpr u32 dmb_ishst() { return 0xD5033ABF; }  // stores before, before stores after
 constexpr u32 ret_to(int rn) { return 0xD65F0000 | (u32)rn << 5; }  // ret xn: a return, to the return predictor
 constexpr u32 adr(int rd, s64 off) { return 0x10000000 | (u32)(off & 3) << 29 | (u32)((off >> 2) & 0x7FFFF) << 5 | (u32)rd; }
 constexpr u32 addx_lsl(int rd, int rn, int rm, int sh) { return 0x8B000000 | (u32)rm << 16 | (u32)sh << 10 | (u32)rn << 5 | (u32)rd; }

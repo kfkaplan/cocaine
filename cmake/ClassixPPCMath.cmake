@@ -8,7 +8,187 @@
     COMMAND m68kmake "${m68k_generated}" "${musashi_SOURCE_DIR}/m68k_in.c"
     DEPENDS m68kmake "${musashi_SOURCE_DIR}/m68k_in.c"
     VERBATIM)
-  add_library(musashi STATIC ${musashi_SOURCE_DIR}/m68kcpu.c
+  # A copy of the CPU loop, patched (the fetched tree stays as fetched): a
+  # hook before each instruction may end m68k_execute without running it, so
+  # the 68k runtime can hand Musashi a batch of instructions and still stop
+  # exactly where it steps in (A-line traps, low-memory stubs). Calling
+  # m68k_execute once per instruction spent five times as long as the
+  # instructions themselves. While the runtime's own memory serves the batch
+  # (cocaine_m68k_quick), the stop test is made in the loop, and reads and
+  # writes of that memory (instruction fetches included) are made in Musashi's
+  # inline access functions, in a patched copy of m68kcpu.h; both are the same
+  # tests src/kernel/classic68k.cpp makes (batch_stop, read_memory,
+  # write_memory), which still handle everything else.
+  file(READ "${musashi_SOURCE_DIR}/m68kcpu.c" musashi_cpu_text)
+  set(musashi_hook_old "m68ki_instr_hook(REG_PC); /* auto-disable (see m68kcpu.h) */")
+  string(FIND "${musashi_cpu_text}" "${musashi_hook_old}" musashi_hook_at)
+  if(musashi_hook_at EQUAL -1)
+    message(FATAL_ERROR "Could not patch Musashi's execute loop")
+  endif()
+  string(REPLACE "${musashi_hook_old}" [=[m68ki_instr_hook(REG_PC); /* auto-disable (see m68kcpu.h) */
+			if (cocaine_m68k_batch.left)
+			{
+				const uint pc = REG_PC;
+				if (cocaine_m68k_batch.ran)
+				{
+					if (*cocaine_m68k_batch.fault || cocaine_m68k_batch.ran == cocaine_m68k_batch.left ||
+						(pc & 1) || pc < cocaine_m68k_batch.lowest)
+						break;
+					if (cocaine_m68k_quick.memory)
+					{
+						if ((unsigned long long)pc + 2 > cocaine_m68k_quick.size ||
+							(cocaine_m68k_quick.memory[pc] & 0xf0) == 0xa0)
+							break;
+					}
+					else if (cocaine_m68k_before(pc))
+						break;
+				}
+				cocaine_m68k_batch.ran++;
+			}]=]
+    musashi_cpu_text "${musashi_cpu_text}")
+  # cocaine never raises bus errors (m68k_pulse_bus_error), the only reader
+  # of the registers saved before each instruction.
+  set(musashi_save_old "\t\t\tfor (i = 15; i >= 0; i--){\n\t\t\t\tREG_DA_SAVE[i] = REG_DA[i];\n\t\t\t}")
+  string(FIND "${musashi_cpu_text}" "${musashi_save_old}" musashi_save_at)
+  if(musashi_save_at EQUAL -1)
+    message(FATAL_ERROR "Could not patch Musashi's register save")
+  endif()
+  string(REPLACE "${musashi_save_old}"
+    "\t\t\tif (!cocaine_m68k_batch.left)\n\t\t\t\tfor (i = 15; i >= 0; i--){\n\t\t\t\t\tREG_DA_SAVE[i] = REG_DA[i];\n\t\t\t\t}"
+    musashi_cpu_text "${musashi_cpu_text}")
+  string(REPLACE "int m68k_execute(int num_cycles)"
+    "int (*cocaine_m68k_before)(unsigned int pc) = 0;\nstruct cocaine_m68k_quick cocaine_m68k_quick;\nstruct cocaine_m68k_batch cocaine_m68k_batch;\n\nint m68k_execute(int num_cycles)"
+    musashi_cpu_text "${musashi_cpu_text}")
+  file(WRITE "${m68k_generated}/m68kcpu.c.new" "${musashi_cpu_text}")
+  file(COPY_FILE "${m68k_generated}/m68kcpu.c.new" "${m68k_generated}/m68kcpu.c" ONLY_IF_DIFFERENT)
+  file(READ "${musashi_SOURCE_DIR}/m68kcpu.h" musashi_header_text)
+  set(musashi_header_anchor "static inline uint m68ki_read_imm_16(void)\n")
+  string(FIND "${musashi_header_text}" "${musashi_header_anchor}" musashi_header_at)
+  if(musashi_header_at EQUAL -1)
+    message(FATAL_ERROR "Could not patch Musashi's memory access functions")
+  endif()
+  string(REPLACE "${musashi_header_anchor}" [=[/* cocaine: see cmake/ClassixPPCMath.cmake and src/kernel/classic68k.cpp. */
+struct cocaine_m68k_quick
+{
+	unsigned char* memory;  /* null: no batch, or the quick paths do not apply */
+	unsigned int size;
+	int write;
+};
+extern struct cocaine_m68k_quick cocaine_m68k_quick;
+struct cocaine_m68k_batch
+{
+	const unsigned char* fault;
+	unsigned long long left, ran;  /* left is 0 outside a batch */
+	unsigned int lowest;
+};
+extern struct cocaine_m68k_batch cocaine_m68k_batch;
+extern int (*cocaine_m68k_before)(unsigned int pc);
+
+static inline unsigned int cocaine_m68k_quick_address(unsigned int address, unsigned int size)
+{
+	if (!cocaine_m68k_quick.memory[0xcb2]) address &= 0x00ffffff;  /* 24-bit addressing */
+	return (unsigned long long)address + size <= cocaine_m68k_quick.size ? address : 0xffffffffu;
+}
+static inline uint cocaine_m68k_read_8(uint address)
+{
+	if (cocaine_m68k_quick.memory)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 1);
+		if (at != 0xffffffffu) return cocaine_m68k_quick.memory[at];
+	}
+	return m68k_read_memory_8(address);
+}
+static inline uint cocaine_m68k_read_16(uint address)
+{
+	if (cocaine_m68k_quick.memory)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 2);
+		if (at != 0xffffffffu)
+		{
+			const unsigned char* p = cocaine_m68k_quick.memory + at;
+			return (uint)p[0] << 8 | p[1];
+		}
+	}
+	return m68k_read_memory_16(address);
+}
+static inline uint cocaine_m68k_read_32(uint address)
+{
+	if (cocaine_m68k_quick.memory)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 4);
+		if (at != 0xffffffffu)
+		{
+			const unsigned char* p = cocaine_m68k_quick.memory + at;
+			return (uint)p[0] << 24 | (uint)p[1] << 16 | (uint)p[2] << 8 | p[3];
+		}
+	}
+	return m68k_read_memory_32(address);
+}
+static inline void cocaine_m68k_write_8(uint address, uint value)
+{
+	if (cocaine_m68k_quick.write)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 1);
+		if (at != 0xffffffffu)
+		{
+			cocaine_m68k_quick.memory[at] = (unsigned char)value;
+			return;
+		}
+	}
+	m68k_write_memory_8(address, value);
+}
+static inline void cocaine_m68k_write_16(uint address, uint value)
+{
+	if (cocaine_m68k_quick.write)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 2);
+		if (at != 0xffffffffu)
+		{
+			unsigned char* p = cocaine_m68k_quick.memory + at;
+			p[0] = (unsigned char)(value >> 8);
+			p[1] = (unsigned char)value;
+			return;
+		}
+	}
+	m68k_write_memory_16(address, value);
+}
+static inline void cocaine_m68k_write_32(uint address, uint value)
+{
+	if (cocaine_m68k_quick.write)
+	{
+		const unsigned int at = cocaine_m68k_quick_address(address, 4);
+		if (at != 0xffffffffu)
+		{
+			unsigned char* p = cocaine_m68k_quick.memory + at;
+			p[0] = (unsigned char)(value >> 24);
+			p[1] = (unsigned char)(value >> 16);
+			p[2] = (unsigned char)(value >> 8);
+			p[3] = (unsigned char)value;
+			return;
+		}
+	}
+	m68k_write_memory_32(address, value);
+}
+
+static inline uint m68ki_read_imm_16(void)
+]=] musashi_header_text "${musashi_header_text}")
+  foreach(musashi_access IN ITEMS "return m68k_read_memory_8(" "return m68k_read_memory_16("
+      "return m68k_read_memory_32(" "\tm68k_write_memory_8(" "\tm68k_write_memory_16("
+      "\tm68k_write_memory_32(")
+    string(FIND "${musashi_header_text}" "${musashi_access}ADDRESS_68K(address)" musashi_access_at)
+    if(musashi_access_at EQUAL -1)
+      message(FATAL_ERROR "Could not patch Musashi's ${musashi_access}")
+    endif()
+    string(REPLACE "m68k_" "cocaine_m68k_" musashi_access_new "${musashi_access}")
+    string(REPLACE "_memory" "" musashi_access_new "${musashi_access_new}")
+    string(REPLACE "${musashi_access}ADDRESS_68K(address)" "${musashi_access_new}ADDRESS_68K(address)"
+      musashi_header_text "${musashi_header_text}")
+  endforeach()
+  file(WRITE "${m68k_generated}/m68kcpu.h.new" "${musashi_header_text}")
+  file(COPY_FILE "${m68k_generated}/m68kcpu.h.new" "${m68k_generated}/m68kcpu.h" ONLY_IF_DIFFERENT)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${musashi_SOURCE_DIR}/m68kcpu.c"
+    "${musashi_SOURCE_DIR}/m68kcpu.h")
+  add_library(musashi STATIC "${m68k_generated}/m68kcpu.c"
     ${musashi_SOURCE_DIR}/softfloat/softfloat.c "${m68k_generated}/m68kops.c")
   target_include_directories(musashi PUBLIC "${musashi_SOURCE_DIR}" PRIVATE "${m68k_generated}")
   # m68k_execute arms its bus-error trap with setjmp on every call, and the

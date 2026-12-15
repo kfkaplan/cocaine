@@ -52,6 +52,16 @@ struct X86State {
   u64* jit_table = nullptr;
   u8* jit_base = nullptr;
   u32 jit_arg = 0;
+  // The return addresses of the calls translated code made (guest address
+  // and the host code that goes on from it), for a `ret` to become a host
+  // `ret` that the host's return predictor gets right. A ring, indexed from
+  // the low bits of the countdown's register while translated code runs.
+  struct JitReturn {
+    u64 host = 0;
+    u32 guest = 0, pad = 0;
+  } jit_ring[64];
+  u32 jit_ring_top = 0;         // the newest entry's byte offset, while translated code isn't running
+  bool jit_ring_ready = false;  // its entries point at real code
 };
 
 // A host call: `int 0xFE` followed by a 16-bit identifier, which hands control
@@ -97,6 +107,11 @@ u32 x86_shift(X86State* s, u32 kind, u32 a, u32 count, u32 bits);
 // in `context` was in translated code. And the lock to hold across fork.
 void x86_jit_invalidate(u32 addr, u64 size);
 bool x86_jit_fault(const void* context, X86State& s);
+// An ordered load or store of translated code (see g_tso in x86_jit.cpp) that
+// crossed a 16-byte boundary, which ARM's ordered forms can't do and Intel
+// can: does it here with fences either side and steps past it. True if it
+// was one.
+bool x86_jit_unaligned(void* context);
 void x86_jit_fork_lock(bool take);
 // A host call (`int 0xFE` and its id) translated code may make in place,
 // without leaving: `fn` does everything it does. For quick ones that never

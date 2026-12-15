@@ -68,6 +68,10 @@ struct Thread {
 
   // A guest function cocaine called (Process::call_guest) has returned.
   bool returned = false;
+
+  // A work-queue thread's pthread structure and the bottom of its stack, kept
+  // to start it again on the next item (0 for other threads).
+  u32 wq_self = 0, wq_stack = 0;
 };
 
 // What a system call produced, before it is written back in the guest's
@@ -323,11 +327,6 @@ class Process {
   std::vector<u8> display_conversion_;
   std::mutex publish_mu_;
   std::atomic<u64> hook_published_ns_{0};  // when publish_display last ran
-  // The main thread's event loop, for spotting a hang: whether it is waiting
-  // for a message now, and when it last stopped waiting (0: it never has).
-  std::atomic<bool> main_waiting_{false};
-  std::atomic<bool> session_root_{false};  // this process started the session's server
-  std::atomic<u64> main_busy_since_ns_{0};
   bool publish_changed();  // with publish_mu_ held
   u32 map_memory_entry(u32 entry, u64 addr, u64 size, u32 flags, u64 offset, bool copy, u32 prot,
                        u32 max_prot, u32 inherit, u32& at);
@@ -369,6 +368,8 @@ class Process {
   int run_thread(Thread& t);
   Thread* thread_for_port(u32 port);
   SysRet sys_bsdthread_create(Thread& t, u32 func, u32 arg, u32 stack, u32 pthread, u32 flags);
+  SysRet sys_workq_ops(Thread& t, u32 op, u32 item);
+  void start_wq_item(Thread& t, u32 item, bool reuse);
 
   // ---- processes.cpp ----
   SysRet sys_fork(Thread& t);
@@ -405,6 +406,9 @@ class Process {
   std::condition_variable kcv_;
   u32 thread_start_ = 0;   // where the C library wants new threads to begin
   u32 pthread_size_ = 0;   // size of its per-thread structure
+  u32 wq_thread_start_ = 0;  // where work-queue threads begin (start_wqthread)
+  std::deque<u32> wq_items_;  // work items handed to the kernel, not yet taken
+  u32 wq_idle_ = 0;           // work-queue threads parked waiting for an item
   std::atomic<bool> exited_{false};
   int exit_code_ = 0;
   u64 run_started_ = 0;

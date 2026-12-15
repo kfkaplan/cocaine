@@ -71,6 +71,7 @@ struct HookSpec {
   const char* name;
   void (*fn)(GuestCall&);
   bool keep = false;  // keep the guest's own version callable (GuestCall::original)
+  bool or_leave = false;  // with keep: if it can't be kept, leave the function alone
 };
 
 // A library whose functions are taken over: every exported function whose
@@ -107,6 +108,9 @@ const HookLibrary* window_hook_libraries(size_t& n);
 // How the program's toolkit frames one of its windows (IntegratedWindowFrame
 // bits), from the menu bridge, which can ask it.
 void integrated_window_framed(u32 window, u32 frame, u32 title_height, u32 parent);
+// Where a window now is (its top left, guest display pixels), after a move
+// made other than through CGSMoveWindow: AppKit's CGSMoveWindowWithGroup.
+void integrated_window_placed(u32 window, s32 x, s32 y);
 #ifdef COCAINE_CLASSIX_EXPERIMENT
 const HookLibrary* classix_hook_libraries(size_t& n);
 #endif

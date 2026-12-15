@@ -566,7 +566,6 @@ void Process::ensure_session_server() {
   }
   pacing_control_.store(pacing, std::memory_order_release);
   session_name_ = name;
-  session_root_.store(true, std::memory_order_release);  // the program the session is for
   if (g_verbosity > 0) {
     char tmp[PATH_MAX] = "/tmp/";
     confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);

@@ -783,6 +783,18 @@ guarantees; the limitations above remain applicable.
 
 ## Other gaps
 
+- Only programs made for Mac OS X 10.5 and earlier run: the guest's
+  libraries and dyld are Leopard's. Most 32-bit Intel programs from after
+  2009 (StarCraft, Warcraft III's current client, TI Connect, games built
+  with GameMaker) need 10.6 or later and carry load commands Leopard's dyld
+  stops at (`LC_DYLD_INFO_ONLY`, `LC_LOAD_UPWARD_DYLIB`, `LC_MAIN`). cocaine
+  refuses them up front, naming the version from `LC_VERSION_MIN_MACOSX`,
+  on stderr and in an alert (`CFUserNotificationDisplayAlert`; none with
+  `COCAINE_NO_VIEWER`, so headless runs never wait on it).
+- Activity Monitor refuses to start ("incorrect file permissions"): its
+  `pmTool` helper must be setuid root, and the process list it would read
+  doesn't exist here anyway. Disk Utility opens but its DiskManagementTool
+  dies.
 - About one run in a hundred, the Intel Python threads test
   (tests/guest/threads.py) hangs with four threads contending for one
   `threading.Lock`. Leopard's pthread mutex hands itself on through

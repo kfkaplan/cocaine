@@ -43,6 +43,7 @@ enum : u32 {
   kHIDConnection,
   kMountedMedia,
   kOpticalMedia,
+  kEfiNode,        // IODeviceTree:/efi, on Intel
 };
 
 // The input system's shared memory, laid out as Mac OS X 10.5 has it: two
@@ -445,6 +446,12 @@ bool Process::iokit_rpc(u32 name, const KPort& port, u32 msg, u32 size, std::vec
       const std::string path = string_at(32);
       if (path.find("IOPMrootDomain") != std::string::npos) return object(kPowerRoot);
       if (path == "IOService:/") return object(kRegistryRoot);
+      // Every Intel Mac has an EFI node in its device tree, and some of
+      // Apple's own Intel programs check for it to be sure where they run:
+      // without it iCal waits forever on a condition nobody signals.
+      if (arch_ == Arch::I386 && (path == "IODeviceTree:/efi" || path == "IODeviceTree:efi")) {
+        return object(kEfiNode);
+      }
       log_info("a program asked IOKit for the registry entry %s", path.c_str());
       return code(kNotFound);
     }

@@ -22,6 +22,9 @@ enum : u32 {
   kLcLoadDylinker = 0xE,
   kLcLoadWeakDylib = 0x80000018u,
   kLcMain = 0x80000028u,
+  kLcDyldInfoOnly = 0x80000022u,     // 10.6: compressed linking information
+  kLcLoadUpwardDylib = 0x80000023u,  // 10.7
+  kLcVersionMinMacOS = 0x24,
 };
 
 u32 read_be32(const u8* p) { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
@@ -179,6 +182,14 @@ bool parse_thin(MachImage& img, std::string& err) {
       }
       case kLcMain:
         img.has_main = true;
+        if (!img.too_new_command) img.too_new_command = cmd;
+        break;
+      case kLcDyldInfoOnly:
+      case kLcLoadUpwardDylib:
+        if (!img.too_new_command) img.too_new_command = cmd;
+        break;
+      case kLcVersionMinMacOS:
+        if (cmdsize >= 16) img.min_os = s.w(off + 8);
         break;
       case kLcLoadDylinker:
         if (cmdsize >= 12) {

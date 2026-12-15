@@ -433,7 +433,7 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
   if (!libs_here.empty()) {
     if (!read_image(img) || !img.usable) return;
     std::unordered_map<std::string, void (*)(GuestCall&)> mine;
-    std::unordered_set<std::string> keep;
+    std::unordered_set<std::string> keep, or_leave;
     std::vector<std::string> prefixes;
     bool plant = true;
     for (const HookLibrary* lib : libs_here) {
@@ -441,6 +441,7 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
         const std::string name = without_category(lib->specs[k].name);
         mine[name] = lib->specs[k].fn;
         if (lib->specs[k].keep) keep.insert(name);
+        if (lib->specs[k].or_leave) or_leave.insert(name);
       }
       if (*lib->prefix) prefixes.emplace_back(lib->prefix);
       if (lib->whole) {
@@ -480,9 +481,16 @@ void Process::note_code_mapping(u32 at, u32 len, int fd, u64 offset) {
       // The private mode record layout below is known only for this build.
       if (name == "VFBSelectMode" &&
           (!known_ppc_1056 || addr != 0xF5618 || mem_.r32(where) != 0x7C0802A6)) continue;
+      u32 kept = 0;
+      if (keep.count(name)) {
+        kept = keep_original(where);
+        if (!kept && or_leave.count(name)) {
+          log_debug("can't keep the guest's own %s; left alone", name.c_str());
+          continue;
+        }
+      }
       const u32 index = hook_for(name, it != mine.end() ? it->second : nullptr);
       if (keep.count(name)) {
-        const u32 kept = keep_original(where);
         if (!kept) log_warn("can't keep the guest's own %s; calls cocaine doesn't handle will fail", name.c_str());
         std::lock_guard<std::mutex> lk(g_hooks_mu);
         g_hooks[index].original = kept;

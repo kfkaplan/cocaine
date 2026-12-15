@@ -101,6 +101,9 @@ struct Device {
   u32 hog = 0xFFFFFFFFu;  // nobody
   float volume = 1.0f;
   bool worker = false, running = false, stopping = false;
+  // The worker is in the guest's IO procedures and render callbacks: from
+  // its copy of the lists, which a stop or removal doesn't change.
+  bool calling = false;
   // How many buffers the worker keeps queued ahead of the speakers. Few, for
   // games' sake, until the speakers run dry: then more (see worker_main).
   u32 lead = kMinLead;
@@ -466,6 +469,21 @@ u32 info(GuestCall& c, u32 obj, u32 sel, u32 scope, u32 out_size, u32 out_writab
 
 // ---- running the guest's IO procedures ----------------------------------------
 
+thread_local bool t_worker = false;  // this thread is the worker
+
+// As Core Audio does: once a stop, a removal or a disposal returns, the
+// guest's procedure isn't running and won't run again, so the guest may free
+// what it uses. Without this the worker could still be in it, or about to
+// call it from the list it had copied, and iMovie HD freed an object its
+// audio callback was still using (a crash while scrubbing). Called after the
+// change is made under the lock; a procedure stopping itself doesn't wait.
+// The wait is bounded, in case the procedure waits on the stopping thread.
+void finish_turn() {
+  if (t_worker) return;
+  std::unique_lock<std::mutex> lk(g_dev.mu);
+  g_dev.cv.wait_for(lk, std::chrono::seconds(2), [] { return !g_dev.calling; });
+}
+
 void worker_main(GuestCall& c);
 
 // Starts the worker unless one is still going. One that was told to stop
@@ -600,6 +618,7 @@ void worker_main(GuestCall& c) {
   // This thread's lateness is what the speakers hear: it comes before the
   // program's drawing and decoding threads.
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  t_worker = true;
   u64 last_starved = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   for (;;) {
     procs.clear();
@@ -643,6 +662,7 @@ void worker_main(GuestCall& c) {
         if (u.started && (u.render || u.source)) units.push_back(u);
       }
       frames = g_dev.frames;
+      g_dev.calling = true;
     }
     // With nothing to run (an output unit started before it was given its
     // render callback), the device plays silence, which keeps the ring
@@ -688,6 +708,8 @@ void worker_main(GuestCall& c) {
     }
     {
       std::lock_guard<std::mutex> lk(g_dev.mu);
+      g_dev.calling = false;
+      g_dev.cv.notify_all();
       for (u32 f = 0; f < frames; f++) {
         const size_t at = (g_dev.head & (kRingFrames - 1)) * kChannels;
         g_dev.ring[at] = mix[2 * f];
@@ -874,6 +896,7 @@ void remove_proc(GuestCall& c) {
     }
   }
   update_running(c);
+  finish_turn();
   c.ret(kNoErr);
 }
 void start_stop(GuestCall& c, bool start) {
@@ -886,6 +909,7 @@ void start_stop(GuestCall& c, bool start) {
     }
   }
   update_running(c);
+  if (!start) finish_turn();
   c.ret(kNoErr);
 }
 void AudioDeviceStart_(GuestCall& c) { start_stop(c, true); }
@@ -1002,6 +1026,7 @@ void CloseComponent_(GuestCall& c) {
   }
   if (ours) {
     update_running(c);
+    finish_turn();
     return c.ret(0);
   }
   c.ret(c.original() ? c.call(c.original(), {inst}) : (u32)-3000);
@@ -1248,6 +1273,7 @@ void output_start_stop(GuestCall& c, bool start) {
     NOT_OURS(inst);
   }
   update_running(c);
+  if (!start) finish_turn();
   c.ret(0);
 }
 void AudioOutputUnitStart_(GuestCall& c) { output_start_stop(c, true); }
@@ -1315,7 +1341,42 @@ const HookSpec kAudio[] = {
 };
 #undef H
 
+// -[NSSound dealloc]: AppKit's own race, made likely by translation. When a
+// sound runs out, its render callback (on the worker) clears the sound's
+// playing flag and then sends the sound performSelectorOnMainThread:, which
+// retains it. A program that releases the sound once it sees it isn't
+// playing (iMovie HD while scrubbing) can get in between: dealloc, finding
+// it stopped, doesn't stop it, and the callback then retains a sound being
+// freed; the main thread messaged it later and crashed. On a Mac the gap is
+// a microsecond; translated, much more. So dealloc first waits for a turn
+// in progress, and if the callback took the sound meanwhile it is kept
+// (a sound leaked) rather than freed under it.
+void sound_dealloc(GuestCall& c) {
+  const u32 self = c.i(), cmd = c.i();
+  finish_turn();
+  static u32 send = 0, sel = 0;
+  if (!sel) {
+    send = c.symbol("objc_msgSend");
+    const u32 reg = c.symbol("sel_registerName"), name = c.scratch(16);
+    if (send && reg && name) {
+      const char text[] = "retainCount";
+      for (u32 k = 0; k < sizeof text; k++) c.mem.w8(name + k, (u8)text[k]);
+      sel = c.call(reg, {name});
+    }
+  }
+  if (send && sel && self && c.call(send, {self, sel}) > 1) {
+    log_info("Core Audio: a sound its callback had just taken wasn't freed");
+    return c.ret(0);
+  }
+  c.call(c.original(), {self, cmd});
+  c.ret(0);
+}
+const HookSpec kSounds[] = {
+    {"-[NSSound dealloc]", sound_dealloc, true, true},
+};
+
 const HookLibrary kLibraries[] = {
+    {"/AppKit.framework/Versions/C/AppKit", "", kSounds, 1, true},
     {"/CoreAudio.framework/Versions/A/CoreAudio", "", kAudio, sizeof kAudio / sizeof kAudio[0], true},
     {"/AudioUnit.framework/Versions/A/AudioUnit", "", kUnits, sizeof kUnits / sizeof kUnits[0], true},
     {"/CarbonCore.framework/Versions/A/CarbonCore", "", kComponents, sizeof kComponents / sizeof kComponents[0], true},

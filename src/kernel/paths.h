@@ -27,6 +27,16 @@ std::string private_home_path(const std::string& sysroot, const std::string& pat
 const std::string& real_home();
 // For tests only: have the translation take another folder for the home.
 void set_real_home_for_tests(const std::string& dir);
+// The folder holding a session's own copy of the guest's per-boot folders
+// (/var/run and /var/tmp/mds), for the session whose first process is
+// `root_pid`: in this Mac's temporary folder, so sessions running side by
+// side don't share them. Once set (set_session_files), paths in those guest
+// folders lead there.
+std::string session_files_dir(int root_pid);
+void set_session_files(int root_pid);
+// Removes a session's folder; or, with `stale`, those of other sessions
+// that are gone.
+void remove_session_files(int root_pid, bool stale);
 // The bundled desktop picture, found from where the cocaine program is.
 std::string bundled_wallpaper_path(const std::string& self_path);
 

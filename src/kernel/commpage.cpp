@@ -107,6 +107,7 @@ enum HostCallId : u16 {
   kSpinTry,
   kSpinLock,
   kSpinUnlock,
+  kBarrier,
   kNothing,
   kFlushCode,
 };
@@ -166,7 +167,7 @@ bool Process::setup_commpage(std::string& err) {
     routine(0x0C0, kCompareAndSwap64);
     routine(0x100, kEnqueue);
     routine(0x140, kDequeue);
-    routine(0x180, kNothing);  // memory barrier
+    routine(0x180, kBarrier);  // memory barrier (OSMemoryBarrier)
     routine(0x1A0, kAtomicAdd32);
     routine(0x1C0, kAtomicAdd64);
     routine(0x200, kAbsoluteTime);
@@ -591,6 +592,9 @@ void Process::host_call(Thread& t, u32 id) {
       __atomic_store_n((u32*)mem_.host(a.u()), 0, __ATOMIC_SEQ_CST);
       break;
     case kNothing:
+      break;
+    case kBarrier:  // the host's threads see memory in order too, not only the guest's
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
       break;
     case kFlushCode: {  // (address, length): the guest has written code there
       const u32 at = a.u();

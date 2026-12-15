@@ -19,6 +19,7 @@
 #include "kernel/process.h"
 #include "kernel/protect.h"
 #include "session/session.h"
+#include "kernel/paths.h"
 #include "session/art.h"
 
 #include <libproc.h>
@@ -44,6 +45,7 @@
 #include <set>
 #include <vector>
 
+#include "kernel/paths.h"
 #include "kernel/tunnel.h"
 
 extern char** environ;
@@ -1283,7 +1285,7 @@ void Server::serve_socket(size_t index) {
 // explanation a daemon gives for refusing something. They are written to the
 // session's log.
 void Server::open_syslog() {
-  const std::string path = sysroot_ + "/private/var/run/syslog";
+  const std::string path = session_files_dir((int)root_) + "/run/syslog";
   struct sockaddr_un addr = {};
   if (path.size() >= sizeof addr.sun_path) return;
   addr.sun_family = AF_UNIX;
@@ -1391,7 +1393,7 @@ void Server::shut_down() {
     closedir(d);
   }
   rmdir(dir.c_str());
-  if (syslog_ >= 0) unlink((sysroot_ + "/private/var/run/syslog").c_str());
+  remove_session_files((int)root_, false);
 }
 
 int Server::run() {
@@ -1423,6 +1425,8 @@ int Server::run() {
     std::sort(old.begin(), old.end());
     for (size_t k = 0; k + 5 < old.size(); k++) unlink(old[k].second.c_str());
   }
+  set_session_files((int)root_);
+  remove_session_files((int)root_, true);
   const int limit = getdtablesize();
   for (int fd = 0; fd < limit; fd++) close(fd);
   open("/dev/null", O_RDONLY);                                      // 0

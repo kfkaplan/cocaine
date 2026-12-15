@@ -18,9 +18,10 @@ void ppc_jit_invalidate(u32 addr, u64 size);
 bool ppc_jit_fault(const void* context, PPCState& s);
 
 // A host call translated code may make in place, without going back out
-// through ppc_run: `fn` does everything the call does, with the thread's
-// registers in `s`. For quick ones that never stop the thread (the comm
-// page's memcpy and bzero). Ids below 64.
+// through ppc_run: `fn` does everything the call does. Only r0 and r2-r12
+// (the arguments and the registers a call needn't keep) are up to date in
+// `s`, and only those may be changed. For quick ones that never stop the
+// thread (the comm page's memcpy and bzero). Ids below 64.
 using PPCInlineCall = void (*)(PPCState& s);
 void ppc_jit_inline_call(u16 id, PPCInlineCall fn);
 

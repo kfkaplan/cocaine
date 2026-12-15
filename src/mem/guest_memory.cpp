@@ -53,6 +53,7 @@ bool GuestMemory::map(u32 addr, u64 size, u8 prot) {
   // faults; they are opened if the protection is ever raised.
   const bool none = (prot & 7) == 0;
   std::lock_guard<std::mutex> lk(mu_);
+  changed();
   // Shared memory being replaced goes back first, a whole host page at a
   // time, or the new mapping's zeroes would land in the shared file.
   for (u64 h = host_ceil(start); h + host_page_ <= host_floor(end); h += host_page_) {
@@ -86,6 +87,7 @@ u32 GuestMemory::map_shared(u64 size, u8 prot, u32 lo, u64 hi,
   // Only part of what find_free set aside is used: the slide up to a host
   // page, and whatever is left past the end, go back to being free.
   const u64 reserved_end = (u64)found + page_ceil(len + host_page_);
+  changed();
   if (!place(base_ + at, len)) {
     unreserve(found, reserved_end);
     return 0;
@@ -108,6 +110,7 @@ int GuestMemory::map_shared_at(u32 addr, u64 size, u8 prot,
   for (u64 a = at; a < at + len; a += kPageSize) {
     if (pages_[a / kPageSize] & (kMapped | kShared | kReserved)) return 2;
   }
+  changed();
   if (!place(base_ + at, len)) return 2;
   const u64 to = (u64)addr + page_ceil(size);
   for (u64 a = at; a < at + len; a += kPageSize) {
@@ -154,6 +157,7 @@ u64 GuestMemory::host_ceil(u64 guest) const {
 
 // Hands back host pages [from, to), given as offsets into the reservation.
 void GuestMemory::release_host(u64 from, u64 to) {
+  changed();
   // Replacing the range drops its memory and hands back zero pages later.
   mmap(region_ + from, to - from, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
   const u64 g0 = from > skew_ ? from - skew_ : 0;
@@ -171,6 +175,7 @@ void GuestMemory::unmap(u32 addr, u64 size) {
   if (on_change && end > start) on_change((u32)start, end - start);
 
   std::lock_guard<std::mutex> lk(mu_);
+  changed();
   for (u64 a = start; a < end; a += kPageSize) {
     u8& f = pages_[a / kPageSize];
     if (f & kMapped) f = ((f & kShared) ? kShared : kDirty) | (f & kReserved);
@@ -210,6 +215,7 @@ bool GuestMemory::protect(u32 addr, u64 size, u8 prot) {
   if (end > kSpan) return false;
   if (on_change && end > start) on_change((u32)start, end - start);
   std::lock_guard<std::mutex> lk(mu_);
+  changed();
   // The host pages need opening only where a page was mapped with no access
   // (its host page may still be closed), or where shared memory that was
   // read-only becomes writable. Anything else is already readable and

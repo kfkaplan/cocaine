@@ -17,6 +17,7 @@
 #include "macho/macho.h"
 #include "macho/classic.h"
 #include "mem/guest_memory.h"
+#include "kernel/paths.h"
 #include "session/session.h"
 #include "session/ui_scale.h"
 #include "viewer/picker.h"
@@ -109,6 +110,30 @@ std::string bundle_executable(const std::string& dir, std::string* bundle_id = n
     name = dot == std::string::npos ? base : base.substr(0, dot);
   }
   return dir + "/Contents/MacOS/" + name;
+}
+
+// A program made for a later system than Leopard can't run: say so in a
+// dialog, since a run from the launcher or an integrated app has no terminal
+// to read the message in.
+void show_too_new_alert(const std::string& path, const std::string& needs) {
+  // The app's name: its bundle's folder, else the program's file name.
+  std::string name = path;
+  const size_t app = path.rfind(".app/");
+  if (app != std::string::npos) name = path.substr(0, app);
+  const size_t slash = name.rfind('/');
+  if (slash != std::string::npos) name = name.substr(slash + 1);
+
+  const std::string title = "\u201C" + name + "\u201D needs a newer version of Mac OS X";
+  const std::string text = name + " is made for " + needs +
+                           ". cocaine runs programs made for Mac OS X 10.5 Leopard and earlier, "
+                           "so it can't open this one.";
+  CFStringRef cf_title = CFStringCreateWithCString(nullptr, title.c_str(), kCFStringEncodingUTF8);
+  CFStringRef cf_text = CFStringCreateWithCString(nullptr, text.c_str(), kCFStringEncodingUTF8);
+  CFOptionFlags response;
+  CFUserNotificationDisplayAlert(0, kCFUserNotificationStopAlertLevel, nullptr, nullptr, nullptr,
+                                 cf_title, cf_text, CFSTR("OK"), nullptr, nullptr, &response);
+  if (cf_title) CFRelease(cf_title);
+  if (cf_text) CFRelease(cf_text);
 }
 
 void print_info(const MachImage& img) {
@@ -492,6 +517,23 @@ int main(int argc, char** argv) {
     print_info(exe);
     return 0;
   }
+  if (exe.too_new_command) {
+    // Leopard's dyld would stop at the command with a bare "unknown required
+    // load command" and a breakpoint: say what it means instead.
+    std::string needs = "Mac OS X 10.6 or later";
+    const u32 major = exe.min_os >> 16, minor = (exe.min_os >> 8) & 0xFF;
+    if (major == 10 && minor > 5) {
+      needs = "Mac OS X 10." + std::to_string(minor) + " or later";
+    } else if (major > 10) {
+      needs = "macOS " + std::to_string(major) + " or later";
+    }
+    std::fprintf(stderr,
+                 "cocaine: %s is built for %s (it has load command 0x%x, which Leopard's dynamic "
+                 "linker cannot follow); cocaine runs programs made for Mac OS X 10.5 and earlier\n",
+                 exe.path.c_str(), needs.c_str(), exe.too_new_command);
+    if (!std::getenv("COCAINE_NO_VIEWER")) show_too_new_alert(exe.path, needs);
+    return 126;
+  }
   if (!configure_legacy_ui_scale(exe.dylibs, err, bundle_id) || !configure_host_display(err)) {
     std::fprintf(stderr, "cocaine: %s\n", err.c_str());
     return 126;
@@ -540,6 +582,16 @@ int main(int argc, char** argv) {
   if (classic_bridge) guest_env.push_back("PYTHONDONTWRITEBYTECODE=1");
 #endif
 
+  {
+    // The session's own /var/run and /var/tmp/mds (kernel/paths.h): its
+    // first process is the one whose pid names it.
+    int root = 0;
+    if (opt.session.empty() || sscanf(opt.session.c_str(), "cocaine.session.%d.", &root) != 1 ||
+        root <= 0) {
+      root = getpid();
+    }
+    set_session_files(root);
+  }
   Process proc(exe.arch, mem, opt);
   if (!proc.load(exe, guest_argv, guest_env, err)) {
     std::fprintf(stderr, "cocaine: %s\n", err.c_str());

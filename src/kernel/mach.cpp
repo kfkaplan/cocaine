@@ -731,15 +731,7 @@ u32 Process::mach_trap(Thread& t, u32 num, SysArgs& a) {
                 timeout = a.u();
       a.u();  // notify
       const u32 rcv_msg = num == 32 ? a.u() : 0;
-      // A main thread waiting for a message is idle, not hung (see
-      // watch_for_thread_dump).
-      const bool idle = &t == &main_ && (option & MACH_RCV_MSG);
-      if (idle) main_waiting_.store(true, std::memory_order_relaxed);
       r = guest_mach_msg(t, msg, option, send_size, rcv_size, rcv_name, timeout, rcv_msg);
-      if (idle) {
-        main_busy_since_ns_.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
-        main_waiting_.store(false, std::memory_order_release);
-      }
       break;
     }
 
@@ -1452,6 +1444,15 @@ bool Process::kernel_rpc(Thread& t, u32 name, const KPort& port, u32 msg, u32 si
         case 3802:  // vm_deallocate(address, size)
           mem_.unmap(arg(0), arg(1));
           return simple(kSuccess);
+        case 3830: {  // vm_purgable_control(address, control, state) -> state
+          // Purgeable memory (Core Animation's layer stores, made with
+          // VM_FLAGS_PURGABLE) is never purged here, so whatever was asked,
+          // its contents are intact: the old state, or the state got, is
+          // nonvolatile (0). Unanswered, Core Animation logged "failed to
+          // allocate" and drew nothing in the layer.
+          if (!mem_.range_ok(arg(0), 1)) return simple(kInvalidAddress);
+          return simple(kSuccess, {0});
+        }
         case 3804:  // vm_inherit
         case 3810:  // vm_msync
         case 3811:  // vm_behavior_set
@@ -1671,14 +1672,17 @@ bool Process::kernel_rpc(Thread& t, u32 name, const KPort& port, u32 msg, u32 si
             return true;
           };
           if (!bytes) return done(kSuccess, addr);
-          if (bytes > 0xC0000000ull || addr > 0xFFFFFFFFull) return done(kNoSpace, 0);
+          if (bytes > 0xC0000000ull) return done(kNoSpace, 0);
           const u64 len = (bytes + 0xFFF) & ~0xFFFull;
           u32 at;
           if (flags & 1) {
-            at = mem_.find_free(len, addr > 0x1000 ? (u32)addr : 0x1000, 0xC0000000u);
-            if (!at) at = mem_.find_free(len, 0x1000, 0xC0000000u);
+            // Anywhere: Leopard's kernel ignores the address passed in, and
+            // Core Animation (CARenderShmemNew) passes one it never set, often
+            // above 4 GB; refusing that, every layer store "failed to allocate".
+            at = mem_.find_free(len, 0x1000, 0xC0000000u);
             if (!at) return done(kNoSpace, 0);
           } else {
+            if (addr > 0xFFFFFFFFull) return done(kNoSpace, 0);
             at = (u32)addr & ~0xFFFu;
             if (mem_.any_mapped(at, len)) return done(kNoSpace, 0);
           }
@@ -1707,8 +1711,11 @@ bool Process::kernel_rpc(Thread& t, u32 name, const KPort& port, u32 msg, u32 si
         }
         case 4811: {  // mach_vm_map(address, size, mask, flags, object, offset, ...) -> address
           const u32 object = carried_port();
-          const u64 addr = mem_.r64(msg + 48), bytes = mem_.r64(msg + 56), mask = mem_.r64(msg + 64);
+          const u64 asked = mem_.r64(msg + 48), bytes = mem_.r64(msg + 56), mask = mem_.r64(msg + 64);
           const u32 flags = mem_.r32(msg + 72), protection = mem_.r32(msg + 88);
+          // Anywhere: an address past 32 bits is no hint (Leopard's kernel
+          // ignores it; see mach_vm_allocate).
+          const u64 addr = (flags & 1) && asked > 0xFFFFFFFFull ? 0 : asked;
           if (!bytes || bytes > 0xC0000000ull || addr > 0xFFFFFFFFull) return simple(kNoSpace);
           const u64 len = (bytes + 0xFFF) & ~0xFFFull;
           u32 at;
@@ -1779,6 +1786,33 @@ bool Process::kernel_rpc(Thread& t, u32 name, const KPort& port, u32 msg, u32 si
         m.put(kSuccess);
         m.put(n);
         m.put_words(state, n);
+        reply = m.finish();
+        return true;
+      }
+      if (id == 3612) {  // thread_info(flavor, count) -> information
+        // Asked by the audio and QuickTime libraries before they raise a
+        // thread's priority. A thread here is always running, timeshared, at
+        // the default priority (31); times aren't kept.
+        u32 info[10] = {};
+        u32 words;
+        if (arg(0) == 3) {  // THREAD_BASIC_INFO
+          words = 10;
+          info[5] = 1;  // policy: timesharing
+          info[6] = 1;  // run state: running
+        } else if (arg(0) == 10) {  // THREAD_SCHED_TIMESHARE_INFO
+          words = 5;
+          info[0] = 63;  // highest priority
+          info[1] = 31;  // base
+          info[2] = 31;  // current
+        } else {
+          return simple(kInvalidArgument);
+        }
+        if (arg(1) < words) return simple(kInvalidArgument);
+        Message m(be, local, id + 100, false, 40 + 4 * words);
+        m.ndr();
+        m.put(kSuccess);
+        m.put(words);
+        m.put_words(info, words);
         reply = m.finish();
         return true;
       }

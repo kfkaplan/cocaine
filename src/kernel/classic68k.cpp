@@ -11647,7 +11647,71 @@ struct Runtime {
 
 Runtime* active = nullptr;
 
+// Musashi reads and writes through these for every access, instruction
+// fetches included. The runtime's own memory, when nothing reads or writes it
+// on the runtime's behalf and nothing watches writes, is loaded and stored
+// whole; the byte-by-byte paths below keep every other case.
+inline u32 load_be(const u8* p, u32 size) {
+  return size == 1 ? p[0] : size == 2 ? (u32)p[0] << 8 | p[1]
+                                      : (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+}
+inline void store_be(u8* p, u32 value, u32 size) {
+  if (size == 4) {
+    p[0] = (u8)(value >> 24);
+    p[1] = (u8)(value >> 16);
+    p[2] = (u8)(value >> 8);
+    p[3] = (u8)value;
+  } else if (size == 2) {
+    p[0] = (u8)(value >> 8);
+    p[1] = (u8)value;
+  } else {
+    p[0] = (u8)value;
+  }
+}
+// The address as the runtime's own memory sees it, or UINT32_MAX when the
+// quick path does not apply.
+inline u32 own_address(const Runtime& r, u32 address, u32 size) {
+  if (r.external_valid || r.external_read) return UINT32_MAX;
+  const u8* m = r.memory.data();
+  if (!m[0xcb2]) address &= 0x00ffffff;  // 24-bit addressing (MMU32Bit clear)
+  return (u64)address + size <= r.memory.size() ? address : UINT32_MAX;
+}
+
+}  // namespace
+
+// During a batch (see the run loop), whether the quick paths apply is
+// decided once: only traps change it, and a trap ends a batch. Musashi's
+// patched loop and access functions (cmake/ClassixPPCMath.cmake) read these
+// too, and make the same tests as batch_stop, read_memory and write_memory.
+extern "C" {
+struct cocaine_m68k_quick {
+  u8* memory;  // null: no batch, or the quick paths do not apply
+  unsigned int size;
+  int write;
+};
+extern struct cocaine_m68k_quick cocaine_m68k_quick;
+struct cocaine_m68k_batch {
+  const unsigned char* fault;
+  unsigned long long left, ran;  // left is 0 outside a batch
+  unsigned int lowest;
+};
+extern struct cocaine_m68k_batch cocaine_m68k_batch;
+extern int (*cocaine_m68k_before)(unsigned int pc);
+}
+
+namespace {
+auto& g_quick = cocaine_m68k_quick;
+inline u32 quick_address(u32 address, u32 size) {
+  if (!g_quick.memory[0xcb2]) address &= 0x00ffffff;
+  return (u64)address + size <= g_quick.size ? address : UINT32_MAX;
+}
+
 u32 read_memory(u32 address, u32 size) {
+  if (g_quick.memory) {
+    if (const u32 at = quick_address(address, size); at != UINT32_MAX) return load_be(g_quick.memory + at, size);
+  } else if (const u32 at = own_address(*active, address, size); at != UINT32_MAX) {
+    return load_be(active->memory.data() + at, size);
+  }
   if (!active->external_valid && !active->r8(0xcb2)) {
     u32 value = 0;
     for (u32 i = 0; i < size; ++i)
@@ -11666,6 +11730,17 @@ u32 read_memory(u32 address, u32 size) {
 }
 
 void write_memory(u32 address, u32 value, u32 size) {
+  if (g_quick.write) {
+    if (const u32 at = quick_address(address, size); at != UINT32_MAX) {
+      store_be(g_quick.memory + at, value, size);
+      return;
+    }
+  } else if (!active->external_write && !active->external_write_observer && !active->soundbase_capturing) {
+    if (const u32 at = own_address(*active, address, size); at != UINT32_MAX) {
+      store_be(active->memory.data() + at, value, size);
+      return;
+    }
+  }
   if (!active->external_valid && !active->r8(0xcb2)) {
     for (u32 i = 0; i < size; ++i) {
       const u32 target = (address + i) & 0x00ffffff;
@@ -11696,6 +11771,17 @@ void write_memory(u32 address, u32 value, u32 size) {
     }
     active->w8(address + i, (u8)(value >> (8 * (size - i - 1))));
   }
+}
+
+// A batch of instructions for one m68k_execute call (see the run loop).
+// Before each instruction after the first, Musashi's loop stops the batch
+// if the runtime faulted, the batch is done, or the PC is odd or below the
+// handles; then if it is not in the runtime's memory or is an A-line trap
+// (asking batch_stop when the quick paths do not apply).
+Runtime* g_batch_runtime = nullptr;
+int batch_stop(unsigned int pc) {
+  const Runtime& r = *g_batch_runtime;
+  return !r.valid(pc, 2) || (r.r16(pc) & 0xf000) == 0xa000;
 }
 }
 
@@ -18654,17 +18740,27 @@ int run_classic68k(int fork, const std::vector<ClassicResource>& resources,
         m68k_set_reg(M68K_REG_SP, sp - 4);
       }
     } else {
-      const u64 batch_end = i + (trace ? 1 : std::min<u64>(256 - (i & 255), limit - i));
-      for (;;) {
-        m68k_execute(1);
-        if (runtime.fault || i + 1 == batch_end) break;
-        const u32 next_pc = m68k_get_reg(nullptr, M68K_REG_PC);
-        // Low-memory stubs include callback returns handled by the outer loop.
-        if ((next_pc & 1) || next_pc < kHandleStart || !runtime.valid(next_pc, 2) ||
-            (runtime.r16(next_pc) & 0xf000) == 0xa000)
-          break;
-        ++i;
+      // One call to Musashi for the batch: before each instruction after
+      // the first, batch_stop says whether the outer loop must see it
+      // first. Low-memory stubs include callback returns handled there.
+      const u64 batch = trace ? 1 : std::min<u64>(256 - (i & 255), limit - i);
+      static_assert(sizeof(runtime.fault) == 1);
+      g_batch_runtime = &runtime;
+      cocaine_m68k_batch = {reinterpret_cast<const unsigned char*>(&runtime.fault), batch, 0,
+                            kHandleStart};
+      if (!runtime.external_valid && !runtime.external_read) {
+        g_quick.memory = runtime.memory.data();
+        g_quick.size = (u32)runtime.memory.size();
+        g_quick.write = !runtime.external_write && !runtime.external_write_observer &&
+                        !runtime.soundbase_capturing;
       }
+      cocaine_m68k_before = batch_stop;
+      m68k_execute(1 << 30);
+      cocaine_m68k_before = nullptr;
+      g_quick = {};
+      const u64 ran = cocaine_m68k_batch.ran;
+      cocaine_m68k_batch = {};
+      if (ran) i += ran - 1;
       if (runtime.fault) {
         std::fprintf(stderr, "cocaine: 68k memory access outside the address space at 0x%08x\n",
                      runtime.fault_address);

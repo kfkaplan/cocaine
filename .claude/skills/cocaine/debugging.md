@@ -12,7 +12,7 @@ environment variables, none of which change anything unless set:
 | `COCAINE_DAEMONS=all`, `none`, or labels | which of Apple's daemons the session may start, instead of the usual list |
 | `COCAINE_NO_VIEWER=1` | don't open the viewer window |
 | `COCAINE_DUMP=address:bytes:seconds:file` | write that guest memory (hexadecimal address) to `file.<pid>` after that long |
-| `kill -INFO <pid>` (not a variable) | write every guest thread's registers and calls to `$TMPDIR/cocaine-threads-<pid>.txt` without stopping the process: where a hung program is waiting. Works on a session launched from the GUI too. On PowerPC it also appends the 16 instructions handed to the interpreter most often since the start ("opcode.extended count", counted always; take two a while apart and subtract to see what a task is doing). It also samples every thread for 3 s (about 1 ms apart) into `$TMPDIR/cocaine-profile-<pid>.txt`: samples per thread, guest code by library, the 300 busiest guest instructions as library + offset, and host functions (waits, cocaine's own). Name an offset from the library's `ppc7400` slice; two libraries can share a name (CoreAudio.framework and CoreAudio.component). Name the functions as in "Reading a crash". The program a session is for also does this by itself when its main thread has been away from its event loop (a `mach_msg` receive) for 5 s: the threads go to `$TMPDIR/cocaine-hang-<pid>.txt`, once a stall, and the session log says so and later how long the stall lasted ("back in its event loop after N s") |
+| `kill -INFO <pid>` (not a variable) | write every guest thread's registers and calls to `$TMPDIR/cocaine-threads-<pid>.txt` without stopping the process: where a hung program is waiting. Works on a session launched from the GUI too. On PowerPC it also appends the 16 instructions handed to the interpreter most often since the start ("opcode.extended count", counted always; take two a while apart and subtract to see what a task is doing). It also samples every thread for 3 s (about 1 ms apart) into `$TMPDIR/cocaine-profile-<pid>.txt`: samples per thread, guest code by library, the 300 busiest guest instructions as library + offset, and host functions (waits, cocaine's own). Name an offset from the library's `ppc7400` slice; two libraries can share a name (CoreAudio.framework and CoreAudio.component). Name the functions as in "Reading a crash". |
 | `COCAINE_SCRIPT="wait 20; click 300 400; key 28 56; shot /tmp/a.raw"` | play mouse and key actions into the guest's input system: `wait`, `move`, `down`, `up`, `dragto`, `click`, `drag`, `key`; `settle` and `change X Y W H` time how fast the window server and the display respond; `shot FILE` saves the published display at its current mode's dimensions, without forcing a refresh (see `run_input_script` in `src/kernel/iokit.cpp`) |
 | `COCAINE_POKE=x,y,seconds` | short for a script that, after that long, clicks at x,y and types 8 and 9 |
 | `COCAINE_NOTE_INPUT=1` | for three seconds after each click or key, log every message the window server sends and receives, with times |
@@ -52,9 +52,12 @@ environment variables, none of which change anything unless set:
 | `COCAINE_JIT_CACHE=0` | turn off the translator's cache of floating-point and vector registers (every read loads from the PPCState, every write stores to it): for telling whether a wrong result comes from the cache |
 | `COCAINE_JIT_LOOPS=0` | PowerPC translator: don't translate a block that branches back to its own start a second time as a loop (keeping its floating-point and vector registers cached from one time round to the next): for telling whether a wrong result comes from loop mode |
 | `COCAINE_JIT_DUMP=1c00a000-1c00b000` | PowerPC translator: write each block starting in that guest range to `$TMPDIR/cocaine-jit-<pid>.txt`, each guest instruction with the ARM64 words made for it (the block's cold code after its last); disassemble with Capstone |
-| `COCAINE_JIT_RETURNS=0` | PowerPC translator: `bl`/`blr` through the block table only, without the ring of return addresses that lets a return be a host `ret` |
+| `COCAINE_JIT_RETURNS=0` | both translators: calls and returns through the block table only, without the ring of return addresses that lets a return be a host `ret` |
+| `COCAINE_JIT_CONTINUE=0` | PowerPC translator: the code after a `bl` is a block of its own, not the rest of the caller's block |
+| `COCAINE_JIT_LAYOUT=0` | PowerPC translator: no conditional branch laid out to fall through and patched straight to its target |
+| `COCAINE_JIT_CARRY=0` | PowerPC translator: make XER's carry for every instruction that sets it, read or not |
 | `COCAINE_JIT_SWAPS=0` | PowerPC translator: no block keeps a busy r13-r26 in the host register of a register it doesn't use |
-| `COCAINE_JIT_STATS=1` | on exit, say how much was translated and which instructions were left to the interpreter (AltiVec ones too: opcode 4 with the low 6 bits for the three-source forms, else the low 11); a number of seconds instead also reports then, for programs that don't end. The PowerPC line ends with the time spent translating |
+| `COCAINE_JIT_STATS=1` | on exit, say how much was translated and which instructions were left to the interpreter (AltiVec ones too: opcode 4 with the low 6 bits for the three-source forms, else the low 11); a number of seconds instead also reports then, for programs that don't end. The PowerPC line ends with the time spent translating. The Intel report also counts each way translated code was left (block lookups, countdowns, links, stops) and the calls of the interpreter's shifts, and lists the 24 places that worked their flags out from a note most often, with the note and the code bytes around each |
 | `COCAINE_FAULT_MEM=r6:160,@2eebd0:16` | when a guest crashes, or its threads are dumped (`kill -INFO`), also print memory at those registers or addresses: `r0`-`r31` on PowerPC, `eax`-`edi` (as `esp:64`) on Intel, whose words print little-endian (the crash report always names the library each caller is in) |
 | `COCAINE_NAN=1` | report the first places a PowerPC guest's floating point arithmetic makes a NaN out of numbers, with the inputs (interpreted, so slow) |
 | `COCAINE_GL_FRAME=n:file` | save OpenGL frame n, as cocaine read it back from the Mac's GPU, to `file` (raw, A R G B, bottom row first) |
@@ -69,10 +72,17 @@ environment variables, none of which change anything unless set:
 | `COCAINE_AL_TRACE=1` | log each OpenAL call that leaves an error, and the source, listener and buffer-name calls with their arguments |
 | `COCAINE_AUDIO_DUMP=file` | also write everything the guest plays to `file`, as raw 44.1 kHz stereo 32-bit floats |
 | `COCAINE_FAULT_CODE=1` | when an Intel guest crashes, also print the code around the instruction and the native backtrace; also prints host backtraces for unmapped guest accesses. Classix PEF host faults additionally report the guest allocation containing the fault address; PPC interpreter failures dump registers, nearby code at the fault PC and LR, 32 bytes at r5, 48 bytes of stack memory, and up to 16 valid stack frames with saved-register areas. They also report the last 32 direct guest calls and the last negative signed-halfword load per register, including its base, offset, source address and memory at the time of the fault; these historical loads may no longer correspond to current register values. The GUI enables this for Classix PEF runs unless overridden |
+| `COCAINE_ABORT_REGS=file` | when a guest aborts (sends itself SIGABRT or another crash signal with no handler), append its pid, program, registers and callers to `file`. A file because daemons point their stderr at `/dev/null` |
+| `COCAINE_TEST_JOBS=n` | how many checks `tests/run.sh` runs at once (one for each performance core by default) |
+| `COCAINE_JIT_MAP=file` | both translators: at exit, write each translated guest instruction's host address, guest address, bytes and host words to `file`, to put guest instructions to the `???` addresses of a `sample` profile (join them by address: the entry at or below) |
+| `COCAINE_JIT_CR=0` | PowerPC translator: make every compare's CR field, even when only the branch after it reads it (from the host's flags) |
 | `COCAINE_JIT_VERIFY=1` | run each translated Intel SSE instruction through the interpreter too, and report any difference |
 | `COCAINE_JIT_POISON=1` | report any read of flags the Intel translator decided nobody reads |
 | `COCAINE_JIT_SKIP=70,62` | leave those Intel SSE instructions (by second opcode byte) to the interpreter |
 | `COCAINE_JIT_FLAGS=0` | Intel translator: work out every instruction's flags, skip none, fuse no compare with its branch (3 is the usual) |
+| `COCAINE_JIT_BUDGET=1` | Intel translator: check the countdown at the top of every block, not only on backward and indirect exits |
+| `COCAINE_JIT_CONDSITES=0` | Intel translator: no forward conditional jump as a single `b.cond` patched to its target |
+| `COCAINE_JIT_SLOTS=0` | Intel translator: no base-register slots (x9-x11) for `[reg+disp]` operands |
 | `COCAINE_JIT_WRITABLE=0` | Intel translator: interpret code in writable memory instead of translating it |
 | `COCAINE_JIT_MATHS=0` | have the Intel translator leave floating point and vector instructions to the interpreter, as it did at first |
 
@@ -286,6 +296,16 @@ intersection and `sample` is the count in that category.
 ```bash
 ctest --test-dir build --output-on-failure
 ```
+
+`tests/run.sh` (the `guest-programs` test) runs its checks side by side as
+background jobs, `COCAINE_TEST_JOBS` at a time, each writing to a numbered file
+in `<work>/results`; the files are printed in order at the end and the totals
+counted from their `ok`, `FAIL` and `skip` lines. A new check goes inside
+`throttle; next_out; ( ... ) >"$out" 2>&1 & started`, or through `real`,
+which does that itself. About 100 seconds on an M-series Mac (it was nine
+minutes one at a time). A check that plays a timed `COCAINE_SCRIPT` must
+leave room: under load a session takes longer to reach its window server,
+and the script's clock starts there.
 
 For focused Classic window, desktop repaint and visibility checks, use
 `ctest --test-dir build/classix -R '^classic-window$' --output-on-failure`.

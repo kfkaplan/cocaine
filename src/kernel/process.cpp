@@ -28,6 +28,7 @@ thread_local Thread* t_current = nullptr;  // the guest thread this host thread 
 constexpr u64 kSlice = 1 << 20;
 
 void on_host_fault(int sig, siginfo_t* info, void* context) {
+  if (sig == SIGBUS && x86_jit_unaligned(context)) return;
   const char* message = "cocaine: host fault handler entered\n";
   (void)write(STDERR_FILENO, message, sizeof("cocaine: host fault handler entered\n") - 1);
   if (g_process) g_process->report_fault(sig, info->si_addr, context);
@@ -247,12 +248,6 @@ const char* Process::image_of(u32 pc, u32& offset) const {
 // anything: the way to see where a program that hangs is waiting. The
 // registers are those saved when the thread last left translated code (at a
 // system call, where a waiting thread is).
-//
-// The program the session was started for also watches itself: when its main
-// thread has been away from its event loop (a mach_msg receive) for five
-// seconds, the threads go to $TMPDIR/cocaine-hang-<pid>.txt, once a stall,
-// and the session log says so and, later, how long the stall lasted. A
-// freeze seen only in the launcher's window is caught that way.
 bool Process::write_thread_dump(const std::string& path) {
   FILE* out = fopen(path.c_str(), "w");
   if (!out) return false;
@@ -283,12 +278,9 @@ void Process::watch_for_thread_dump() {
     char tmp[PATH_MAX] = "/tmp/";
     confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
     const std::string pid = std::to_string(getpid());
-    constexpr u64 kStall = 5000000000ull;
-    u64 reported = 0;  // the stall already written, by when it began
     for (;;) {
       struct kevent got;
-      const timespec second = {1, 0};
-      const int n = kevent(kq, nullptr, 0, &got, 1, &second);
+      const int n = kevent(kq, nullptr, 0, &got, 1, nullptr);
       if (n > 0) {
         const std::string path = std::string(tmp) + "cocaine-threads-" + pid + ".txt";
         if (write_thread_dump(path)) log_warn("wrote the guest threads to %s", path.c_str());
@@ -305,23 +297,7 @@ void Process::watch_for_thread_dump() {
           const std::string prof = std::string(tmp) + "cocaine-profile-" + pid + ".txt";
           if (write_profile(prof, 3)) log_warn("wrote a 3 s profile to %s", prof.c_str());
         }
-        continue;
       }
-      if (!session_root_.load(std::memory_order_acquire)) continue;
-      const bool waiting = main_waiting_.load(std::memory_order_acquire);
-      const u64 since = main_busy_since_ns_.load(std::memory_order_relaxed);
-      const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-      if (reported && (waiting || since != reported)) {
-        log_warn("the main thread is back in its event loop after %.1f s",
-                 (double)((waiting ? now : since) - reported) / 1e9);
-        reported = 0;
-      }
-      if (waiting || !since || reported || now - since < kStall) continue;
-      reported = since;
-      const std::string path = std::string(tmp) + "cocaine-hang-" + pid + ".txt";
-      if (write_thread_dump(path))
-        log_warn("the main thread has been away from its event loop for %.0f s; threads written to %s",
-                 (double)(now - since) / 1e9, path.c_str());
     }
   }).detach();
   pthread_sigmask(SIG_SETMASK, &before, nullptr);
@@ -461,6 +437,30 @@ void Process::dump_registers(const Thread& t, FILE* out) const {
     std::fprintf(out, "  esp %08x  ebp %08x  esi %08x  edi %08x\n", s.reg[4], s.reg[5], s.reg[6],
                  s.reg[7]);
     std::fprintf(out, "  eip %08x  eflags %08x\n", s.eip, s.eflags);
+    // The calls that led here, by the frame pointer chain: [ebp] is the
+    // caller's ebp, [ebp+4] the return address. Frameless code is skipped.
+    {
+      auto word = [&](u32 at, u32& v) {
+        if (!guest_readable(at) || !guest_readable(at + 3)) return false;
+        v = (u32)mem_.r8(at) | (u32)mem_.r8(at + 1) << 8 | (u32)mem_.r8(at + 2) << 16 |
+            (u32)mem_.r8(at + 3) << 24;
+        return true;
+      };
+      std::fprintf(out, "  called from:");
+      u32 frame = s.reg[5];
+      for (int depth = 0; depth < 16; depth++) {
+        u32 back = 0, ret = 0;
+        if (!word(frame, back) || !word(frame + 4, ret) || ret == 0) break;
+        u32 off = 0;
+        const char* lib = image_of(ret, off);
+        if (const char* slash = lib ? strrchr(lib, '/') : nullptr) lib = slash + 1;
+        std::fprintf(out, "\n    %08x", ret);
+        if (lib) std::fprintf(out, "  %s + 0x%x", lib, off);
+        if (back <= frame) break;
+        frame = back;
+      }
+      std::fprintf(out, "\n");
+    }
     // COCAINE_FAULT_MEM=esp:64,@505210:64: memory at those registers or
     // addresses, as little-endian words.
     if (const char* spec = getenv("COCAINE_FAULT_MEM")) {

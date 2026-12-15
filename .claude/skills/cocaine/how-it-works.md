@@ -131,6 +131,32 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Double-precision fused multiply-add/subtract instructions use fused host
   arithmetic; their record forms copy FPSCR's current top nibble to CR1,
   though PPC floating-point exception state is not yet emulated.
+  Every load and store the Classix interpreter makes is checked by the
+  allocator, under its lock and `GuestMemory`'s, with map lookups (stores
+  also copied a `shared_ptr` twice); that was half the interpreter's time.
+  Each thread now remembers four ranges, a page or less, that passed
+  (`GetInstructionReadPointer`, and `GetInstructionWritePointer`, patched in
+  for stores with `Bless`'s check as its default), good while neither the
+  allocator's generation (moved by frees) nor `GuestMemory::generation()`
+  (moved by every map, unmap and protection change) has. A load-add-store
+  loop went from 73 to 139 million instructions a second (2026-12-14).
+  Since 2026-12-15 that cache belongs to each interpreter
+  (`Common::InstructionAccessCache`, patched into Classix's `Allocator.h` and
+  `Interpreter.h`, filled by `ClassixGuestAllocator`) rather than to the
+  thread, whose lookups (`_tlv_get_addr`) had become 14% of the time. At the
+  start of each run of instructions up to a branch the interpreter reads the
+  two generations once (`RefreshInstructionAccessCache`); within the run,
+  loads and stores accept a remembered range inline, without a call, since
+  nothing on that thread frees or remaps memory there. Another thread's
+  change is seen at the next branch. The cache is turned off before native
+  calls and when the run ends (an exception included), and refreshed after
+  guest callback polls, so `ExecuteOne` and `ExecuteUntil` take the full
+  check. The loop dispatches through a `switch` generated from
+  `InstructionDispatcher.h`'s tables, and the five patched instruction files
+  compile as one unit (`classix-compat/InterpreterInstructions.cpp`) so the
+  instructions inline into it; the poll counter is looked up once per
+  `Execute`, and the fault history is kept only with `COCAINE_FAULT_CODE`.
+  The same loop now runs about 245 million instructions a second.
   `cmake/ClassixIntegerInstructions.cmake` corrects Classix's integer
   instructions: `cmpi` is a signed compare, `cmp`/`cmpl`/`cmpi` copy XER[SO]
   into the CR field, `sraw` sets CA only when a negative value loses 1-bits,
@@ -834,15 +860,33 @@ The [known gaps](known-gaps.md) describe limitations, and the
   enumerate duplicate empty resource references and return the first for ID
   lookup; their presence alone is not grounds to reject the fork.
   In the opt-in build, `COCAINE_CLASSIC_68K=1` runs a separate, single-threaded
-  Musashi 68020 with isolated 24-bit memory. The runtime steps it one
-  instruction per `m68k_execute` call, and each call arms Musashi's bus-error
-  `setjmp`; on macOS Musashi is built with `_setjmp`/`_longjmp`, because
-  Darwin's `setjmp` saves the signal mask with two system calls, which made
-  guest code about 3.5 times slower, including visible delays in frame
-  republishing and picture decoding. `classic-m68k` checks single steps
-  make no system calls. Ordinary instructions run in batches of at most 256
-  between scheduler and native-window checks; A-line traps, low-memory callback
-  returns, faults, tracing and the exact instruction limit end a batch.
+  Musashi 68020 with isolated 24-bit memory. Each `m68k_execute` call arms
+  Musashi's bus-error `setjmp`; on macOS Musashi is built with
+  `_setjmp`/`_longjmp`, because Darwin's `setjmp` saves the signal mask with
+  two system calls, which made guest code about 3.5 times slower, including
+  visible delays in frame republishing and picture decoding. `classic-m68k`
+  checks single steps make no system calls. Ordinary instructions run in
+  batches of at most 256 between scheduler and native-window checks; A-line
+  traps, low-memory callback returns, faults, tracing and the exact
+  instruction limit end a batch. A batch is one `m68k_execute` call: the
+  build patches a copy of Musashi's loop (`cmake/ClassixPPCMath.cmake`) so
+  that a hook, `cocaine_m68k_before`, can end it before an instruction
+  (`batch_stop`); one call per instruction had spent five times as long as
+  the instructions. Musashi's reads and writes of the runtime's own memory
+  load and store whole words, decided once a batch (`g_quick`); external
+  memory, write observers and sound-buffer capture keep the byte-by-byte
+  path. Since 2026-12-15 those tests run inside Musashi: the patched loop
+  and a patched copy of `m68kcpu.h` (both in
+  `build/classix/musashi-generated`) read the C structs `cocaine_m68k_quick`
+  and `cocaine_m68k_batch`, shared with `classic68k.cpp`, and make the same
+  checks as `batch_stop`, `read_memory` and `write_memory` inline, for
+  instruction fetches too; those functions handle everything else. Musashi's
+  copy of the 16 registers before every instruction, kept only for bus
+  errors, is skipped in a batch, since cocaine never raises one (bring it
+  back if anything calls `m68k_pulse_bus_error`). A register-and-memory
+  loop went from 70 to 135 million instructions a second (2026-12-14), then
+  to about 210. `run_callback`, Classix's way into 68k code, still runs one
+  instruction per `m68k_execute`.
   Audio/VBL safe points remain on the emulation thread.
   Repeated foreground `TickCount` calls at the same guest address with an
   unchanged tick yield for at most a millisecond instead of saturating a core.
@@ -2192,15 +2236,65 @@ The [known gaps](known-gaps.md) describe limitations, and the
   and after each interpreter step; `mtxer` goes to the interpreter
   until then), when every translation is dropped and remade with it:
   that load was a tenth of Python's time. A `bc` straight after its
-  compare branches on the host's flags. A `bl` becomes a host `bl` and
+  compare branches on the host's flags, and so does a `bclr`/`bcctr`
+  without a link (its condition is tested before LR is loaded). And when
+  that branch is the field's only reader, the compare doesn't make the
+  CR field at all (six instructions: `crf`'s `may_skip`, `cr_skip`): the
+  field must be set again before anything reads it on both ways out of the
+  branch, looking only in the compare's own page (whose change drops the
+  block), or meet a call or return first and be one the calling convention
+  doesn't keep (cr0, cr5-cr7; not cr1, whose bit 6 compilers set for a
+  callee with a variable argument list). Unknown instructions count as
+  reads. If the next instruction doesn't take the flags after all, the
+  translator stops with an internal error rather than run on. 4-8% of
+  Python; `COCAINE_JIT_CR=0` turns it off. A `divw` by 0, or of the most negative
+  number by -1, gives what a G4 does (0 or -1 by the dividend's sign) by
+  two conditional selects after ARM's divide, where it used to go to the
+  interpreter. A `bl` becomes a host `bl` and
   pushes (return address, host code after it) on a 64-entry ring in the
   PPCState; a `blr` to the top entry's address is a host `ret`, which
   the CPU's return predictor gets right (string-heavy Python 9% faster);
   anything else goes through the table. The code after the `bl` only
   goes on to the return address, so a stale entry that matches is still
   right; the cache is emptied before the call, since that code runs
-  after the callee. `COCAINE_JIT_RETURNS=0` turns it off. (The same ring
-  made Intel code 3-5% slower, so the Intel translator hasn't one.) The
+  after the callee. `COCAINE_JIT_RETURNS=0` turns it off. (A first ring
+  made Intel code 3-5% slower; the one added on 2026-12-15, with the
+  countdown in a register, made it about 3% faster.)
+  Counting showed translated PowerPC code starting a block about every 4-5
+  host cycles, and one extra taken host branch per block start made Python
+  25% slower, so the 2026-12-15 round cut taken branches and per-block work
+  (the Python benchmark went from about 6.7 s to 5.4 s). Since then the code
+  after a `bl` continues in the same block, where the callee's `ret` lands,
+  instead of jumping on to another block; it begins with a nop that becomes
+  a jump to a table-lookup stub when the block is dropped, since the ring
+  may still point there (`go_on`, `Block::conts`; `COCAINE_JIT_CONTINUE=0`).
+  A `bctrl` is a host `blr` that pushes the ring too (`call_indirect`). A
+  block starts with `tbnz x24,#63` to an exit stub just before it, then a
+  plain `sub`; links for jumps to later guest addresses enter after the
+  check, because only backward jumps, calls and jumps through registers can
+  form a loop. A conditional branch with nothing to store on the way out
+  branches to its jump in the cold code when taken and falls through when
+  not; linking re-aims the `b.cond`/`cbz` at the target itself when it is
+  within a megabyte (`taken_branch`, `Site::cond`; `COCAINE_JIT_LAYOUT=0`).
+  The architecture only promises that B, BL and NOP can be rewritten while
+  another core runs them; this is one aligned word write and a cache flush,
+  as LuaJIT does, and the Intel translator does the same
+  (`COCAINE_JIT_CONDSITES=0`). A compare's branch may come up to 8
+  instructions later, past instructions whose translations leave flags and
+  CR alone (`flag_safe`); `ppc_jit_fault` rebuilds a field left unmade from
+  the host flags (`Block::flag_notes`). The CR and carry look-ahead may read
+  other pages the host can read, and the block is then also dropped when
+  those change (`may_look`, `Block::pages`). XER's carry is made only when
+  something may read it before it is set again or a call or return comes
+  (`ca_dead`; `COCAINE_JIT_CARRY=0`). Comm page inline calls store and
+  reload only r0 and r2-r12, in pairs, which is all an inline call may use
+  (`ppc_jit.h`). `lmw`/`stmw` move register pairs with `ldp`/`stp`.
+  `bcl 20,31,$+4` only sets LR, and the `mflr` after it becomes a constant.
+  `bctr`/`blr` straight after `mtctr`/`mtlr` use the register rather than
+  reload. `rlwinm`/`rlwimi` become a single `ubfx`/`ubfiz`/`bfi`/`bfxil`
+  where the bits move as one run. Register swaps are now made only for
+  blocks translated as loops.
+  The
   comm page's `bzero`, `bcopy` and `memmove` run in place from
   translated code on both CPUs (`ppc_jit_inline_call`,
   `x86_jit_inline_call`) instead of leaving it: 23 to 6 ns a small copy
@@ -2233,8 +2327,73 @@ The [known gaps](known-gaps.md) describe limitations, and the
   note in the guest's state (which operation, on what) in place of
   working them out; the flags are worked out from the note only if
   something does read them, and always before anything outside translated
-  code looks. The few instructions that take the carry in still call the
-  interpreter's routine. And its code changes without notice (the stubs for
+  code looks.
+
+  Working the flags out from a note is a host call, and on 2026-12-13 it
+  was a tenth of Python's time; most of them are now avoided:
+  - The look-ahead stops at a `call`, `ret` or jump through a register
+    with the flags dead: the calling convention passes none, and a
+    switch's cases and tail calls start afresh. (A test that reads a
+    carry at a function's entry gets the wrong one; compiled code never
+    does.)
+  - `inc` and `dec` keep the carry, so the flags before them were worked
+    out whenever any flag after might be read. Now only if the carry might
+    be (`carry_dead_from`, which follows branches that read other flags):
+    Python's reference counts are `incl`/`decl` on memory.
+  - A compare and its branch can be up to 8 instructions apart (compilers
+    put moves between), and a block may run up to 8 past its 32 while
+    ARM's flags hold a compare's answer, so the two aren't split.
+  - A branch, set or move that can't use ARM's flags (one starting a
+    block, reached by a jump) redoes the noted 32-bit compare, subtract or
+    test on ARM (`cond_bit`) instead of working every flag out.
+  - Shifts and rotates by `cl` with their flags dead, and 32-bit rotates,
+    are ARM's own shifts (both take the count modulo 32). A shl, shr or
+    sar by a constant whose flags may be read leaves a note of its own
+    (`kLazyShift`: by a count other than 0, they are the shift's alone),
+    and a 32-bit one tests its result for a jz or js close behind
+    (`kZSCls`, ARM's zero and sign flags only).
+  - `adc`, `sbb`, and an `inc` or `dec` whose carry may be read, take just
+    the carry from the note (`carry_bit`: a compare, subtract or add of
+    any size, a logic operation, or an inc or dec, whose carry is already
+    in eflags), into CY (x15); anything else is worked out first. adc and
+    sbb are then ARM adds and subtracts, and their note takes the carry in
+    from eflags, where it is put for them. Until 2026-12-13 these and the
+    shifts called the interpreter's routines: 8 million times in two
+    rounds of the Python benchmark.
+  Together with results loaded or computed straight into the guest's
+  register (`ea`'s destination, `addr` for a plain `[reg]`), a Python
+  benchmark went from 10.6 s to 6.3 s. `COCAINE_JIT_STATS` lists the
+  places flags are still worked out, with the bytes there.
+  Since 2026-12-15 most per-block and per-access costs are gone. The countdown lives in
+  x29 (shifted up 12 bits) rather than the X86State, and is counted and
+  checked only on the ways out that can close a loop: backward jumps and
+  calls, `ret`, jumps and calls through a register, and before the
+  interpreter (`COCAINE_JIT_BUDGET=1` checks every block as before; `icount`
+  and `--max-insns` count less as a result). A guest `call` pushes its
+  return address and the host code after a host `bl` onto a 64-entry ring
+  (`X86State::jit_ring`, its top in x29's low bits), so a `ret` to the
+  address on top is a host `ret` the return predictor gets right; anything
+  else goes through the block table, reached by `adrp` (`start` maps it
+  right after the code) (`COCAINE_JIT_RETURNS=0`). A forward conditional
+  jump is one `b.cond`, patched straight to its target when within a
+  megabyte (`Site::cond_at`, `COCAINE_JIT_CONDSITES=0`). An operand
+  `[reg+disp]` with a displacement under 4 KB goes through a slot (x9-x11)
+  holding guest memory plus that register plus a bias, so later accesses
+  on the same base are one instruction; a slot is forgotten when its
+  register is written or anything is called (`slot_access`,
+  `COCAINE_JIT_SLOTS=0`). The bias is chosen whenever the displacement
+  doesn't fit an offset form as it is (an unaligned `0xc07(%ebx)` in
+  `_ssl.so` once loaded the wrong word). A slot's address doesn't wrap at
+  4 GB, which differs from Intel only in the first or last 4 KB, where
+  both fault. Arithmetic writes straight into the guest register, `cmp`
+  with a small negative constant becomes `cmn`, a push is two instructions
+  (esp moves first, so a fault during one reports esp 4 lower), `call` to
+  the next instruction (`call; pop ebx`) no longer ends the block,
+  `bsf`/`bsr` before a `jz` or `cmovz` read ARM's flags, and 16-bit
+  `inc`/`dec`, `cwde` and `cld` are translated. The Python benchmark went
+  from about 6.6 s to 5.1 s.
+
+  And its code changes without notice (the stubs for
   calling other libraries are rewritten in place on first use), so code in
   memory the guest can write is translated an instruction at a time, and
   each such block first checks that the bytes it was made from are still
@@ -2253,8 +2412,8 @@ The [known gaps](known-gaps.md) describe limitations, and the
   registers, and the interpreter's routine still does the arithmetic, but
   translated code calls it and carries on, where at first each x87
   instruction ended the block. What still ends a block and goes to the
-  interpreter one instruction at a time: MMX, string moves, 16-bit
-  operands, and the rarer SSE instructions.
+  interpreter one instruction at a time: MMX, string moves, the rarer
+  16-bit forms, and the rarer SSE instructions.
 - **System libraries.** Old apps need Cocoa, Carbon, QuickTime and the rest in
   PowerPC and 32-bit form, and modern macOS ships none of that. cocaine runs
   Apple's own old libraries, from a Mac OS X install you supply, as guest
@@ -2339,6 +2498,20 @@ The [known gaps](known-gaps.md) describe limitations, and the
   sender PID for joins. `task_for_pid` can look up those ports within the
   session, never host task ports; dead ports are discarded. Fork waits for
   the child's port to be registered before returning to the parent.
+- **Work queues.** Leopard's `pthread_workqueue` (Intel Foundation's
+  `NSOperationQueue` runs on it; iCal needs it) keeps its queues in the C
+  library and hands runnable items to the kernel (`workq_ops`, in
+  `src/kernel/threads.cpp`). Each item gets a thread started at the
+  routine `bsdthread_register` named, with the registers xnu's
+  `setup_wqthread` sets; a thread done with its item parks in
+  `THREAD_RETURN` until the next one, which it starts with `reuse` set.
+  There is no concurrency limit: the C library decides what is runnable.
+- **Checks Apple's Intel programs make of the machine.** iCal looks up
+  `IODeviceTree:/efi` and, if it isn't there, waits forever on a condition
+  nobody signals; IOKit (`src/kernel/iokit.cpp`) answers that path for
+  Intel guests with an empty entry. `mach_vm_allocate`/`mach_vm_map` with
+  "anywhere" ignore the address passed in, as Leopard's kernel does: Core
+  Animation passes one it never set, often above 4 GB.
 - **The session server.** `launchd` is the directory of system services on a
   real Mac. cocaine's stand-in (`src/session/`) is a small native program,
   one per run, started the first time a guest needs it and ended when the
@@ -2403,7 +2576,12 @@ The [known gaps](known-gaps.md) describe limitations, and the
   Finder refer to the guest rather than cocaine. The Classix InterfaceLib
   reads the host-only path from the launcher's environment (excluded from the
   guest environment) and passes it to its separate InterfaceLibHead, which loads the shared
-  host identity helper before creating its AppKit application. Guest application
+  host identity helper before creating its AppKit application. The head's
+  path and arguments are worked out before `fork` and the child only `exec`s
+  (`cmake/ClassixInterfaceHostDelegate.cmake`): Classix asked CoreFoundation
+  for the path in the child, which crashed ("multi-threaded process forked")
+  whenever another thread held a lock it needed, a third of `classix-dialog`
+  runs on 2026-12-15, and the parent then read a closed pipe. Guest application
   icons are read directly from the bundle's `CFBundleIconFile` when available;
   the icon is reapplied to the Dock tile after AppKit finishes launching.
   Classic resource-fork icons
@@ -2960,8 +3138,8 @@ The [known gaps](known-gaps.md) describe limitations, and the
   process-wide lock, so a plain store landing in the middle, such as a
   spinlock's release, was lost; faster translated code made that common
   enough to crash Intel VLC about one run in three.)
-- **Security's module directory.** `/var/tmp/mds` is kept in the system
-  root, not this Mac's `/var/tmp`: securityd (told it is root) builds the
+- **Security's module directory.** `/var/tmp/mds` is Leopard's, not this
+  Mac's `/var/tmp` (kept per session: see the next item): securityd (told it is root) builds the
   system databases in `mds/system`, and each user's program copies them to
   `mds/<uid>`. Leopard's MDS client refuses system databases not owned by
   root ("MDS Error: bad system DB file"), loads no certificate modules,
@@ -2969,6 +3147,24 @@ The [known gaps](known-gaps.md) describe limitations, and the
   calling `CFRetain` on a missing `SecTrust`). So `stat`, `lstat` and
   `fstat` show files the user owns under `mds/system` as root's to every
   guest (`Process::shown_as_root`), as they already are to root daemons.
+- **Each session's own per-boot folders.** A real Mac has one securityd,
+  one syslogd and one of each daemon, and they treat `/var/run` and
+  `/var/tmp/mds` as theirs alone: pid files, syslog's socket, and the module
+  databases securityd deletes and rewrites at every start. Every cocaine
+  session runs its own set of daemons, so two sessions sharing the system
+  root's copies broke each other: one securityd opened `mdsDirectory.db`
+  while another had it deleted, threw, and aborted, then Launch Services
+  aborted in every program of that session; and syslog lines landed in
+  whichever session bound the socket last. So both folders are kept per
+  session in this Mac's temporary folder, `cocaine-run-<pid of the session's
+  first process>/run` and `/mds` (`set_session_files`, kernel/paths.cpp):
+  `guest_to_host_path` sends paths there once they resolve under
+  `/private/var/run` or `/private/var/tmp/mds`, and `host_to_guest_path`
+  maps them back. `mds` is made mode 1777 as Leopard has it (securityd
+  rejects it otherwise). The session server binds syslog in its folder and
+  removes the folder when the session ends, and also any left by sessions
+  whose first process is gone. The system root's own copies are no longer
+  used.
 - **The person running cocaine.** The system root has its own list of
   users, which doesn't include you. The first time a session starts, the
   server adds a record for the current user (name, numbers, home folder) to

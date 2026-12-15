@@ -37,6 +37,45 @@ pass=0
 fail=0
 skip=0
 
+# The checks run side by side, each a background job that writes its lines
+# to a file of its own: COCAINE_TEST_JOBS at once (default: one for each
+# performance core of this Mac). Each guest session keeps its own /var/run
+# and Security module folder (kernel/paths.h), so sessions don't trip over
+# each other. The files are shown in order at the end, and the totals counted
+# from their "ok", "FAIL" and "skip" lines.
+jobs_max=${COCAINE_TEST_JOBS:-$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.ncpu)}
+[ "${jobs_max:-0}" -ge 1 ] 2>/dev/null || jobs_max=4
+results=$work/results
+rm -rf "$results"
+mkdir -p "$results"
+job_number=0
+running=
+# next_out: names the next job's file of results, in $out.
+next_out() {
+  job_number=$((job_number + 1))
+  out=$results/$(printf '%04d' $job_number)
+}
+# started: notes the job just put in the background.
+started() {
+  running="$running $!"
+}
+# throttle: waits until fewer than $jobs_max jobs are running.
+throttle() {
+  while :; do
+    still=
+    count=0
+    for p in $running; do
+      if kill -0 "$p" 2>/dev/null; then
+        still="$still $p"
+        count=$((count + 1))
+      fi
+    done
+    running=$still
+    [ $count -lt "$jobs_max" ] && return
+    sleep 0.2
+  done
+}
+
 # No window of cocaine's own while testing: the guest's display isn't shown.
 export COCAINE_NO_VIEWER=1
 # And never this Mac's file picker: a guest's open or save panel is answered
@@ -66,24 +105,37 @@ reference() {
     "$here/guest/$1.c" "$here/guest/rt.c" "$here/guest/host_shim.c" -o "$work/$1.host"
 }
 
+# The reference builds first, all at once; then each test binary, two ways.
+for entry in hello:native t_int:native t_fp:native t_fma:native t_altivec:native \
+  t_signal:native t_x87:rosetta t_sse:rosetta; do
+  test=${entry%%:*}
+  kind=${entry##*:}
+  [ -f "$here/guest/$test.c" ] || continue
+  [ "$kind" = rosetta ] && [ "$have_rosetta" = no ] && continue
+  (
+    if reference "$test" "$kind"; then
+      COCAINE_TEST=yes "$work/$test.host" alpha "two words" 3 >"$work/$test.expected" 2>&1
+      echo $? > "$work/$test.status"
+      drop_noise "$work/$test.expected"
+    fi
+  ) &
+done
+wait
+
 for entry in hello:native t_int:native t_fp:native t_fma:native t_altivec:native \
   t_signal:native t_x87:rosetta t_sse:rosetta; do
   test=${entry%%:*}
   kind=${entry##*:}
   [ -f "$here/guest/$test.c" ] || continue
   if [ "$kind" = rosetta ] && [ "$have_rosetta" = no ]; then
-    echo "skip  $test: needs Rosetta for its reference build"
-    skip=$((skip + 1))
+    echo "skip  $test: needs Rosetta for its reference build" > "$results/0000-$test"
     continue
   fi
-  if ! reference "$test" "$kind"; then
-    echo "FAIL  $test: the reference build failed"
-    fail=$((fail + 1))
+  if [ ! -f "$work/$test.status" ]; then
+    echo "FAIL  $test: the reference build failed" > "$results/0000-$test"
     continue
   fi
-  COCAINE_TEST=yes "$work/$test.host" alpha "two words" 3 >"$work/$test.expected" 2>&1
-  expected_status=$?
-  drop_noise "$work/$test.expected"
+  expected_status=$(cat "$work/$test.status")
 
   for bin in "$here"/bin/*/"$test" "$here"/bin/*/"$test"_*; do
     [ -f "$bin" ] || continue
@@ -95,17 +147,19 @@ for entry in hello:native t_int:native t_fp:native t_fma:native t_altivec:native
       actual=$work/$(echo "$name" | tr '/, ' '---').actual
       jit=1
       [ "$way" = interpreted ] && jit=0
-      COCAINE_JIT=$jit COCAINE_TEST=yes "$cocaine" "$bin" alpha "two words" 3 >"$actual" 2>&1
-      status=$?
-      drop_noise "$actual"
-      if [ "$status" -eq "$expected_status" ] && cmp -s "$work/$test.expected" "$actual"; then
-        echo "ok    $name"
-        pass=$((pass + 1))
-      else
-        echo "FAIL  $name (exit $status, expected $expected_status)"
-        diff "$work/$test.expected" "$actual" | head -20
-        fail=$((fail + 1))
-      fi
+      throttle; next_out
+      (
+        COCAINE_JIT=$jit COCAINE_TEST=yes "$cocaine" "$bin" alpha "two words" 3 >"$actual" 2>&1
+        status=$?
+        drop_noise "$actual"
+        if [ "$status" -eq "$expected_status" ] && cmp -s "$work/$test.expected" "$actual"; then
+          echo "ok    $name"
+        else
+          echo "FAIL  $name (exit $status, expected $expected_status)"
+          diff "$work/$test.expected" "$actual" | head -20
+        fi
+      ) >"$out" 2>&1 &
+      started
     done
   done
 done
@@ -114,6 +168,11 @@ done
 root=$checkout/sysroots/10.5
 # real <arch> <expected output> <program inside the root> [arguments...]
 real() {
+  throttle; next_out
+  real_now "$@" >"$out" 2>&1 &
+  started
+}
+real_now() {
   arch=$1 expected=$2 program=$3
   shift 3
   name="$arch$program $*"
@@ -143,6 +202,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
     if [ -f "$root/usr/bin/python2.5" ]; then
       if [ "$arch" = i386 ]; then
         for jit in 1 0; do
+          throttle; next_out
+          (
           log="$work/pattern-$jit.log"
           actual=$(COCAINE_JIT=$jit PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
             "$root/usr/bin/python2.5" -c "$(cat "$here/guest/pattern.py")" 2>"$log")
@@ -156,8 +217,12 @@ if [ -f "$root/usr/lib/dyld" ]; then
             cat "$log"
             fail=$((fail + 1))
           fi
+          ) >"$out" 2>&1 &
+          started
         done
       fi
+      throttle; next_out
+      (
       log="$work/file-metadata-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/appledouble.py")" 2>"$log")
@@ -171,6 +236,10 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
+      throttle; next_out
+      (
       log="$work/volume-metadata-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/volume.py")" 2>"$log")
@@ -184,6 +253,10 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
+      throttle; next_out
+      (
       log="$work/agl-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/agl.py")" 2>"$log")
@@ -197,7 +270,11 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
       for fps in default 60 0 low-60 low-1 low-0; do
+        throttle; next_out
+        (
         log="$work/gl-pacing-$arch-$fps.log"
         if [ "$fps" = default ]; then
           actual=$(env -u COCAINE_GL_FPS -u COCAINE_GL_LOW_LATENCY PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
@@ -220,9 +297,13 @@ if [ -f "$root/usr/lib/dyld" ]; then
           cat "$log"
           fail=$((fail + 1))
         fi
+        ) >"$out" 2>&1 &
+        started
       done
       for api in agl cgl; do
         for initial in 0 1; do
+          throttle; next_out
+          (
           log="$work/gl-pacing-live-$arch-$api-$initial.log"
           if python3 "$here/gl-pacing-live.py" "$cocaine" "$root" "$arch" "$api" "$initial" >"$log" 2>&1; then
             echo "ok    $arch live $api pacing (initial $initial)"
@@ -232,9 +313,13 @@ if [ -f "$root/usr/lib/dyld" ]; then
             cat "$log"
             fail=$((fail + 1))
           fi
+          ) >"$out" 2>&1 &
+          started
         done
       done
       for latency in 0 1 order; do
+        throttle; next_out
+        (
         log="$work/cgl-$arch-$latency.log"
         if [ "$latency" = order ]; then
           actual=$(COCAINE_GL_LOW_LATENCY=1 COCAINE_GL_FPS=2 PYTHONDONTWRITEBYTECODE=1 \
@@ -255,7 +340,11 @@ if [ -f "$root/usr/lib/dyld" ]; then
           cat "$log"
           fail=$((fail + 1))
         fi
+        ) >"$out" 2>&1 &
+        started
       done
+      throttle; next_out
+      (
       log="$work/midi-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/midi.py")" 2>"$log")
@@ -269,6 +358,10 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
+      throttle; next_out
+      (
       log="$work/speech-$arch.log"
       audio="$(cd "$work" && pwd)/speech-$arch.raw"
       actual=$(COCAINE_AUDIO_DUMP="$audio" PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
@@ -284,6 +377,10 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
+      throttle; next_out
+      (
       log="$work/sysctl-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/sysctl.py")" 2>"$log")
@@ -297,6 +394,10 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
+      throttle; next_out
+      (
       log="$work/task-for-pid-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/task-for-pid.py")" 2>"$log")
@@ -310,7 +411,11 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
       # Asynchronous file I/O, which QuickTime reads movie data with.
+      throttle; next_out
+      (
       log="$work/aio-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/aio.py")" 2>"$log")
@@ -324,9 +429,13 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
       # Use Leopard's own sample movie, without changing its media.
       if [ -f "$root/System/Library/Compositions/Fish.mov" ]; then
         for movie_mode in path descriptor; do
+          throttle; next_out
+          (
           log="$work/quicktime-movie-$arch-$movie_mode.log"
           actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
             "$root/usr/bin/python2.5" -c "$(cat "$here/guest/quicktime-movie.py")" \
@@ -341,12 +450,16 @@ if [ -f "$root/usr/lib/dyld" ]; then
             cat "$log"
             fail=$((fail + 1))
           fi
+          ) >"$out" 2>&1 &
+          started
         done
       else
-        echo "skip  $arch QuickTime movie frames (Fish.mov not installed)"
-        skip=$((skip + 1))
+        next_out
+        echo "skip  $arch QuickTime movie frames (Fish.mov not installed)" > "$out"
       fi
       # Several permission questions in one system call, as Carbon asks them.
+      throttle; next_out
+      (
       log="$work/access-extended-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/access-extended.py")" 2>"$log")
@@ -360,8 +473,12 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
       # Cocoa documents saved onto files that are already there, which goes
       # through Carbon's FSPathReplaceObject. No window is opened.
+      throttle; next_out
+      (
       log="$work/save-$arch.log"
       actual=$(PYTHONDONTWRITEBYTECODE=1 "$cocaine" --arch "$arch" --sysroot "$root" \
         "$root/usr/bin/python2.5" -c "$(cat "$here/guest/save.py")" 2>"$log")
@@ -375,6 +492,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
         cat "$log"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
     fi
     # Processes: the shell forks, runs programs and scripts, pipes them
     # together and traps signals; arch starts programs for the other CPU.
@@ -407,6 +526,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
       # front, is handed the press of the 8 key (key code 28, 0x1c) by the
       # window server. The Intel half is emulated more slowly, so it is
       # given longer.
+      throttle; next_out
+      (
       after=20
       [ $arch = i386 ] && after=30
       log="$work/calculator-$arch.log"
@@ -434,6 +555,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
         echo "FAIL  $arch Calculator.app was not handed a typed key"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
       if [ -f "$root/usr/bin/python2.5" ]; then
         # Open and save panels. A guest's panel is a hollow one, and running
         # it asks this Mac's file picker; here the picker's stand-in answers
@@ -441,6 +564,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
         # request it gets. A test passes only if the notes hold as many
         # requests as panels were run: one that never reached the picker
         # can't. Everything is kept in /tmp, which guest and host see alike.
+        throttle; next_out
+        (
         panel_work=$(cd "$(mktemp -d /tmp/cocaine-panel-test.XXXXXX)" && pwd -P)
         log="$work/panels-$arch.log"
         actual=$(COCAINE_PICK_ANSWER="$panel_work/answer" COCAINE_PICK_LOG="$panel_work/requests" \
@@ -469,6 +594,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
           fail=$((fail + 1))
         fi
         rm -rf "$panel_work"
+        ) >"$out" 2>&1 &
+        started
 
         # A real application's panels, TextEdit's: Open is cancelled, and the
         # Apple menu must still open afterwards (a panel once left the window
@@ -476,6 +603,8 @@ if [ -f "$root/usr/lib/dyld" ]; then
         # file is opened, a letter typed and saved over it, and Save As writes
         # the same text under another name. A session whose daemons didn't
         # start says nothing about panels, so that is tried once more.
+        throttle; next_out
+        (
         textedit_panels() {
           dir=$(cd "$(mktemp -d /tmp/cocaine-panel-test.XXXXXX)" && pwd -P)
           printf 'cocaine picker test\n' > "$dir/in.txt"
@@ -544,11 +673,15 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
           echo "FAIL  $arch TextEdit.app and the file picker: $why"
           fail=$((fail + 1))
         fi
+        ) >"$out" 2>&1 &
+        started
 
         # The guest ends while the picker is up: the picker's helper must go
         # with it. First by the guest's own doing, one thread calling exit
         # while the main one waits in the panel; then ended from outside, as
         # closing cocaine's window does.
+        throttle; next_out
+        (
         dir=$(cd "$(mktemp -d /tmp/cocaine-panel-test.XXXXXX)" && pwd -P)
         : > "$dir/in.txt"
         began=$(date +%s)
@@ -597,9 +730,13 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
           fail=$((fail + 1))
         fi
         rm -rf "$dir"
+        ) >"$out" 2>&1 &
+        started
 
         # A Carbon file dialog (Navigation Services, which Leopard builds on
         # AppKit's panels) is answered "cancelled" without asking the picker.
+        throttle; next_out
+        (
         dir=$(cd "$(mktemp -d /tmp/cocaine-panel-test.XXXXXX)" && pwd -P)
         actual=$(COCAINE_PICK_LOG="$dir/requests" "$cocaine" --arch "$arch" --sysroot "$root" \
           "$root/System/Library/Frameworks/Python.framework/Versions/2.5/Resources/Python.app/Contents/MacOS/Python" \
@@ -614,12 +751,16 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
           fail=$((fail + 1))
         fi
         rm -rf "$dir"
+        ) >"$out" 2>&1 &
+        started
       fi
       if [ "$arch" = ppc ]; then
         if [ "$version" = 10.5.6 ] && [ -f "$root/usr/bin/python2.5" ]; then
-          mode_work=$(mktemp -d /tmp/cocaine-mode-test.XXXXXX)
           for modes in '1280 1024 800 600 16' '800 600 1024 768 32' \
                        '1280 1024 640 480 16' '800 600 640 480 32'; do
+            throttle; next_out
+            (
+            mode_work=$(mktemp -d /tmp/cocaine-mode-test.XXXXXX)
             set -- $modes
             original_w=$1 original_h=$2 mode_w=$3 mode_h=$4 mode_bits=$5
             first=$mode_work/switched.raw
@@ -643,13 +784,16 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
               cat "$log"
               fail=$((fail + 1))
             fi
-            rm -f "$first" "$second" "$log"
+            rm -rf "$mode_work"
+            ) >"$out" 2>&1 &
+            started
           done
-          rmdir "$mode_work"
         fi
 
         # Exercise an explicit large display, not just Leopard's native size:
         # a partial or missing CoreGraphics patch used to produce a black screen.
+        throttle; next_out
+        (
         display_work=$(mktemp -d /tmp/cocaine-display-test.XXXXXX)
         frame=$display_work/frame.raw
         COCAINE_DISPLAY=2560x1600 \
@@ -679,12 +823,16 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
         fi
         rm -f "$frame" "$display_work/app.log"
         rmdir "$display_work"
+        ) >"$out" 2>&1 &
+        started
       fi
     else
       # Without them the Intel half gets as far as one can: all of AppKit
       # loaded and, with Apple's security and Launch Services daemons behind
       # it, registered as a running app. What stops it is the next thing it
       # asks for, a connection to the window server.
+      throttle; next_out
+      (
       if "$cocaine" --arch $arch --sysroot "$root" --max-insns 8000000000 \
         "$root/Applications/Calculator.app" 2>&1 | grep -q "connection to the WindowServer"; then
         echo "ok    $arch Calculator.app reaches the window server (no keys for windows)"
@@ -693,6 +841,8 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
         echo "FAIL  $arch Calculator.app does not reach the window server"
         fail=$((fail + 1))
       fi
+      ) >"$out" 2>&1 &
+      started
     fi
     # zsh waits for its children with a SIGCHLD handler and sigsuspend.
     real $arch "zsh 42 sub" /bin/zsh -f -c 'print zsh $(( 6 * 7 )) $(/bin/echo sub)'
@@ -706,6 +856,8 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
       "$here/guest/forkthr.py"
   done
   # Threads again, through pthreads directly: atomic instructions and mutexes.
+  throttle; next_out
+  (
   if [ -f "$here/bin-dynamic/i386/t_threads" ]; then
     actual=$("$cocaine" --sysroot "$root" "$here/bin-dynamic/i386/t_threads" 2>/dev/null)
     if [ "$actual" = "atomic 120000 locked 120000 joined 10" ]; then
@@ -716,8 +868,12 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
       fail=$((fail + 1))
     fi
   fi
+  ) >"$out" 2>&1 &
+  started
   # Mach messages between two processes: port rights, out-of-line memory, the
   # session's stand-in for launchd, and a notice from the kernel.
+  throttle; next_out
+  (
   if [ -f "$here/bin-dynamic/i386/t_ipc" ]; then
     actual=$("$cocaine" --sysroot "$root" "$here/bin-dynamic/i386/t_ipc" 2>/dev/null)
     if [ "$actual" = "$(cat "$here/guest/t_ipc.expected")" ]; then
@@ -728,12 +884,20 @@ print(sum(a[(y * w + x) * 4:(y * w + x) * 4 + 4] != b[(y * w + x) * 4:(y * w + x
       fail=$((fail + 1))
     fi
   fi
+  ) >"$out" 2>&1 &
+  started
   real ppc "Power Macintosh" /usr/bin/uname -m
   real i386 "i386" /usr/bin/uname -m
 else
-  echo "skip  real Mac OS X programs: no system root (see tools/import-sysroot.sh)"
-  skip=$((skip + 1))
+  echo "skip  real Mac OS X programs: no system root (see tools/import-sysroot.sh)" > "$results/9999"
 fi
 
+wait
+for f in "$results"/*; do
+  [ -f "$f" ] && cat "$f"
+done
+pass=$(cat "$results"/* 2>/dev/null | grep -c '^ok    ')
+fail=$(cat "$results"/* 2>/dev/null | grep -c '^FAIL  ')
+skip=$(cat "$results"/* 2>/dev/null | grep -c '^skip  ')
 echo "$pass passed, $fail failed, $skip skipped"
 [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]

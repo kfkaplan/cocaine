@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -44,6 +45,9 @@ class GuestMemory {
   bool init(bool big_endian, std::string& err);
 
   u8* base() const { return base_; }
+  // Changes with every map, unmap and protection change: a cache of what
+  // range_ok said holds while this has not moved (Classix's allocator).
+  u64 generation() const { return generation_.load(std::memory_order_acquire); }
   u8* host(u32 addr) const { return base_ + addr; }
   bool big_endian() const { return big_endian_; }
   // True if `p` points inside the guest window (used to classify host faults).
@@ -133,4 +137,6 @@ class GuestMemory {
   u64 host_page_ = 0;
   mutable std::vector<u8> pages_;  // mutable: find_free reserves what it finds
   mutable std::mutex mu_;
+  std::atomic<u64> generation_{0};
+  void changed() { generation_.fetch_add(1, std::memory_order_acq_rel); }
 };

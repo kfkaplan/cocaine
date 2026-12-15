@@ -133,6 +133,8 @@ const char* bsd_name(u32 n) {
     case 360: return "bsdthread_create";
     case 361: return "bsdthread_terminate";
     case 366: return "bsdthread_register";
+    case 367: return "workq_open";
+    case 368: return "workq_ops";
     case 396: return "read_nocancel";
     case 397: return "write_nocancel";
     case 398: return "open_nocancel";
@@ -378,6 +380,10 @@ SysRet Process::sys_mmap(u32 addr, u32 len, u32 prot, u32 flags, s32 fd, u64 off
 // certificates; QuickTime Player then crashed checking its own signature.
 bool Process::shown_as_root(const std::string& host) const {
   if (opt_.sysroot.empty()) return false;
+  // The session's own copy (kernel/paths.h), or the system root's.
+  const std::string guest = guest_path(host);
+  if (guest.compare(0, 27, "/private/var/tmp/mds/system") == 0 && (guest.size() == 27 || guest[27] == '/'))
+    return true;
   // fstat's path comes from the host kernel, with links resolved.
   static const std::string real_root = [this] {
     char real[PATH_MAX];
@@ -1479,6 +1485,13 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
           // with a plain exit keeps this Mac from writing a crash report
           // about cocaine every time a guest does that.
           std::fprintf(stderr, "cocaine: the guest sent itself signal %d (%s)\n", sig, strsignal(sig));
+          if (const char* to = std::getenv("COCAINE_ABORT_REGS")) {
+            if (FILE* f = std::fopen(to, "a")) {
+              std::fprintf(f, "pid %d %s\n", getpid(), exe_path_.c_str());
+              dump_registers(t, f);
+              std::fclose(f);
+            }
+          }
           exit_code_ = 128 + sig;
           exited_ = true;
           r = SysRet::none();
@@ -1783,10 +1796,18 @@ SysRet Process::bsd_syscall(Thread& t, u32 num, SysArgs& a) {
     // ---- threads ----
     case 366:  // bsdthread_register(thread start, work-queue start, pthread size)
       thread_start_ = a.u();
-      a.u();
+      wq_thread_start_ = a.u();
       pthread_size_ = a.u();
       r = SysRet::ok();
       break;
+    case 367:  // workq_open: the process will use work queues
+      r = wq_thread_start_ ? SysRet::ok() : SysRet::err(EINVAL);
+      break;
+    case 368: {  // workq_ops(operation, item, priority)
+      const u32 op = a.u(), item = a.u();
+      r = sys_workq_ops(t, op, item);
+      break;
+    }
     case 360: {  // bsdthread_create(function, argument, stack, pthread, flags)
       const u32 func = a.u(), arg = a.u(), stack = a.u(), pthread = a.u(), flags = a.u();
       r = sys_bsdthread_create(t, func, arg, stack, pthread, flags);

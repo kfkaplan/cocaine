@@ -458,7 +458,12 @@ X86Stop x86_interp(X86State& s, u64 max_insns) {
         }
         if (r.ea == atom.ea && sz == atom.sz) return atom.now;
       }
-      return ld(m, r.ea, sz);
+      // Intel's ordering, as the translator keeps for a lock's release (see
+      // g_tso there): nothing later moves ahead of a load, and nothing
+      // earlier behind a store.
+      const u32 v = ld(m, r.ea, sz);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      return v;
     };
     auto rm_write = [&](const ModRM& r, int sz, u32 v) {
       if (r.mod == 3) {
@@ -467,6 +472,7 @@ X86Stop x86_interp(X86State& s, u64 max_insns) {
         atom.now = v;
         atom.wrote = true;
       } else {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         st(m, r.ea, sz, v);
       }
     };
@@ -1105,7 +1111,11 @@ X86Stop x86_interp(X86State& s, u64 max_insns) {
           case 0xAE: {
             const u8 modrm = m[ip];
             const ModRM r = decode();
-            if (r.mod == 3 && r.reg >= 5) break;  // lfence / mfence / sfence
+            if (r.mod == 3 && r.reg >= 5) {  // lfence / mfence / sfence: real ones, as the
+              // host orders memory less strictly than x86 (OSMemoryBarrier is an mfence)
+              __atomic_thread_fence(__ATOMIC_SEQ_CST);
+              break;
+            }
             if (r.mod != 3 && r.reg == 7) break;  // clflush
             if (!sse_exec(s, op2, 0, modrm, r.ea, ip)) UNIMPL("0F AE group");
             break;  // fxsave, fxrstor, ldmxcsr, stmxcsr

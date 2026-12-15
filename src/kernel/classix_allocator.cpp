@@ -138,6 +138,7 @@ void ClassixGuestAllocator::Deallocate(void* address) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto found = ranges_.find(guest_address);
   if (found == ranges_.end() || found->second.invalid) return;
+  generation_.fetch_add(1, std::memory_order_acq_rel);  // what passed a check may not now
   if (found->second.heap) {
     auto [free, inserted] = heap_free_.emplace(guest_address, found->second.mapped_size);
     if (!inserted) throw std::logic_error("duplicate Classix heap free block");
@@ -237,7 +238,66 @@ uint32_t ClassixGuestAllocator::LargestClassixHandlePayload() const {
       std::min<uint64_t>(payload, std::numeric_limits<int32_t>::max()));
 }
 
+namespace {
+constexpr unsigned kPassedSlots = Common::InstructionAccessCache::Slots;
+}
+
+uint64_t ClassixGuestAllocator::next_generation() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(uint64_t{1} << 32, std::memory_order_relaxed);
+}
+
+bool ClassixGuestAllocator::passed(const Passed* cache, uint32_t address, size_t size,
+                                   uint64_t generation, uint64_t memory_generation) const {
+  const Passed& c = cache[(address >> 12) & (kPassedSlots - 1)];
+  return c.owner == this && c.generation == generation &&
+         c.memoryGeneration == memory_generation && address >= c.lo &&
+         uint64_t{address} + size <= c.hi;
+}
+
+void ClassixGuestAllocator::pass(Passed* cache, uint32_t address, size_t size, uint32_t lo,
+                                 uint64_t hi, uint64_t generation,
+                                 uint64_t memory_generation) const {
+  // Only the pages the check covered: range_ok looks at whole pages.
+  const uint64_t first = address & ~uint64_t{GuestMemory::kPageSize - 1};
+  const uint64_t last = (uint64_t{address} + size + GuestMemory::kPageSize - 1) &
+                        ~uint64_t{GuestMemory::kPageSize - 1};
+  Passed& c = cache[(address >> 12) & (kPassedSlots - 1)];
+  c = {this, generation, memory_generation, (uint32_t)std::max<uint64_t>(lo, first),
+       std::min<uint64_t>(hi, last)};
+}
+
 void* ClassixGuestAllocator::GetInstructionReadPointer(uint32_t address, size_t size) const {
+  static thread_local Passed cache[kPassedSlots];
+  return read_pointer(address, size, cache);
+}
+
+void* ClassixGuestAllocator::GetInstructionReadPointer(
+    uint32_t address, size_t size, Common::InstructionAccessCache& cache) const {
+  return read_pointer(address, size, cache.read);
+}
+
+void* ClassixGuestAllocator::GetInstructionWritePointer(uint32_t address, size_t size) const {
+  static thread_local Passed cache[kPassedSlots];
+  return write_pointer(address, size, cache);
+}
+
+void* ClassixGuestAllocator::GetInstructionWritePointer(
+    uint32_t address, size_t size, Common::InstructionAccessCache& cache) const {
+  return write_pointer(address, size, cache.write);
+}
+
+void ClassixGuestAllocator::RefreshInstructionAccessCache(
+    Common::InstructionAccessCache& cache) const {
+  cache.generation = generation_.load(std::memory_order_acquire);
+  cache.memoryGeneration = memory_.generation();
+  cache.base = memory_.base();
+}
+
+void* ClassixGuestAllocator::read_pointer(uint32_t address, size_t size, Passed* cache) const {
+  const uint64_t generation = generation_.load(std::memory_order_acquire);
+  const uint64_t memory_generation = memory_.generation();
+  if (passed(cache, address, size, generation, memory_generation)) return memory_.host(address);
   if (address == 0 && size != 0 && size <= kClassicLowMemorySize &&
       memory_.range_ok(address, size, GuestMemory::kRead))
     return memory_.host(address);
@@ -248,8 +308,10 @@ void* ClassixGuestAllocator::GetInstructionReadPointer(uint32_t address, size_t 
       --region;
       const uint64_t end = uint64_t{region->first} + region->second;
       if (address < end && size <= end - address &&
-          memory_.range_ok(address, size, GuestMemory::kRead))
+          memory_.range_ok(address, size, GuestMemory::kRead)) {
+        pass(cache, address, size, region->first, end, generation, memory_generation);
         return memory_.host(address);
+      }
     }
     auto found = ranges_.upper_bound(address);
     if (found != ranges_.begin()) {
@@ -260,13 +322,35 @@ void* ClassixGuestAllocator::GetInstructionReadPointer(uint32_t address, size_t 
       const uint64_t physical_end = uint64_t{found->first} + found->second.mapped_size;
       if (!found->second.heap && !found->second.invalid && uint64_t{address} < physical_end &&
           size <= physical_end - address &&
-          memory_.range_ok(address, size, GuestMemory::kRead))
+          memory_.range_ok(address, size, GuestMemory::kRead)) {
+        pass(cache, address, size, found->first, physical_end, generation, memory_generation);
         return memory_.host(address);
+      }
     }
   }
   if (!memory_.range_ok(address, size, GuestMemory::kRead))
     throw Common::AccessViolationException(*this, address, size);
-  return Common::Allocator::GetInstructionReadPointer(address, size);
+  void* const pointer = Common::Allocator::GetInstructionReadPointer(address, size);
+  if (address > 0 && uint64_t{address} + size <= kClassicLowMemorySize)
+    pass(cache, address, size, 1, kClassicLowMemorySize, generation, memory_generation);
+  return pointer;
+}
+
+// What the interpreter's stores (and the rest of its blessed accesses) are
+// checked by: as Allocator::Bless, both ends in an allocation.
+void* ClassixGuestAllocator::write_pointer(uint32_t address, size_t size, Passed* cache) const {
+  const uint64_t generation = generation_.load(std::memory_order_acquire);
+  if (passed(cache, address, size, generation, 0)) return memory_.host(address);
+  Common::AccessViolationException::Check(*this, address, size);
+  if (address > 0 && uint64_t{address} + size <= kClassicLowMemorySize) {
+    pass(cache, address, size, 1, kClassicLowMemorySize, generation, 0);
+  } else {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = find_range(address);
+    if (found != ranges_.end() && uint64_t{address} + size <= found->second.end)
+      pass(cache, address, size, found->first, found->second.end, generation, 0);
+  }
+  return memory_.host(address);
 }
 
 size_t ClassixGuestAllocator::GetContiguousAccessibleSize(uint32_t address,

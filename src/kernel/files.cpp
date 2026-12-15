@@ -171,7 +171,7 @@ bool system_root_file(const std::string& host, const std::string& root) {
 }  // namespace
 
 int Process::open_resolver_config(const std::string& host, int flags) {
-  if (opt_.sysroot.empty() || host != opt_.sysroot + "/private/var/run/resolv.conf" ||
+  if (opt_.sysroot.empty() || guest_path(host) != "/private/var/run/resolv.conf" ||
       (flags & ~O_CLOEXEC) != O_RDONLY) {
     errno = ENOENT;
     return -1;

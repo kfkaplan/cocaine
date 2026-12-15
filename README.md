@@ -174,7 +174,9 @@ It still needs the build tools below. You can build it yourself with `gui/build.
   login window and font server crash, leaving a blank screen. PowerPC apps
   need none of this, and a universal app runs its
   PowerPC half unless you ask for `--arch i386`.
-- The programs to run. None come with this repository.
+- The programs to run. None come with this repository. They must be made
+  for Mac OS X 10.5 or earlier - most 32 bit Intel apps from after 2009 need
+  10.6 or later, and cocaine says so in a dialog and stops.
 - PowerPC Leopard applications are separate from Classic support. Ghost Recon
   Demo reaches gameplay, with mouse capture available. The menu
   can be cropped unless the display starts at 800 x 600. Halo Demo reaches
@@ -276,7 +278,9 @@ sh tools/import-sysroot.sh /path/to/leopard-install-dvd.iso
 
 </details>
 
-The importer unpacks Leopard into `sysroots/10.5`
+The importer unpacks Leopard into `sysroots/10.5` - run it again over a
+system root imported before 2026-12-13 to add the iCal and Java packages
+(Photo Booth and anything that sends mail need iCal's DAVKit)
 
 <details>
 <summary>Experimental Classix and 68k work</summary>

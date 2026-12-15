@@ -16,8 +16,11 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 dest=${2:-$here/sysroots/10.5}
 
 # The core system, the rest of the frameworks and applications, the Unix
-# layer, and the fonts. Printer drivers, translations and the like stay out.
-packages="BaseSystem Essentials BSD AdditionalEssentials AdditionalFonts"
+# layer, and the fonts. iCal brings DAVKit, which Message.framework links
+# (Photo Booth and any program that sends mail through it fail to load
+# without it); Java brings JavaVM, which Java programs and some others link.
+# Printer drivers, translations and the like stay out.
+packages="BaseSystem Essentials BSD AdditionalEssentials AdditionalFonts iCal Java"
 
 mount=
 cleanup() {

@@ -163,6 +163,10 @@ struct HostWindow {
     double at;
   };
   std::vector<Asked> asked;
+  // Every place its published pixels have put it lately: the window list,
+  // which lags, reporting one of them is old news, not a move back.
+  std::vector<Asked> surfaced;
+  bool movedUnseen = false;  // the guest moved it before it was first shown
   double userMoved = 0;  // when the person last moved the native window
   uint32_t expectW = 0, expectH = 0;
   double expectSizeUntil = 0;
@@ -237,6 +241,11 @@ void send_record(const std::array<int32_t, 6>& record) {
 @implementation CocaineIntegratedView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+// Never a place to drag the window from: AppKit's default says yes for a
+// view that isn't opaque, and the Mac then moved a borderless window (iMovie
+// HD's) by any press, before the guest saw a drag. A guest's own move of
+// its window is handed to the Mac where it starts (input:).
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (void)placePicture {
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
@@ -655,6 +664,7 @@ void send_record(const std::array<int32_t, 6>& record) {
     return;
   }
   window.releasedWhenClosed = NO;
+  window.movableByWindowBackground = NO;
   window.acceptsMouseMovedEvents = YES;
   window.hidesOnDeactivate = NO;
   window.hasShadow = YES;
@@ -737,7 +747,9 @@ void send_record(const std::array<int32_t, 6>& record) {
   hw.height = height;
   // A titled window's program describes it just after first drawing it:
   // wait a moment for that rather than showing it with the wrong frame.
-  if (!hw.window && !hw.framed && now - hw.firstPixels < 0.25) {
+  // Menus and a drag's picture (above the normal levels), and a window the
+  // guest is already moving, have no title bar and are shown at once.
+  if (!hw.window && !hw.framed && hw.layer < 100 && !hw.movedUnseen && now - hw.firstPixels < 0.25) {
     CGImageRelease(image);
     return;
   }
@@ -745,6 +757,8 @@ void send_record(const std::array<int32_t, 6>& record) {
   if (x != hw.surfaceX || y != hw.surfaceY) {
     hw.surfaceX = x;
     hw.surfaceY = y;
+    std::erase_if(hw.surfaced, [&](const HostWindow::Asked& a) { return now - a.at > 2.0; });
+    hw.surfaced.push_back({x, y, now});
     [self guestMoved:hw window:wid x:x y:y];
   }
   if (hw.window && [self wantsChrome:hw] != hw.chrome) [self dropWindow:hw];
@@ -825,6 +839,7 @@ void send_record(const std::array<int32_t, 6>& record) {
     if ((x == hw.expectX && y == hw.expectY) || now > hw.expectUntil) hw.expectUntil = 0;
     return;
   }
+  if (!hw.window) hw.movedUnseen = true;
   if (!hw.window || downWindow == wid || hw.window.parentWindow) return;
   NSRect frame = hw.window.frame;
   frame.origin.x += dx;
@@ -923,7 +938,13 @@ void send_record(const std::array<int32_t, 6>& record) {
     } else if (guest.x != hw.listX || guest.y != hw.listY) {
       hw.listX = guest.x;
       hw.listY = guest.y;
-      [self guestMoved:hw window:guest.id x:guest.x y:guest.y];
+      // While a picture is dragged, its window's moves reach its published
+      // pixels at once and the list a tenth of a second or more later:
+      // following both, the native window jumped back and forth.
+      const bool stale = std::any_of(hw.surfaced.begin(), hw.surfaced.end(), [&](const HostWindow::Asked& a) {
+        return a.x == guest.x && a.y == guest.y;
+      });
+      if (!stale) [self guestMoved:hw window:guest.id x:guest.x y:guest.y];
     }
     if (!hw.surface) [self mapSurface:hw window:guest.id];
     [self refreshSurface:hw window:guest.id];
@@ -1236,7 +1257,12 @@ void send_record(const std::array<int32_t, 6>& record) {
     // is ended where it began, putting its window back; the native window's
     // new place is then told to it.
     const bool listMoved = hw->listX != downGuestX || hw->listY != downGuestY;
-    const bool surfaceMoved = hw->surfaceX != downSurfaceX || hw->surfaceY != downSurfaceY;
+    // The published pixels can lag behind a move asked from here, and catch
+    // up when the guest next draws (iMovie HD, as a click in its clips
+    // redraws them): that is no move of the guest's, only one to somewhere
+    // other than where the guest had its window is.
+    const bool surfaceMoved = (hw->surfaceX != downSurfaceX || hw->surfaceY != downSurfaceY) &&
+                              (hw->surfaceX != downGuestX || hw->surfaceY != downGuestY);
     if (hw->guestX != downGuestX || hw->guestY != downGuestY || listMoved || surfaceMoved) {
       nativeDrag = true;
       const std::array<int32_t, 6> up = {2, downPointX, downPointY, 0, 0, 1};

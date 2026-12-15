@@ -41,7 +41,7 @@ feature or gap changes, update the README's short lists too.
 
 ```bash
 cmake -S . -B build -G Ninja && cmake --build build
-ctest --test-dir build --output-on-failure      # about 4 minutes; 149 guest checks
+ctest --test-dir build --output-on-failure      # guest checks run side by side: about 2 minutes
 ```
 
 Filter the user's Mac tweak noise (`AppleSharpener`, `BlurTweak`) out of
@@ -54,7 +54,7 @@ default) is hidden from guests like the rest of that folder, so there
 `tests/run.sh` copies `tests/` and its work folder into `$TMPDIR` and runs
 from the copy; other tests that hand a guest a file from the checkout fail
 there the same way. Look at `build/Testing/Temporary/LastTest.log`
-for the per-test lines (`149 passed, 0 failed`).
+for the per-test lines (`159 passed, 0 failed`).
 
 ## Running guests without looking at them
 
@@ -86,7 +86,9 @@ A guest crash prints registers and, on PowerPC, each caller as
 is `ppc7400`; `ppc` fails) and the nearest symbol at or below the offset.
 HIToolbox's internal symbols are stripped, so names there mislead.
 Disassemble with `lipo -thin ppc7400` then `tools/ppc-dis.py file addr count`
-(Xcode's tools can't do PowerPC). `COCAINE_FAULT_MEM` and `COCAINE_FAULT_CODE`
+(Xcode's tools can't do PowerPC). An Intel crash lists callers by the `ebp`
+chain; name them with `nm -arch i386 -n` plus the image's `__TEXT` vmaddr
+(`otool -arch i386 -l`). `COCAINE_FAULT_MEM` and `COCAINE_FAULT_CODE`
 add memory and code dumps.
 
 A null pointer read at a small address often means Apple code used the result
